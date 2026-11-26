@@ -439,7 +439,8 @@ fn macos_desktop_suite() {
     );
 
     let downs_before = form.line_count("down Left");
-    let (same, reply) = unmoved(&["draw", "Pad", "rect 40,50 40,30; circle 150,80 20"]);
+    let (same, reply) = unmoved(&["draw", "Pad", "rect 60,50 40,30; circle 150,80 20"]);
+    let _ = form.wait_for_line_count("down Left", downs_before + 2, Duration::from_secs(3));
     let points: Vec<(i32, i32)> = form
         .text()
         .lines()
@@ -473,10 +474,11 @@ fn macos_desktop_suite() {
         &reply,
     );
 
+    let ctrl_alt_ups = form.count("up Left");
     let (same, reply) = unmoved(&["draw", "Pad", "40,90 220,90", "--with", "ctrl+alt"]);
     r.check(
         "draw can hold Ctrl and Option/Alt",
-        same && has_pressed("Left", &["Control", "Option"]),
+        same && form.wait_for_count("up Left", ctrl_alt_ups + 1, Duration::from_secs(3)) && has_pressed("Left", &["Control", "Option"]),
         &reply,
     );
 
@@ -548,9 +550,11 @@ fn macos_desktop_suite() {
         let full_path = shot_path(&full_shot).unwrap_or_default();
         if ok && !full_path.is_empty() {
             let full_pic = Picture::open(&full_path);
-            if let Some((bx, by, bw, bh)) = full_pic.find_color_bbox((250, 240, 0), 45) {
-                let click_x = bx + bw / 3;
-                let click_y = by + bh / 2;
+            if let Some((x0, y0, x1, y1)) = full_pic.find_color_bbox((250, 240, 0), 45) {
+                let bw = x1.saturating_sub(x0);
+                let bh = y1.saturating_sub(y0);
+                let click_x = x0 + bw / 3;
+                let click_y = y0 + bh / 2;
                 let coord = format!("{click_x},{click_y}");
                 let left_before = form.count("down Left");
                 let (same, reply) = unmoved(&["click", &coord]);
@@ -559,7 +563,7 @@ fn macos_desktop_suite() {
                     same && form.wait_for_count("down Left", left_before + 1, Duration::from_secs(3)),
                     format!("at {coord} | {reply}"),
                 );
-                let drag_to = format!("{},{}", bx + (bw * 2) / 3, by + bh / 2);
+                let drag_to = format!("{},{}", x0 + (bw * 2) / 3, y0 + bh / 2);
                 let up_before = form.count("up Left");
                 let (same, reply) = unmoved(&["drag", &coord, &drag_to]);
                 r.check(
