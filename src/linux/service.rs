@@ -85,8 +85,20 @@ const STOP_WATCH: Duration = Duration::from_millis(50);
 const STOPPED: &str = "stopped by the person with Ctrl+Alt+Esc: ask them before doing more (deskcrew resume clears it)";
 const NO_WINDOW: &str = "no window yet: run deskcrew windows, then deskcrew see <name>";
 const MARKED: [&str; 11] = ["button", "edit", "menuitem", "checkbox", "radio", "combobox", "tab", "item", "link", "slider", "spinner"];
-// Roles that hold other controls or drawable surfaces, so blind_spot can still inspect/OCR them.
-const CONTAINERS: [&str; 4] = ["", "image", "canvas", "document"];
+
+/// Whether an AT-SPI node represents a drawable surface or unnamed container that `blind_spot`
+/// should still allow OCR to inspect (so named canvases/documents are OCR'd too).
+fn is_ocr_container(role: &str, name: &str) -> bool {
+    matches!(role, "canvas" | "document" | "pane") || (matches!(role, "" | "image") && name.is_empty())
+}
+
+fn node_disabled(node: &Node) -> bool {
+    atspi::is_disabled(&node.element).unwrap_or_else(|| node.parts.states.contains(&"disabled"))
+}
+
+fn should_use_atspi_append(real: bool, paste: bool, has_field: bool, editable: bool) -> bool {
+    !real && !paste && has_field && editable
+}
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -839,24 +851,27 @@ impl Service {
 
     /// Give the window the keyboard for `work` without raising it, then give it back: the window in
     /// front stays in front, and apps that ignore keys while in the back, as Chrome does, still take
-    /// them. Agents take turns here: the display has one keyboard.
+    /// them. Agents take turns here: the display has one keyboard. Never yanks focus back if the
+    /// person switched to another window during `work`.
     fn keyboard<T>(&self, tracked: &Tracked, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let Some(xid) = tracked.x11 else {
             return Err("sending keys on Wayland needs X11 (or the RemoteDesktop portal)".into());
         };
         let _turn = self.real_input.lock().unwrap();
+        let ptr_before = x::pointer_state();
         let before = x::focus_keys(xid)?;
         thread::sleep(KEYS_SETTLE);
         let result = work();
         thread::sleep(KEYS_SETTLE);
-        if before != xid {
+        if should_restore_keyboard(xid, before, x::focus_belongs_to(xid), ptr_before, x::pointer_state()) {
             x::restore_keys(before);
         }
         result
     }
 
     /// Bring the window forward for `work` with the X pointer or keyboard, then give the front
-    /// and the pointer back. Agents take turns here: the display has one of each.
+    /// and the pointer back (unless the person switched to another window during `work`).
+    /// Agents take turns here: the display has one of each.
     fn front<T>(&self, tracked: &Tracked, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let Some(xid) = tracked.x11 else {
             return Err("raising windows and global pointer input on Wayland need X11 (or the RemoteDesktop portal)".into());
@@ -870,12 +885,11 @@ impl Service {
         }
         let result = work();
         thread::sleep(FRONT_SETTLE);
-        if let Some(window) = before
-            && window != xid
-        {
+        let still_ours = should_restore_front(xid, before, x::front());
+        if still_ours && let Some(window) = before {
             let _ = x::activate(window);
         }
-        if let Some((px, py)) = pointer {
+        if (still_ours || before == Some(xid)) && let Some((px, py)) = pointer {
             let _ = x::move_to(px, py);
         }
         result
@@ -932,6 +946,9 @@ impl Service {
             Target::Point(px, py) => ((px - 6, py - 6, 12, 12), None),
             Target::Control(id) => {
                 let node = &view.nodes[&id];
+                if node_disabled(node) {
+                    return Err("that control is disabled".into());
+                }
                 (atspi::rect(&node.element).unwrap_or(node.rect), Some(node.element.clone()))
             }
         };
@@ -952,8 +969,14 @@ impl Service {
         if let Some(element) = &element
             && plain
         {
+            let opens_menu = atspi::role_name(element) == "menu";
             match self.keep_behind(tracked, flags, || atspi::press(element)) {
-                Ok(action) => return Ok(action),
+                Ok(action) => {
+                    if opens_menu {
+                        thread::sleep(MENU_OPEN);
+                    }
+                    return Ok(action);
+                }
                 Err(error) => atspi_error = Some(error),
             }
         }
@@ -1066,6 +1089,9 @@ impl Service {
 
     fn set(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, word: &str, value: &str) -> Reply {
         let (id, rect, element) = self.control_for(word, who, tracked, view, &["edit", "document", "slider", "spinner", "combobox"])?;
+        if node_disabled(&view.nodes[&id]) {
+            return Err("that control is disabled".into());
+        }
         self.cursor_on(who, flags, tracked, rect, true);
         self.overlay.typing(who, value.chars().count());
         if atspi::editable(&element)
@@ -1107,6 +1133,9 @@ impl Service {
     /// Leave a checkbox or switch alone if it is already that way, or press it once.
     fn ensure(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, word: &str, wanted: Option<&'static str>) -> Reply {
         let (id, rect, element) = self.control_for(word, who, tracked, view, &["checkbox", "radio", "button"])?;
+        if node_disabled(&view.nodes[&id]) {
+            return Err("that control is disabled".into());
+        }
         self.cursor_on(who, flags, tracked, rect, true);
         if let Some(wanted) = wanted {
             let role = &view.nodes[&id].parts.role;
@@ -1141,6 +1170,9 @@ impl Service {
     /// Pick an entry from a combo box or a list.
     fn select(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, word: &str, item: &str) -> Reply {
         let (id, rect, element) = self.control_for(word, who, tracked, view, &["combobox", "list", "tree", "edit"])?;
+        if node_disabled(&view.nodes[&id]) {
+            return Err("that control is disabled".into());
+        }
         self.cursor_on(who, flags, tracked, rect, true);
         if view.nodes[&id].parts.role == "edit" && atspi::editable(&element) {
             self.keep_behind(tracked, flags, || atspi::set_text(&element, item))?;
@@ -1156,18 +1188,26 @@ impl Service {
         {
             return Ok("select".into());
         }
-        // A combo box may build its list only once it opens.
+        // A combo box may build its list only once it opens (inside the box or in a popup frame,
+        // as Qt QComboBox does).
         if combo {
             self.keep_behind(tracked, flags, || atspi::press(&element)).map_err(|_| "that dropdown did not answer".to_string())?;
             thread::sleep(MENU_OPEN);
-            if let Some(entry) = atspi::find_named(&element, item, MENU_DEPTH)
-                && self.keep_behind(tracked, flags, || atspi::press(&entry).is_ok())
+            let popup_entry = atspi::find_named(&element, item, MENU_DEPTH).or_else(|| {
+                let window = self.window_of(tracked).ok()?;
+                let main = view.element.as_ref()?;
+                atspi::popup_frames(window.pid, main)
+                    .into_iter()
+                    .find_map(|popup| atspi::find_named(&popup, item, MENU_DEPTH))
+            });
+            if let Some(entry) = popup_entry
+                && self.keep_behind(tracked, flags, || atspi::select_child(&element, &entry).is_ok() || atspi::press(&entry).is_ok())
             {
                 thread::sleep(MENU_OPEN);
-                let chosen = atspi::selected_name(&element)
+                let chosen = atspi::selected_name_deep(&element)
                     .or_else(|| atspi::text_of(&element).filter(|t| !t.is_empty()))
                     .unwrap_or_else(|| atspi::name(&element));
-                if chosen.eq_ignore_ascii_case(item) {
+                if chosen.trim().eq_ignore_ascii_case(item) {
                     return Ok("select".into());
                 }
             }
@@ -1217,9 +1257,8 @@ impl Service {
             .map(|(_, el)| el.clone())
             .or_else(|| view.nodes.values().find(|n| n.parts.states.contains(&"focused")).map(|n| n.element.clone()))
             .or_else(|| view.nodes.values().find(|n| matches!(n.parts.role.as_str(), "edit" | "document") && atspi::focused(&n.element)).map(|n| n.element.clone()));
-        if !flags.real
+        if should_use_atspi_append(flags.real, flags.paste, field.is_some(), field.as_ref().is_some_and(|(_, f)| atspi::editable(f)))
             && let Some((_, field)) = &field
-            && atspi::editable(field)
             && self.keep_behind(tracked, flags, || atspi::append_text(field, text).is_ok())
         {
             caret_at(field);
@@ -1294,13 +1333,22 @@ impl Service {
         }
         // Standard X11 path: `keyboard()` sets X input focus briefly without raising the window.
         let person = x::front();
+        let ptr_before = x::pointer_state();
+        let started = Instant::now();
         if let Some((_, field)) = &field
             && !atspi::focused(field)
         {
             let _ = atspi::focus(field);
         }
+        let restore_person = |person: Option<u32>| {
+            if let Some(prev) = person
+                && should_restore_behind(xid, prev, x::front(), ptr_before, x::pointer_state(), started.elapsed())
+            {
+                let _ = x::activate(prev);
+            }
+        };
         if flags.paste {
-            self.keyboard(tracked, || {
+            let pasted = self.keyboard(tracked, || {
                 let mut saved = x::SavedClipboard::take();
                 if let Err(error) = saved.lend(text) {
                     let _ = saved.put_back();
@@ -1311,17 +1359,14 @@ impl Service {
                 thread::sleep(PASTE_SETTLE);
                 saved.put_back()?;
                 sent
-            })?;
+            });
+            restore_person(person);
+            pasted?;
             return Ok("paste".into());
         }
         let stop = || STOP.load(Ordering::Relaxed);
         let typed = self.keyboard(tracked, || x::type_text(text, &stop));
-        if let Some(person) = person
-            && person != xid
-            && x::front() != Some(person)
-        {
-            let _ = x::activate(person);
-        }
+        restore_person(person);
         let typed = typed?;
         if let Some((_, field)) = &field {
             caret_at(field);
@@ -2032,7 +2077,7 @@ impl Service {
         let mut rects: Vec<_> = view
             .nodes
             .values()
-            .map(|n| (n.rect, CONTAINERS.contains(&n.parts.role.as_str()) && n.parts.name.is_empty()))
+            .map(|n| (n.rect, is_ocr_container(&n.parts.role, &n.parts.name)))
             .collect();
         rects.extend(view.quiet.iter().map(|&r| (r, false)));
         let Some((bx, by, w, h)) = look::empty_area(rect, &rects) else { return Vec::new() };
@@ -2689,6 +2734,32 @@ pub fn run() {
     service.release(true);
 }
 
+fn should_restore_front(target_xid: u32, before: Option<u32>, after: Option<u32>) -> bool {
+    matches!(before, Some(prev) if prev != target_xid) && after == Some(target_xid)
+}
+
+fn should_restore_keyboard(
+    target_xid: u32,
+    before: u32,
+    focus_still_on_target: bool,
+    ptr_before: Option<(i32, i32, u16)>,
+    ptr_after: Option<(i32, i32, u16)>,
+) -> bool {
+    use x11rb::protocol::xproto::KeyButMask;
+    if before <= 1 || before == target_xid || !focus_still_on_target {
+        return false;
+    }
+    let switch_mask = KeyButMask::MOD1.bits()
+        | KeyButMask::MOD4.bits()
+        | KeyButMask::BUTTON1.bits()
+        | KeyButMask::BUTTON2.bits()
+        | KeyButMask::BUTTON3.bits();
+    match (ptr_before, ptr_after) {
+        (Some((x1, y1, m1)), Some((x2, y2, m2))) => (x1, y1) == (x2, y2) && ((m1 | m2) & switch_mask) == 0,
+        _ => true,
+    }
+}
+
 fn should_restore_behind(
     target_xid: u32,
     prev_xid: u32,
@@ -2753,5 +2824,52 @@ mod tests {
         assert!(!should_restore_behind(200, 100, Some(200), Some((10, 10, 0)), None, fast));
         // Elapsed past 800 ms window: do not yank focus back.
         assert!(!should_restore_behind(200, 100, Some(200), Some((10, 10, 0)), Some((10, 10, 0)), Duration::from_millis(850)));
+    }
+
+    #[test]
+    fn atspi_append_skips_when_paste_or_real_requested() {
+        assert!(should_use_atspi_append(false, false, true, true));
+        assert!(!should_use_atspi_append(false, true, true, true));
+        assert!(!should_use_atspi_append(true, false, true, true));
+        assert!(!should_use_atspi_append(false, false, false, true));
+        assert!(!should_use_atspi_append(false, false, true, false));
+    }
+
+    #[test]
+    fn should_restore_front_preserves_person_switch_to_third_window() {
+        // Normal --real/--mouse give-back: A -> B -> still B => restore A.
+        assert!(should_restore_front(200, Some(100), Some(200)));
+        // Person switched to third window C during action: never yank back to A.
+        assert!(!should_restore_front(200, Some(100), Some(300)));
+        // Target was already active before: no restore needed.
+        assert!(!should_restore_front(200, Some(200), Some(200)));
+        // No previous window: nothing to restore.
+        assert!(!should_restore_front(200, None, Some(200)));
+    }
+
+    #[test]
+    fn should_restore_keyboard_respects_user_focus_and_pointer_switch() {
+        use x11rb::protocol::xproto::KeyButMask;
+        // Normal keyboard borrow: restore previous focus when target still holds it and pointer stayed put.
+        assert!(should_restore_keyboard(200, 100, true, Some((10, 10, 0)), Some((10, 10, 0))));
+        // User switched focus to another window during keyboard work: do not yank back.
+        assert!(!should_restore_keyboard(200, 100, false, Some((10, 10, 0)), Some((10, 10, 0))));
+        // User moved pointer or clicked to switch: do not yank back.
+        assert!(!should_restore_keyboard(200, 100, true, Some((10, 10, 0)), Some((40, 40, 0))));
+        assert!(!should_restore_keyboard(200, 100, true, Some((10, 10, 0)), Some((10, 10, KeyButMask::BUTTON1.bits()))));
+        // Same window or root/none: never restore.
+        assert!(!should_restore_keyboard(200, 200, true, Some((10, 10, 0)), Some((10, 10, 0))));
+        assert!(!should_restore_keyboard(200, 1, true, Some((10, 10, 0)), Some((10, 10, 0))));
+    }
+
+    #[test]
+    fn ocr_container_includes_named_canvas_and_excludes_named_labels() {
+        assert!(is_ocr_container("canvas", "Pad"));
+        assert!(is_ocr_container("canvas", ""));
+        assert!(is_ocr_container("document", "Editor"));
+        assert!(is_ocr_container("pane", "Notes"));
+        assert!(is_ocr_container("", ""));
+        assert!(!is_ocr_container("", "Status label"));
+        assert!(!is_ocr_container("button", "Alpha"));
     }
 }

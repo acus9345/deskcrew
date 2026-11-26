@@ -26,6 +26,7 @@ const REMOTE_DESKTOP: &str = "org.freedesktop.portal.RemoteDesktop";
 const SCREEN_CAST: &str = "org.freedesktop.portal.ScreenCast";
 const SCREENSHOT: &str = "org.freedesktop.portal.Screenshot";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
+const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 
 // Device bitmask for RemoteDesktop.SelectDevices: keyboard (1) | pointer (2) | touchscreen (4).
 const DEVICE_TYPES_ALL: u32 = 1 | 2 | 4;
@@ -104,6 +105,24 @@ fn save_restore_token(token: &str) {
     }
 }
 
+fn portal_connection() -> Result<Connection, String> {
+    zbus::blocking::connection::Builder::session()
+        .map_err(|e| format!("no D-Bus session ({e}): Wayland desktop portal unavailable"))?
+        .method_timeout(PORTAL_QUICK_TIMEOUT)
+        .build()
+        .map_err(|e| format!("no D-Bus session ({e}): Wayland desktop portal unavailable"))
+}
+
+fn portal_response_error(code: u32) -> Result<(), String> {
+    match code {
+        0 => Ok(()),
+        1 => Err("Wayland desktop portal request was cancelled (no interactive consent granted)".into()),
+        other => Err(format!(
+            "Wayland desktop portal refused the request (code {other}): no interactive portal consent or portal backend available"
+        )),
+    }
+}
+
 /// Wait for the `org.freedesktop.portal.Request::Response` signal on `req_path` after running
 /// `send`, with a hard timeout so a stalled or dismissed portal dialog can never hang the service.
 fn portal_request<F>(conn: &Connection, token: &str, timeout: Duration, send: F) -> Result<HashMap<String, OwnedValue>, String>
@@ -121,7 +140,7 @@ where
         .path(expected.as_str())
         .map_err(|e| e.to_string())?
         .build();
-    let mut signals = MessageIterator::for_match_rule(rule, conn, Some(8)).map_err(|e| format!("could not listen for portal response: {e}"))?;
+    let mut signals = MessageIterator::for_match_rule(rule, conn, Some(8)).map_err(|e| format!("could not listen for Wayland portal response: {e}"))?;
     let actual = send()?;
     // If the portal returned a different path than predicted (very old portal versions), re-subscribe.
     if actual.as_str() != expected {
@@ -134,7 +153,7 @@ where
             .path(actual.as_str())
             .map_err(|e| e.to_string())?
             .build();
-        signals = MessageIterator::for_match_rule(fallback_rule, conn, Some(8)).map_err(|e| format!("could not listen for portal response: {e}"))?;
+        signals = MessageIterator::for_match_rule(fallback_rule, conn, Some(8)).map_err(|e| format!("could not listen for Wayland portal response: {e}"))?;
     }
     let (tx, rx) = mpsc::channel();
     let waiter = thread::spawn(move || {
@@ -142,22 +161,20 @@ where
     });
     let msg = match rx.recv_timeout(timeout) {
         Ok(Some(Ok(msg))) => msg,
-        Ok(Some(Err(e))) => return Err(format!("desktop portal response failed: {e}")),
-        Ok(None) => return Err("desktop portal closed before answering".into()),
+        Ok(Some(Err(e))) => return Err(format!("Wayland desktop portal response failed: {e}")),
+        Ok(None) => return Err("Wayland desktop portal closed before answering".into()),
         Err(_) => {
-            // Close the D-Bus connection so the blocked `signals.next()` thread wakes up and exits
-            // immediately instead of leaking a thread, match rule, and connection.
+            // Best-effort cancel the pending portal request so any consent dialog closes, then
+            // close the D-Bus connection so the blocked `signals.next()` thread wakes up and exits.
+            let _ = conn.call_method(Some(PORTAL_BUS), actual.as_str(), Some(REQUEST_IFACE), "Close", &());
             let _ = conn.clone().close();
             let _ = waiter.join();
-            return Err("desktop portal timed out waiting for a response".into());
+            return Err("Wayland desktop portal timed out waiting for interactive consent".into());
         }
     };
-    let (code, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize().map_err(|e| format!("unexpected portal response: {e}"))?;
-    match code {
-        0 => Ok(results),
-        1 => Err("desktop portal request was cancelled by the person".into()),
-        other => Err(format!("desktop portal refused the request (code {other})")),
-    }
+    let (code, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize().map_err(|e| format!("unexpected Wayland portal response: {e}"))?;
+    portal_response_error(code)?;
+    Ok(results)
 }
 
 fn parse_pair(props: &HashMap<String, OwnedValue>, key: &str) -> Option<(i32, i32)> {
@@ -166,7 +183,7 @@ fn parse_pair(props: &HashMap<String, OwnedValue>, key: &str) -> Option<(i32, i3
 }
 
 fn open_session() -> Result<PortalSession, String> {
-    let conn = Connection::session().map_err(|e| format!("no D-Bus session ({e}): Wayland desktop portal unavailable"))?;
+    let conn = portal_connection()?;
 
     // 1. RemoteDesktop.CreateSession
     let create_tok = next_token("rd_create");
@@ -183,7 +200,7 @@ fn open_session() -> Result<PortalSession, String> {
         .get("session_handle")
         .and_then(|v| v.try_clone().ok())
         .and_then(|v| String::try_from(v).ok())
-        .ok_or("RemoteDesktop portal returned no session handle")?;
+        .ok_or("Wayland RemoteDesktop portal returned no session handle")?;
 
     // 2. RemoteDesktop.SelectDevices (with persist_mode=2 and cached restore_token if present)
     let dev_tok = next_token("rd_dev");
@@ -196,11 +213,17 @@ fn open_session() -> Result<PortalSession, String> {
         dev_opts.insert("restore_token", Value::from(tok.as_str()));
     }
     let session_obj = zbus::zvariant::ObjectPath::try_from(session_handle.as_str()).map_err(|e| e.to_string())?;
-    portal_request(&conn, &dev_tok, PORTAL_QUICK_TIMEOUT, || {
+    let close_session = || {
+        let _ = conn.call_method(Some(PORTAL_BUS), &session_obj, Some(SESSION_IFACE), "Close", &());
+    };
+    if let Err(err) = portal_request(&conn, &dev_tok, PORTAL_QUICK_TIMEOUT, || {
         conn.call_method(Some(PORTAL_BUS), PORTAL_PATH, Some(REMOTE_DESKTOP), "SelectDevices", &(&session_obj, dev_opts))
             .and_then(|m| m.body().deserialize::<OwnedObjectPath>())
-            .map_err(|e| format!("RemoteDesktop.SelectDevices failed: {e}"))
-    })?;
+            .map_err(|e| format!("Wayland RemoteDesktop.SelectDevices failed: {e}"))
+    }) {
+        close_session();
+        return Err(err);
+    }
 
     // 3. Optional ScreenCast.SelectSources on the same session so Start gives us PipeWire stream
     //    IDs + monitor geometry for absolute pointer positioning (`NotifyPointerMotionAbsolute`).
@@ -222,11 +245,17 @@ fn open_session() -> Result<PortalSession, String> {
     let start_tok = next_token("rd_start");
     let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
     start_opts.insert("handle_token", Value::from(start_tok.as_str()));
-    let started = portal_request(&conn, &start_tok, PORTAL_CONSENT_TIMEOUT, || {
+    let started = match portal_request(&conn, &start_tok, PORTAL_CONSENT_TIMEOUT, || {
         conn.call_method(Some(PORTAL_BUS), PORTAL_PATH, Some(REMOTE_DESKTOP), "Start", &(&session_obj, "", start_opts))
             .and_then(|m| m.body().deserialize::<OwnedObjectPath>())
-            .map_err(|e| format!("RemoteDesktop.Start failed: {e}"))
-    })?;
+            .map_err(|e| format!("Wayland RemoteDesktop.Start failed: {e}"))
+    }) {
+        Ok(res) => res,
+        Err(err) => {
+            close_session();
+            return Err(err);
+        }
+    };
 
     if let Some(new_token) = started
         .get("restore_token")
@@ -659,7 +688,7 @@ pub fn screenshot(hint: Option<(i32, i32)>) -> Result<(Frame, (i32, i32), f32), 
     if let Some(captured) = screenshot_from_screencast(hint) {
         return Ok(captured);
     }
-    let conn = Connection::session().map_err(|e| format!("no D-Bus session ({e}): Wayland Screenshot portal unavailable"))?;
+    let conn = portal_connection()?;
     let tok = next_token("shot");
     let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
     opts.insert("handle_token", Value::from(tok.as_str()));
@@ -674,7 +703,7 @@ pub fn screenshot(hint: Option<(i32, i32)>) -> Result<(Frame, (i32, i32), f32), 
         .get("uri")
         .and_then(|v| v.try_clone().ok())
         .and_then(|v| String::try_from(v).ok())
-        .ok_or("Screenshot portal returned no image URI")?;
+        .ok_or("Wayland Screenshot portal returned no image URI")?;
     let path = decode_file_uri(&uri)?;
     if !path.is_absolute() {
         return Err(format!("portal returned non-absolute screenshot path: {}", path.display()));
@@ -751,5 +780,14 @@ mod tests {
         assert_eq!(stream_point(&streams, 100.0, 200.0), Some((10, 100.0, 200.0)));
         assert_eq!(stream_point(&streams, 2020.0, 300.0), Some((20, 100.0, 300.0)));
         assert_eq!(stream_point(&[], 10.0, 10.0), None);
+    }
+
+    #[test]
+    fn portal_response_errors_are_clear_and_mention_wayland() {
+        assert!(portal_response_error(0).is_ok());
+        let cancelled = portal_response_error(1).unwrap_err();
+        assert!(cancelled.contains("Wayland") && cancelled.contains("cancelled"), "{cancelled}");
+        let refused = portal_response_error(2).unwrap_err();
+        assert!(refused.contains("Wayland") && refused.contains("refused"), "{refused}");
     }
 }
