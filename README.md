@@ -349,11 +349,23 @@ Agents in one window take turns, because an app has one mouse state and one text
 cargo test
 ```
 
+Live desktop suites drive throwaway native windows (marked `#[ignore]` so `cargo test` runs unit tests only):
+
 ```bash
-cargo test --release --test desktop -- --ignored --nocapture
+# Windows (78 checks: WinForms + WPF, counts synthetic mouse events — leave the machine alone while it runs)
+cargo test --release --locked --test desktop -- --ignored --nocapture
+
+# Linux X11 / Xvfb (GTK3 + Qt5, inside dbus-run-session with Xvfb + openbox + xcompmgr)
+cargo test --release --locked --test linux_desktop linux_x11_desktop -- --ignored --nocapture
+
+# Linux headless Wayland (GTK3 + Qt5 AT-SPI + clean portal refusal under weston --backend=headless)
+cargo test --release --locked --test linux_desktop linux_wayland_headless -- --ignored --nocapture
+
+# macOS (AppKit throwaway window; add DESKCREW_MAC_REQUIRE_SCREEN_RECORDING=1 to require Screen Recording / Vision OCR)
+cargo test --release --locked --test macos_desktop macos_desktop_suite -- --ignored --nocapture
 ```
 
-The second one drives throwaway windows it opens itself, including the real keyboard and mouse for a few seconds, so leave the machine alone while it runs. It has 65 checks, and it counts synthetic mouse events to prove when the cursor was left alone.
+See [`docs/live-testing.md`](docs/live-testing.md) for the exact CI packages, Xvfb/Wayland setup, and self-hosted macOS runner TCC setup (Accessibility + Screen Recording).
 
 [`bench/`](bench/README.md) gives a coding agent the same desktop task with each tool and measures the time, model calls, tokens and cost, and whether the result was right.
 
