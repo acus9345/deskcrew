@@ -177,6 +177,7 @@ struct Flags {
     front: bool,
     fast: bool,
     real: bool,
+    mouse: bool,
     paste: bool,
     smooth: bool,
     gone: bool,
@@ -208,6 +209,7 @@ impl Flags {
         self.force |= outer.force;
         self.fast |= outer.fast;
         self.real |= outer.real;
+        self.mouse |= outer.mouse;
         self.paste |= outer.paste;
         self.smooth |= outer.smooth;
         self.gone |= outer.gone;
@@ -313,6 +315,7 @@ fn parse(words: &[String]) -> (Flags, Vec<String>) {
             "--front" => flags.front = true,
             "--fast" => flags.fast = true,
             "--real" => flags.real = true,
+            "--mouse" => flags.mouse = true,
             "--paste" => flags.paste = true,
             "--smooth" => flags.smooth = true,
             "--gone" => flags.gone = true,
@@ -394,6 +397,9 @@ fn quiet_blocked(verb: &str, flags: &Flags, steps: Option<&[Step]>) -> Option<&'
     }
     if flags.real || steps.is_some_and(|s| s.iter().any(|st| st.flags.real)) {
         return Some("refused: quiet mode is on (--real is disabled; run 'deskcrew quiet off' to allow)");
+    }
+    if flags.mouse || steps.is_some_and(|s| s.iter().any(|st| st.flags.mouse)) {
+        return Some("refused: quiet mode is on (--mouse is disabled; run 'deskcrew quiet off' to allow)");
     }
     if verb == "launch" && flags.front {
         return Some("refused: quiet mode is on (launch --front is disabled; run 'deskcrew quiet off' to allow)");
@@ -524,16 +530,25 @@ impl Service {
         self.agents.lock().unwrap().entry(who.to_string()).or_default().seen.insert(window, lines);
     }
 
+    /// Where the agent's last shot of this window lies on screen now. Shots store their offset
+    /// relative to the window's top-left so x,y stays valid even after the window moves.
+    fn shot_frames(&self, who: &str, tracked: &Tracked) -> Option<Frames> {
+        let kept = self.agents.lock().unwrap().get(who).and_then(|a| a.shots.get(&tracked.window).map(|s| s.frames))?;
+        let rect = self.window_of(tracked).ok()?.rect;
+        Some(resolve_shot_frames(kept, rect))
+    }
+
     fn resolve(&self, word: &str, who: &str, tracked: &Tracked, view: &mut View) -> Result<Target, String> {
         self.resolve_for(word, who, tracked, view, |_| true)
     }
 
     fn resolve_for(&self, word: &str, who: &str, tracked: &Tracked, view: &mut View, fits: impl Fn(&Node) -> bool) -> Result<Target, String> {
         if let Some((x, y)) = is_point(word) {
-            let frames = self.agents.lock().unwrap().get(who).and_then(|a| a.shots.get(&tracked.window).map(|s| s.frames));
-            let frames = frames.ok_or("x,y are points in a shot: take one first")?;
-            let (x, y) = frames.to_screen(x, y);
-            return Ok(Target::Point(x, y));
+            let frames = self.shot_frames(who, tracked).ok_or("x,y are points in a shot: take one first")?;
+            let (sx, sy) = frames.to_screen(x, y);
+            let window = self.window_of(tracked)?.rect;
+            validate_point_in_window(word, (sx, sy), window)?;
+            return Ok(Target::Point(sx, sy));
         }
         if let Some(id) = is_ref(word) {
             if !view.nodes.contains_key(&id) {
@@ -664,9 +679,7 @@ impl Service {
         thread::sleep(FRONT_SETTLE);
         let result = work();
         thread::sleep(FRONT_SETTLE);
-        if let Some(pid) = before
-            && pid != tracked.pid
-        {
+        if let Some(pid) = should_restore_front(before, tracked.pid, apps::front_pid()) {
             apps::activate(pid);
         }
         result
@@ -706,11 +719,32 @@ impl Service {
             Some(spec) => input::modifiers(spec)?,
             None => 0,
         } | self.held_flags(who, tracked.pid);
-        let (rect, element) = match self.resolve(word, who, tracked, view)? {
-            Target::Point(x, y) => ((x - 6, y - 6, 12, 12), None),
-            Target::Control(id) => {
+        let (rect, element, ax_role) = match self.resolve(word, who, tracked, view) {
+            Ok(Target::Point(x, y)) => ((x - 6, y - 6, 12, 12), None, String::new()),
+            Ok(Target::Control(id)) => {
                 let node = &view.nodes[&id];
-                (ax::rect(&node.element).unwrap_or(node.rect), Some(node.element.clone()))
+                (ax::rect(&node.element).unwrap_or(node.rect), Some(node.element.clone()), node.ax_role.clone())
+            }
+            Err(err) => {
+                // Fall back to the app's AXMenuBar when clicking a menu or menu item by name.
+                if is_ref(word).is_none()
+                    && is_point(word).is_none()
+                    && button == Button::Left
+                    && with == 0
+                    && count == 1
+                    && hold.is_zero()
+                    && let Some(found) = ax::find_menu_bar_item(tracked.pid, word)
+                {
+                    return match found {
+                        ax::MenuBarMatch::Disabled(title) => Err(format!("'{title}' is disabled")),
+                        ax::MenuBarMatch::Submenu(labels) => Ok(format!("menu: {}", labels.join(", "))),
+                        ax::MenuBarMatch::Item(item) => {
+                            self.keep_behind(tracked, flags, || ax::perform(&item, "AXPress"))?;
+                            Ok("menu command".into())
+                        }
+                    };
+                }
+                return Err(err);
             }
         };
         let (x, y) = centre(rect);
@@ -737,10 +771,32 @@ impl Service {
                 Button::Right => Some("AXShowMenu"),
                 _ => None,
             };
-            if let Some(action) = action
-                && self.keep_behind(tracked, flags, || ax::perform(element, action).is_ok())
-            {
-                return Ok(if button == Button::Right { "menu".into() } else { "press".into() });
+            if let Some(action) = action {
+                let before_surfaces: std::collections::HashSet<usize> = view
+                    .element
+                    .as_ref()
+                    .map(|win| ax::popup_surfaces(tracked.pid, win).into_iter().map(|s| unsafe { CFHash(s.0) }).collect())
+                    .unwrap_or_default();
+                let performed = self.keep_behind(tracked, flags, || ax::perform(element, action).is_ok());
+                if performed {
+                    return Ok(if button == Button::Right { "menu".into() } else { "press".into() });
+                }
+                // A button that opens a modal dialog/sheet blocks AXPress until timeout even though
+                // the dialog is now open: report success instead of sending a duplicate raw click.
+                if let Some(win) = view.element.as_ref() {
+                    let after_surfaces: Vec<usize> = ax::popup_surfaces(tracked.pid, win).into_iter().map(|s| unsafe { CFHash(s.0) }).collect();
+                    if has_new_surface(&before_surfaces, &after_surfaces) {
+                        return Ok(if button == Button::Right { "menu".into() } else { "press".into() });
+                    }
+                }
+                // AppKit AXRow elements select via AXSelected rather than AXPress.
+                if button == Button::Left
+                    && (ax_role == "AXRow" || ax::text(element, "AXRole").as_deref() == Some("AXRow"))
+                    && ax::settable(element, "AXSelected")
+                    && self.keep_behind(tracked, flags, || ax::set_bool(element, "AXSelected", true).is_ok())
+                {
+                    return Ok("select".into());
+                }
             }
         }
         let send = || input::click(tracked.pid, tracked.window, (x as f64, y as f64), button, count, with, hold);
@@ -853,14 +909,32 @@ impl Service {
             return Ok("value".into());
         }
         if ax_role == "AXPopUpButton" || ax_role == "AXMenuButton" {
-            self.keep_behind(tracked, flags, || ax::perform(&element, "AXPress")).map_err(|_| "that dropdown did not answer".to_string())?;
-            thread::sleep(MENU_OPEN);
-            if let Some(entry) = ax::find_named(&element, item, MENU_DEPTH) {
+            // AppKit pop-up buttons often run a modal menu tracking loop inside AXShowMenu/AXPress,
+            // which can time out even though the menu is open and ready for AXPress on its item.
+            let opened = self.keep_behind(tracked, flags, || {
+                ax::perform(&element, "AXShowMenu").or_else(|_| ax::perform(&element, "AXPress"))
+            });
+            if opened.is_ok() {
+                thread::sleep(MENU_OPEN);
+            }
+            let found = ax::find_named(&element, item, MENU_DEPTH).or_else(|| {
+                view.element.as_ref().and_then(|win| {
+                    ax::popup_surfaces(tracked.pid, win)
+                        .into_iter()
+                        .find_map(|surface| ax::find_named(&surface, item, MENU_DEPTH))
+                })
+            });
+            if let Some(entry) = found {
                 self.keep_behind(tracked, flags, || ax::perform(&entry, "AXPress"))?;
                 return Ok("select".into());
             }
+            ax::cancel_menu(&element);
             let _ = self.keep_behind(tracked, flags, || input::press(input::To::App(tracked.pid), &input::chord("esc")?, 0, Duration::ZERO));
-            return Err(format!("no entry named '{item}'"));
+            return Err(if opened.is_err() {
+                "that dropdown did not answer".into()
+            } else {
+                format!("no entry named '{item}'")
+            });
         }
         let entry = ax::find_named(&element, item, LIST_DEPTH).ok_or(format!("no entry named '{item}'"))?;
         // A table or outline row has no text of its own: the match is the text in one of its
@@ -1228,7 +1302,7 @@ impl Service {
             Some(ref word) => Some(self.control(word, who, tracked, view)?.1),
             None => None,
         };
-        let frames = self.agents.lock().unwrap().get(who).and_then(|a| a.shots.get(&tracked.window).map(|s| s.frames));
+        let frames = self.shot_frames(who, tracked);
         let (offset, scale) = match (origin, frames) {
             (Some(rect), _) => ((rect.0 as f32, rect.1 as f32), 1.0_f32),
             (None, Some(frames)) => ((frames.x as f32, frames.y as f32), frames.scale),
@@ -1384,6 +1458,9 @@ impl Service {
             return Err("declared risky: ask the person, then add --force".into());
         }
         let merged = step.flags.clone().merged(flags);
+        if merged.mouse {
+            return Err("refused: the Mac version never borrows the person's cursor (try without --mouse, or --real for keyboard)".into());
+        }
         let words = &step.words;
         let (command, args) = words.split_first().ok_or("empty step")?;
         let route = match (command.as_str(), args) {
@@ -1548,7 +1625,7 @@ impl Service {
             .collect();
         let Some((x, y, w, h)) = look::empty_area(rect, &rects) else { return Vec::new() };
         let Ok((frame, units)) = capture::window(tracked.window, (rect.2, rect.3)) else { return Vec::new() };
-        let inside = |value: i32| (value as f32 / units) as u32;
+        let inside = |value: i32| ((value as f32 / units).round().max(0.0)) as u32;
         let part = frame.crop(inside(x - rect.0), inside(y - rect.1), inside(w).max(1), inside(h).max(1));
         if !part.busy() {
             return Vec::new();
@@ -1572,10 +1649,10 @@ impl Service {
                 said.push(format!("\"{}\" {},{}", lines::clip(&text.text, 60), middle(tx, tw, left), middle(ty, th, top)));
             }
             said.push(format!("for drawings: {picture}"));
-            // These x,y are window points: clicks read them that way until the next shot.
+            // These x,y are window points: clicks read them relative to the window until the next shot.
             let mut agents = self.agents.lock().unwrap();
             let state = agents.entry(who.to_string()).or_default();
-            let frames = Frames { x: rect.0, y: rect.1, scale: 1.0 };
+            let frames = Frames { x: 0, y: 0, scale: 1.0 };
             match state.shots.get_mut(&tracked.window) {
                 Some(last) => {
                     last.frames = frames;
@@ -1759,7 +1836,7 @@ impl Service {
         }
         let path = shot::path_for(who, tracked.id);
         small.save(&path)?;
-        let frames = Frames { x: origin.0, y: origin.1, scale: per_pixel };
+        let frames = Frames { x: origin.0 - left, y: origin.1 - top, scale: per_pixel };
         if control.is_none() {
             state.shots.insert(tracked.window, LastShot { hash, frame, frames });
         } else if let Some(last) = state.shots.get_mut(&tracked.window) {
@@ -1955,13 +2032,13 @@ impl Service {
             },
             "quiet" | "background-only" => match args.first().map(String::as_str) {
                 None | Some("status") => Ok(if self.quiet.load(Ordering::Relaxed) {
-                    "quiet: on (focus, --real, --front, and down are refused)".into()
+                    "quiet: on (focus, --real, --mouse, --front, and down are refused)".into()
                 } else {
                     "quiet: off".into()
                 }),
                 Some("on") => {
                     self.quiet.store(true, Ordering::Relaxed);
-                    Ok("quiet: on (focus, --real, --front, and down are refused)".into())
+                    Ok("quiet: on (focus, --real, --mouse, --front, and down are refused)".into())
                 }
                 Some("off") => {
                     self.quiet.store(false, Ordering::Relaxed);
@@ -2152,6 +2229,31 @@ fn should_restore_behind(prev: i32, target_pid: i32, front_after: Option<i32>, i
         && switch_idle_seconds >= elapsed + MAC_SWITCH_GRACE_SECS
 }
 
+/// Only hand focus back after a `--real` action if our target app is still the one in front:
+/// if the person switched to another app during the action, leave their chosen app in front.
+fn should_restore_front(before: Option<i32>, target_pid: i32, front_after: Option<i32>) -> Option<i32> {
+    let prev = before?;
+    (prev != target_pid && front_after == Some(target_pid)).then_some(prev)
+}
+
+/// Resolve window-relative `LastShot` frames against the window's current top-left origin.
+fn resolve_shot_frames(kept: Frames, window_rect: Bounds) -> Frames {
+    Frames { x: kept.x.saturating_add(window_rect.0), y: kept.y.saturating_add(window_rect.1), scale: kept.scale }
+}
+
+/// Refuse coordinate clicks/drags that fall outside the target window's current bounds.
+fn validate_point_in_window(word: &str, point: (i32, i32), window: Bounds) -> Result<(i32, i32), String> {
+    if !motion::point_in_rect((point.0 as f32, point.1 as f32), window) {
+        return Err(format!("refused: {word} is not on this window: x,y are points in its last shot"));
+    }
+    Ok(point)
+}
+
+/// True when `after` contains at least one popup surface hash not present in `before`.
+fn has_new_surface(before: &std::collections::HashSet<usize>, after: &[usize]) -> bool {
+    after.iter().any(|h| !before.contains(h))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2168,5 +2270,52 @@ mod tests {
         assert!(should_restore_behind(100, 200, Some(200), 0.20, 5.0, 0.05));
         // Target didn't actually end up in front: nothing to restore.
         assert!(!should_restore_behind(100, 200, Some(300), 5.0, 5.0, 0.05));
+    }
+
+    #[test]
+    fn should_restore_front_never_yanks_after_user_switches_away() {
+        // Target is still front after `--real`: restore previous front app.
+        assert_eq!(should_restore_front(Some(100), 200, Some(200)), Some(100));
+        // Person switched to a third app (300) during `--real`: do NOT yank back to 100.
+        assert_eq!(should_restore_front(Some(100), 200, Some(300)), None);
+        // Target was already front before `--real`: nothing to restore.
+        assert_eq!(should_restore_front(Some(200), 200, Some(200)), None);
+        // No previous front app recorded.
+        assert_eq!(should_restore_front(None, 200, Some(200)), None);
+    }
+
+    #[test]
+    fn parse_and_quiet_handle_mouse_flag_and_steps() {
+        let words: Vec<String> = ["click", "120,320", "--mouse"].into_iter().map(String::from).collect();
+        let (flags, rest) = parse(&words);
+        assert!(flags.mouse);
+        assert_eq!(rest, vec!["click", "120,320"]);
+        assert!(quiet_blocked("click", &flags, None).is_some_and(|m| m.contains("--mouse")));
+
+        let step = Step { flags: Flags { mouse: true, ..Flags::default() }, words: vec!["click".into(), "e1".into()] };
+        assert!(quiet_blocked("do", &Flags::default(), Some(&[step])).is_some_and(|m| m.contains("--mouse")));
+        assert!(quiet_blocked("focus", &Flags::default(), None).is_some());
+        assert!(quiet_blocked("down", &Flags::default(), None).is_some());
+        assert!(quiet_blocked("launch", &Flags { front: true, ..Flags::default() }, None).is_some());
+        assert!(quiet_blocked("click", &Flags::default(), None).is_none());
+    }
+
+    #[test]
+    fn validate_point_in_window_refuses_outside_and_tracks_moved_window() {
+        let kept = Frames { x: 10, y: 20, scale: 0.5 };
+        // Window moved from (100, 100) to (300, 250): shot coordinates follow it.
+        let moved = resolve_shot_frames(kept, (300, 250, 640, 420));
+        assert_eq!(moved.to_screen(40, 60), (330, 300));
+        assert!(validate_point_in_window("40,60", (330, 300), (300, 250, 640, 420)).is_ok());
+        let err = validate_point_in_window("4000,4000", (2310, 2270), (300, 250, 640, 420)).unwrap_err();
+        assert!(err.contains("refused"), "{err}");
+    }
+
+    #[test]
+    fn has_new_surface_detects_modal_dialog_after_press_timeout() {
+        let before: std::collections::HashSet<usize> = [11, 22].into_iter().collect();
+        assert!(!has_new_surface(&before, &[11, 22]));
+        assert!(!has_new_surface(&before, &[]));
+        assert!(has_new_surface(&before, &[11, 22, 33]));
     }
 }

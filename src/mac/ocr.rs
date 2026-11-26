@@ -15,10 +15,30 @@ unsafe extern "C" {
     fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFTypeRef;
 }
 
+fn frame_byte_len(w: u32, h: u32, actual_len: usize) -> Option<usize> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    (actual_len >= expected).then_some(expected)
+}
+
+fn vision_box_to_rect(origin_x: f64, origin_y: f64, width: f64, height: f64, frame_w: u32, frame_h: u32) -> (i32, i32, i32, i32) {
+    let (w, h) = (frame_w as f64, frame_h as f64);
+    (
+        (origin_x * w).round() as i32,
+        ((1.0 - origin_y - height) * h).round() as i32,
+        (width * w).round() as i32,
+        (height * h).round() as i32,
+    )
+}
+
 /// A CGImage of the frame, which Vision reads.
 pub fn image_of(frame: &Frame) -> Option<Owned> {
+    let expected = frame_byte_len(frame.w, frame.h, frame.pixels.len())?;
+    let row_bytes = (frame.w as usize).checked_mul(4)?;
     unsafe {
-        let data = Owned::new(CFDataCreate(std::ptr::null(), frame.pixels.as_ptr(), frame.pixels.len() as CFIndex))?;
+        let data = Owned::new(CFDataCreate(std::ptr::null(), frame.pixels.as_ptr(), expected as CFIndex))?;
         let provider = CGDataProviderCreateWithCFData(data.0);
         let space = CGColorSpaceCreateDeviceRGB();
         let image = CGImageCreate(
@@ -26,7 +46,7 @@ pub fn image_of(frame: &Frame) -> Option<Owned> {
             frame.h as usize,
             8,
             32,
-            frame.w as usize * 4,
+            row_bytes,
             space,
             kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
             provider,
@@ -41,7 +61,10 @@ pub fn image_of(frame: &Frame) -> Option<Owned> {
 }
 
 pub fn read_text(frame: &Frame) -> Result<Vec<Text>, String> {
-    let mut opaque = Frame { w: frame.w, h: frame.h, pixels: frame.pixels.clone() };
+    let Some(expected) = frame_byte_len(frame.w, frame.h, frame.pixels.len()) else {
+        return Ok(Vec::new());
+    };
+    let mut opaque = Frame { w: frame.w, h: frame.h, pixels: frame.pixels[..expected].to_vec() };
     for pixel in opaque.pixels.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
     }
@@ -82,13 +105,7 @@ pub fn read_text(frame: &Frame) -> Result<Vec<Text>, String> {
             let text = CStr::from_ptr(utf8).to_string_lossy().into_owned();
             // Vision measures from the bottom left, as a share of the picture.
             let bounds: CGRect = msg_send![observation, boundingBox];
-            let (w, h) = (frame.w as f64, frame.h as f64);
-            let rect = (
-                (bounds.origin.x * w).round() as i32,
-                ((1.0 - bounds.origin.y - bounds.size.height) * h).round() as i32,
-                (bounds.size.width * w).round() as i32,
-                (bounds.size.height * h).round() as i32,
-            );
+            let rect = vision_box_to_rect(bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height, frame.w, frame.h);
             if !text.trim().is_empty() {
                 out.push(Text { text, rect });
             }
@@ -96,4 +113,35 @@ pub fn read_text(frame: &Frame) -> Result<Vec<Text>, String> {
         let _: () = msg_send![request, release];
         Ok(out)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_byte_len_rejects_empty_truncated_and_overflow() {
+        assert_eq!(frame_byte_len(0, 10, 40), None);
+        assert_eq!(frame_byte_len(10, 0, 40), None);
+        assert_eq!(frame_byte_len(10, 10, 4), None);
+        assert_eq!(frame_byte_len(u32::MAX, u32::MAX, 16), None);
+        assert_eq!(frame_byte_len(4, 3, 48), Some(48));
+        assert_eq!(frame_byte_len(4, 3, 64), Some(48));
+    }
+
+    #[test]
+    fn read_text_handles_empty_or_truncated_frames_without_failing() {
+        let empty = Frame { w: 0, h: 0, pixels: Vec::new() };
+        assert!(read_text(&empty).unwrap().is_empty());
+        let truncated = Frame { w: 10, h: 10, pixels: vec![0; 4] };
+        assert!(read_text(&truncated).unwrap().is_empty());
+        assert!(image_of(&empty).is_none());
+        assert!(image_of(&truncated).is_none());
+    }
+
+    #[test]
+    fn vision_box_flips_bottom_left_origin_to_top_left_pixels() {
+        // Vision bottom-left (0.25, 0.60) size (0.50, 0.20) in a 400x200 frame -> top-left y = (1 - 0.60 - 0.20)*200 = 40.
+        assert_eq!(vision_box_to_rect(0.25, 0.60, 0.50, 0.20, 400, 200), (100, 40, 200, 40));
+    }
 }

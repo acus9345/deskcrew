@@ -77,9 +77,7 @@ pub fn click(pid: i32, window: u32, at: (f64, f64), button: Button, count: u32, 
                 unsafe {
                     CGEventSetIntegerValueField(event, kCGMouseEventClickState, click as i64);
                     CGEventSetIntegerValueField(event, kCGMouseEventButtonNumber, number);
-                    if flags != 0 {
-                        CGEventSetFlags(event, flags);
-                    }
+                    CGEventSetFlags(event, flags);
                 }
             }
             aim(event, window);
@@ -120,9 +118,7 @@ pub fn stroke(
         if !event.is_null() {
             unsafe {
                 CGEventSetIntegerValueField(event, kCGMouseEventButtonNumber, number);
-                if flags != 0 {
-                    CGEventSetFlags(event, flags);
-                }
+                CGEventSetFlags(event, flags);
             }
         }
         aim(event, window);
@@ -421,5 +417,15 @@ mod tests {
         let pieces = pieces(&text);
         assert!(pieces.iter().all(|piece| piece.len() <= TYPE_PIECE && String::from_utf16(piece).is_ok()), "{pieces:?}");
         assert_eq!(pieces.concat(), text.encode_utf16().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn button_named_parses_known_buttons_and_rejects_unknown() {
+        assert!(Button::named("left") == Some(Button::Left));
+        assert!(Button::named("RIGHT") == Some(Button::Right));
+        assert!(Button::named("Middle") == Some(Button::Middle));
+        assert!(Button::named("back") == Some(Button::Back));
+        assert!(Button::named("forward") == Some(Button::Forward));
+        assert!(Button::named("side").is_none());
     }
 }
