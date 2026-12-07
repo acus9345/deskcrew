@@ -4,7 +4,7 @@
     python demo/record.py --hidden        # rehearse on a hidden desktop, no recording
 
 Only the part of the screen the three windows cover is recorded, without the real mouse
-pointer. It takes over that part of the screen for about 20 seconds: run it while you are away.
+pointer. It takes over that part of the screen for about 30 seconds: run it while you are away.
 Needs ffmpeg (on PATH, or `pip install imageio-ffmpeg`).
 """
 import argparse, os, re, shutil, subprocess, sys, tempfile, threading, time
@@ -18,7 +18,7 @@ REGION = (320, 200, 1920, 1080)
 SKETCH = (340, 220, 900, 1040)
 ORDER = (1260, 220, 960, 700)
 NOTE = (1260, 940, 960, 320)
-SECONDS = 18
+SECONDS = 30
 
 # In pixels of a full-size shot of the Sketch window, title bar included.
 HOUSE = '; '.join([
@@ -82,7 +82,8 @@ def main():
         start = lambda line: subprocess.Popen(line)
         run = lambda words: subprocess.run([exe] + words, capture_output=True, text=True, encoding='utf-8').stdout
 
-    ps = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File'
+    # PowerShell 7, by its full path: CreateProcess does not resolve the Store app alias by name.
+    ps = '"{}" -NoProfile -ExecutionPolicy Bypass -STA -File'.format(shutil.which('pwsh') or 'pwsh')
     # Any window left from an earlier run would share a title with the new ones.
     close_leftovers(['Sketch', 'Note', 'Bench Order', 'Backdrop'])
     # The backdrop goes first, so the demo windows open on top of it and nothing else shows.
