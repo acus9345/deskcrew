@@ -50,6 +50,9 @@ pub struct Can {
     pub scroll: bool,
     pub scroll_item: bool,
     pub legacy: bool,
+    /// True only when `LegacyIAccessible` advertises a non-empty `DefaultAction` string; WinUI
+    /// elements often expose `LegacyIAccessible` with an empty default action that fails `DoDefaultAction`.
+    pub legacy_default: bool,
 }
 
 #[derive(Clone)]
@@ -250,6 +253,7 @@ impl Uia {
                 UIA_ScrollHorizontallyScrollablePropertyId,
                 UIA_LegacyIAccessibleNamePropertyId,
                 UIA_LegacyIAccessibleValuePropertyId,
+                UIA_LegacyIAccessibleDefaultActionPropertyId,
             ] {
                 cache.AddProperty(id).map_err(say)?;
             }
@@ -285,6 +289,49 @@ impl Uia {
                 drop_labels(nodes, quiet);
             }
             Ok(())
+        }
+    }
+
+    /// Find an enabled menuitem with `wanted` name inside `hwnd` (even when `hwnd` is a hidden
+    /// WinUI `PopupWindowSiteBridge`).
+    pub fn find_menuitem(&self, hwnd: Hwnd, wanted: &str) -> Option<Element> {
+        unsafe {
+            let root = self.auto.ElementFromHandle(HWND(hwnd as _)).ok()?;
+            let walker = self.auto.ControlViewWalker().ok()?;
+            let mut stack = vec![root];
+            let mut visited = 0usize;
+            while let Some(el) = stack.pop() {
+                if visited >= 256 {
+                    break;
+                }
+                visited += 1;
+                let kind = el.CurrentControlType().map(|k| k.0).unwrap_or(0);
+                if kind == 50011 && flag(el.CurrentIsEnabled()) {
+                    let name = text(el.CurrentName());
+                    if name.eq_ignore_ascii_case(wanted) {
+                        return Some(Element(el));
+                    }
+                }
+                let Ok(mut child) = walker.GetFirstChildElement(&el) else { continue };
+                for _ in 0..128 {
+                    stack.push(child.clone());
+                    let Ok(next) = walker.GetNextSiblingElement(&child) else { break };
+                    child = next;
+                }
+            }
+            None
+        }
+    }
+
+    /// Find the first element in `hwnd`'s subtree with `AutomationId == automation_id` and return
+    /// its bounding rectangle in physical screen pixels `(left, top, width, height)`.
+    pub fn find_rect_by_id(&self, hwnd: Hwnd, automation_id: &str) -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            let root = self.auto.ElementFromHandle(HWND(hwnd as _)).ok()?;
+            let cond = self.auto.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(automation_id)).ok()?;
+            let found = root.FindFirst(TreeScope_Subtree, &cond).ok()?;
+            let rect = rect_of(found.CurrentBoundingRectangle().ok()?);
+            (rect.2 > 0 && rect.3 > 0).then_some(rect)
         }
     }
 }
@@ -366,6 +413,8 @@ unsafe fn walk(
                 if !legacy.is_empty() { legacy } else { cached_text(el, UIA_HelpTextPropertyId) }
             }
         };
+        let legacy = cached_bool(el, UIA_IsLegacyIAccessiblePatternAvailablePropertyId);
+        let legacy_default = legacy && !cached_text(el, UIA_LegacyIAccessibleDefaultActionPropertyId).is_empty();
         let can = Can {
             invoke: cached_bool(el, UIA_IsInvokePatternAvailablePropertyId),
             toggle: cached_bool(el, UIA_IsTogglePatternAvailablePropertyId),
@@ -375,7 +424,8 @@ unsafe fn walk(
             range: cached_bool(el, UIA_IsRangeValuePatternAvailablePropertyId),
             scroll: cached_bool(el, UIA_IsScrollPatternAvailablePropertyId),
             scroll_item: cached_bool(el, UIA_IsScrollItemPatternAvailablePropertyId),
-            legacy: cached_bool(el, UIA_IsLegacyIAccessiblePatternAvailablePropertyId),
+            legacy,
+            legacy_default,
         };
         let off = flag(el.CachedIsOffscreen());
         let focusable = flag(el.CachedIsKeyboardFocusable());
@@ -433,6 +483,8 @@ unsafe fn walk(
                         scroll: false,
                         scroll_item: cached_bool(&first, UIA_IsScrollItemPatternAvailablePropertyId),
                         legacy: cached_bool(&first, UIA_IsLegacyIAccessiblePatternAvailablePropertyId),
+                        legacy_default: cached_bool(&first, UIA_IsLegacyIAccessiblePatternAvailablePropertyId)
+                            && !cached_text(&first, UIA_LegacyIAccessibleDefaultActionPropertyId).is_empty(),
                     },
                     element: Element(first.clone()),
                 });
@@ -586,6 +638,8 @@ unsafe fn walk_live(
                 if !legacy.is_empty() { legacy } else { live_text(el, UIA_HelpTextPropertyId) }
             }
         };
+        let legacy = live_bool(el, UIA_IsLegacyIAccessiblePatternAvailablePropertyId);
+        let legacy_default = legacy && !live_text(el, UIA_LegacyIAccessibleDefaultActionPropertyId).is_empty();
         let can = Can {
             invoke: live_bool(el, UIA_IsInvokePatternAvailablePropertyId),
             toggle: live_bool(el, UIA_IsTogglePatternAvailablePropertyId),
@@ -595,7 +649,8 @@ unsafe fn walk_live(
             range: live_bool(el, UIA_IsRangeValuePatternAvailablePropertyId),
             scroll: live_bool(el, UIA_IsScrollPatternAvailablePropertyId),
             scroll_item: live_bool(el, UIA_IsScrollItemPatternAvailablePropertyId),
-            legacy: live_bool(el, UIA_IsLegacyIAccessiblePatternAvailablePropertyId),
+            legacy,
+            legacy_default,
         };
         let off = flag(el.CurrentIsOffscreen());
         let focusable = flag(el.CurrentIsKeyboardFocusable());

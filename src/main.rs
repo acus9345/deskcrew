@@ -29,6 +29,8 @@ mod overlay;
 #[path = "mac/overlay.rs"]
 mod overlay;
 #[cfg(windows)]
+mod paint;
+#[cfg(windows)]
 mod pen;
 #[cfg(windows)]
 mod pipe;

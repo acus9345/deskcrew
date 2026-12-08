@@ -24,8 +24,8 @@ use windows_sys::{
             GA_ROOT, GW_HWNDPREV, GW_OWNER, GetAncestor, GetDlgCtrlID, GetMenu, GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW,
             GetParent, GetSubMenu, GetWindow, GetWindowLongPtrW, HMENU, MF_BYPOSITION, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
             GetWindowThreadProcessId, IsIconic,
-            IsWindow, IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
-            ShowWindow, SwitchToThisWindow, WS_EX_TOOLWINDOW, WindowFromPoint,
+            IsWindow, IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+            ShowWindow, SwitchToThisWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WindowFromPoint,
         },
     },
     core::BOOL,
@@ -184,6 +184,19 @@ pub fn of_processes(pids: &[u32]) -> Vec<Hwnd> {
     top_level()
         .into_iter()
         .filter(|&hwnd| shown(hwnd) && (pids.contains(&pid(hwnd)) || pids.contains(&content_pid(hwnd))) && class(hwnd) != "deskcrew")
+        .collect()
+}
+
+/// Top-level windows of `pids` matching `class_name`, including hidden ones. WinUI 3 populates
+/// `Microsoft.UI.Content.PopupWindowSiteBridge` (`PopupHost`) menus even while `IsWindowVisible`
+/// is false in the background.
+pub fn popups_of_class(pids: &[u32], class_name: &str) -> Vec<Hwnd> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    top_level()
+        .into_iter()
+        .filter(|&hwnd| (pids.contains(&pid(hwnd)) || pids.contains(&content_pid(hwnd))) && class(hwnd) == class_name)
         .collect()
 }
 
@@ -1696,6 +1709,79 @@ pub fn is_store(hwnd: Hwnd) -> bool {
     let mut found = false;
     unsafe { EnumChildWindows(raw(hwnd), Some(find_xaml), &mut found as *mut bool as LPARAM) };
     found
+}
+
+/// True for Windows 11 Paint (`MSPaintApp` hosting XAML islands), whose WinUI 3 canvas supports
+/// background drawing via UIA + transparent PNG clipboard paste when covered. Classic Windows 10
+/// Paint has no XAML children and accepts posted mouse messages directly.
+pub fn is_paint(hwnd: Hwnd) -> bool {
+    hwnd != 0 && class(hwnd) == "MSPaintApp" && is_store(hwnd)
+}
+
+/// Temporarily adds `WS_EX_NOACTIVATE` to a background top-level window so synthetic pen input on
+/// an uncovered point does not activate or raise the window, always clearing the bit on drop.
+pub struct NoActivate {
+    hwnd: Hwnd,
+    applied: bool,
+}
+
+impl NoActivate {
+    pub fn apply(hwnd: Hwnd) -> Result<NoActivate, String> {
+        let root = root_of(hwnd);
+        if root == 0 || !is_background(root) {
+            return Err("window is not in the background".into());
+        }
+        unsafe {
+            SetLastError(0);
+            let ex = GetWindowLongPtrW(raw(root), GWL_EXSTYLE);
+            if ex == 0 && GetLastError() != 0 {
+                return Err("could not read window style".into());
+            }
+            if (ex as u32 & WS_EX_NOACTIVATE) != 0 {
+                return Ok(NoActivate { hwnd: root, applied: false });
+            }
+            SetLastError(0);
+            let prev = SetWindowLongPtrW(raw(root), GWL_EXSTYLE, ex | WS_EX_NOACTIVATE as isize);
+            if prev == 0 && GetLastError() != 0 {
+                return Err("could not apply WS_EX_NOACTIVATE to window".into());
+            }
+            SetWindowPos(
+                raw(root),
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            Ok(NoActivate { hwnd: root, applied: true })
+        }
+    }
+}
+
+impl Drop for NoActivate {
+    fn drop(&mut self) {
+        if !self.applied || !exists(self.hwnd) {
+            return;
+        }
+        unsafe {
+            SetLastError(0);
+            let current = GetWindowLongPtrW(raw(self.hwnd), GWL_EXSTYLE);
+            if current == 0 && GetLastError() != 0 {
+                return;
+            }
+            SetWindowLongPtrW(raw(self.hwnd), GWL_EXSTYLE, current & !(WS_EX_NOACTIVATE as isize));
+            SetWindowPos(
+                raw(self.hwnd),
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
 }
 
 /// Windows drawn by their own engine: their controls are not separate windows, and posted
