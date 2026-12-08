@@ -4,7 +4,7 @@
 // clipboard), invoke Edit -> Paste through UIA (including hidden PopupWindowSiteBridge), and
 // commit the floating selection through UIA without taking focus or the pointer.
 use crate::{
-    act, apps,
+    act, apps, real,
     uia::{Node, Uia},
     win::{self, Hwnd},
 };
@@ -270,46 +270,62 @@ pub fn draw_via_paste(root: Hwnd, uia: &Uia, pids: &[u32], strokes: &[Vec<(f32, 
     let (canvas, color, stroke_width) = read_paint_state(root, uia, &nodes)?;
     let png_bytes = render_strokes_png(&canvas, strokes, color, stroke_width, filled)?;
 
+    let commit_tool_name = find_commit_tool(&nodes).map(|n| (n.parts.role.clone(), n.parts.name.clone()));
     let edit = nodes
         .iter()
-        .find(|n| n.parts.role == "menuitem" && n.parts.name.eq_ignore_ascii_case("Edit") && n.can.expand)
-        .ok_or("could not find Paint's Edit menu")?;
-    let commit_tool_name = find_commit_tool(&nodes).map(|n| (n.parts.role.clone(), n.parts.name.clone()));
+        .find(|n| n.parts.role == "menuitem" && n.parts.name.eq_ignore_ascii_case("Edit") && n.can.expand);
+    let select_tool = nodes
+        .iter()
+        .find(|n| n.parts.role == "radio" && n.parts.name.eq_ignore_ascii_case("Select"));
 
     let png_format = apps::png_clipboard_format();
     if png_format == 0 {
         return Err("Windows could not register the PNG clipboard format".into());
     }
+    let ctrl_v = real::chord("ctrl+v")?;
 
     let mut saved = apps::SavedClipboard::take()?;
     let paste_res: Result<(), String> = (|| {
         saved.lend_format(png_format, &png_bytes)?;
-        act::behind(root, || -> Result<(), String> {
-            edit.element.expand(true)?;
-            let deadline = Instant::now() + POPUP_WAIT;
-            let mut paste_el = None;
-            while Instant::now() < deadline {
-                for popup in win::popups_of_class(pids, POPUP_CLASS) {
-                    if let Some(found) = uia.find_menuitem(popup, "Paste") {
-                        paste_el = Some(found);
+        // Primary background paste: posted Ctrl+V works directly even when Paint has stayed in
+        // the background and its XAML `Edit -> Paste` menu item is still `[disabled]` (WinRT
+        // Clipboard.ContentChanged only fires for the foreground app), is locale-independent,
+        // and updates both the canvas and XAML toolbar/Undo state without taking focus.
+        let key_ok = act::behind(root, || act::post_key(root, &ctrl_v, "ctrl+v")).is_ok();
+        if !key_ok {
+            let edit = edit.ok_or("could not find Paint's Edit menu")?;
+            // Fallback: invoking `Select` via UIA forces Paint to re-evaluate `CanPaste` in the
+            // background without stealing focus, enabling `Edit -> Paste`.
+            if let Some(sel) = select_tool {
+                let _ = act::press_behind(sel, root);
+            }
+            act::behind(root, || -> Result<(), String> {
+                edit.element.expand(true)?;
+                let deadline = Instant::now() + POPUP_WAIT;
+                let mut paste_el = None;
+                while Instant::now() < deadline {
+                    for popup in win::popups_of_class(pids, POPUP_CLASS) {
+                        if let Some(found) = uia.find_menuitem(popup, "Paste") {
+                            paste_el = Some(found);
+                            break;
+                        }
+                    }
+                    if paste_el.is_some() {
                         break;
                     }
+                    thread::sleep(POPUP_POLL);
                 }
-                if paste_el.is_some() {
-                    break;
+                let Some(paste_el) = paste_el else {
+                    let _ = edit.element.expand(false);
+                    return Err("Paint's Edit -> Paste menu item did not appear".into());
+                };
+                if let Err(err) = paste_el.invoke() {
+                    let _ = edit.element.expand(false);
+                    return Err(err);
                 }
-                thread::sleep(POPUP_POLL);
-            }
-            let Some(paste_el) = paste_el else {
-                let _ = edit.element.expand(false);
-                return Err("Paint's Edit -> Paste menu item did not appear".into());
-            };
-            if let Err(err) = paste_el.invoke() {
-                let _ = edit.element.expand(false);
-                return Err(err);
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+        }
         // Give Paint time to decode the PNG from the clipboard before restoring the user's clipboard.
         thread::sleep(PASTE_READ_SETTLE);
         Ok(())
@@ -478,7 +494,6 @@ mod tests {
 
         struct PaintCleanup {
             hwnd: Hwnd,
-            child: std::process::Child,
         }
         impl Drop for PaintCleanup {
             fn drop(&mut self) {
@@ -498,38 +513,30 @@ mod tests {
                         }
                     }
                 }
-                let _ = self.child.try_wait();
             }
         }
 
         crate::uia::enter_com();
         let uia = Uia::new().expect("uia init");
-        let before_wins: std::collections::HashSet<Hwnd> = win::list().into_iter().filter(|w| win::is_paint(w.hwnd)).map(|w| w.hwnd).collect();
-        let fg_initial = win::foreground();
         let clip_before = apps::clipboard_text().ok();
 
-        let child = std::process::Command::new("mspaint").spawn().expect("spawn mspaint");
-        let mut cleanup = PaintCleanup { hwnd: 0, child };
-        for _ in 0..40 {
-            thread::sleep(Duration::from_millis(200));
-            if let Some(w) = win::list().into_iter().find(|w| win::is_paint(w.hwnd) && !before_wins.contains(&w.hwnd)) {
-                cleanup.hwnd = w.hwnd;
-                break;
-            }
-        }
-        let paint_hwnd = cleanup.hwnd;
-        assert_ne!(paint_hwnd, 0, "throwaway Paint window did not appear");
-
-        // Ensure Paint is in the background behind fg_initial if it self-activated on launch.
-        if win::foreground() == paint_hwnd && fg_initial != 0 && win::exists(fg_initial) {
-            let _ = win::bring_forward(fg_initial);
-            thread::sleep(Duration::from_millis(200));
-        }
+        // Launch Paint strictly in the background (matching `deskcrew launch mspaint`), never
+        // activating it at any point during the test.
+        let paint_hwnd = apps::launch("mspaint", "", false)
+            .expect("launch mspaint")
+            .expect("throwaway Paint window did not appear");
+        let _cleanup = PaintCleanup { hwnd: paint_hwnd };
+        assert_ne!(win::foreground(), paint_hwnd, "Paint must stay in the background after launch");
 
         let mut nodes = Vec::new();
         let mut hidden = 0;
         let mut quiet = Vec::new();
         uia.read(paint_hwnd, true, &mut nodes, &mut hidden, &mut quiet).expect("read Paint");
+        let undo_before = nodes.iter().find(|n| n.parts.role == "button" && n.parts.name == "Undo");
+        assert!(
+            undo_before.is_some_and(|u| u.parts.states.contains(&"disabled")),
+            "Paint Undo button should start disabled on fresh canvas"
+        );
 
         // Verify Route (d) fix: Size slider must NOT advertise legacy_default = true.
         if let Some(size_slider) = nodes.iter().find(|n| n.parts.role == "slider" && n.parts.name == "Size") {
@@ -540,7 +547,8 @@ mod tests {
         let (l, t, w, h) = canvas.img_rect;
         let pids = win::app_pids(paint_hwnd);
 
-        // 1. Test Route (c): background draw_via_paste without touching non-text clipboard formats.
+        // 1. Test Route (c): background draw_via_paste while Paint has NEVER been activated since
+        // the clipboard changed (Edit -> Paste is [disabled]).
         let fg_before_c1 = win::foreground();
         let stroke1 = vec![vec![
             (l as f32 + w as f32 * 0.2, t as f32 + h as f32 * 0.3),
@@ -553,18 +561,34 @@ mod tests {
         assert_eq!(fg_before_c1, fg_after_c1, "Route (c) paste #1 stole focus");
         assert_eq!(apps::clipboard_text().ok(), clip_before, "clipboard text changed after paste #1");
 
-        // 2. Test Route (b): if an uncovered point exists on Paint's canvas, test NoActivate + Pen.
-        let test_pt = (l + w / 3, t + h / 2);
+        // Verify Paint's Undo button became enabled immediately from Route (c) alone (before Route (b)).
+        let mut nodes_after_c = Vec::new();
+        let mut hc = 0;
+        let mut qc = Vec::new();
+        uia.read(paint_hwnd, true, &mut nodes_after_c, &mut hc, &mut qc).expect("read Paint after Route (c)");
+        let undo_after_c = nodes_after_c.iter().find(|n| n.parts.role == "button" && n.parts.name == "Undo");
+        assert!(
+            undo_after_c.is_some_and(|u| !u.parts.states.contains(&"disabled")),
+            "Paint Undo button should be enabled immediately after Route (c) draw_via_paste"
+        );
+
+        // 2. Test Route (b): if an uncovered point exists on Paint's canvas, test NoActivate + Pen
+        // with a multi-segment roof polyline (matching 430,480 550,360 670,480 geometry).
+        let test_pt = (l + w / 4, t + h / 2);
         if win::is_background(paint_hwnd) && win::owns_point(&[paint_hwnd], test_pt.0, test_pt.1) {
             let fg_before_b = win::foreground();
             let _no_act = win::NoActivate::apply(paint_hwnd).expect("apply NoActivate");
             let pen = Pen::new().expect("no pen");
             let stop = AtomicBool::new(false);
-            let path = vec![
-                (test_pt.0 as f32, test_pt.1 as f32),
-                (test_pt.0 as f32 + 120.0, test_pt.1 as f32 + 60.0),
-            ];
-            pen.stroke(&path, Button::Left, &stop, |_, _| {}).expect("pen stroke");
+            let roof = crate::real::trace(
+                &[
+                    (test_pt.0, test_pt.1),
+                    (test_pt.0 + 120, test_pt.1 - 120),
+                    (test_pt.0 + 240, test_pt.1),
+                ],
+                false,
+            );
+            pen.stroke(&roof, Button::Left, &stop, |_, _| {}).expect("pen stroke");
             drop(pen);
             drop(_no_act);
             let fg_after_b = win::foreground();

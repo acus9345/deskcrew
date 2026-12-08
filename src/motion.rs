@@ -363,7 +363,7 @@ pub fn pace(path: &[(f32, f32)], stop: &AtomicBool, visit: impl FnMut(usize, i32
 
 /// `pace` at another speed, in pixels a second.
 pub fn pace_at(path: &[(f32, f32)], speed: f32, stop: &AtomicBool, mut visit: impl FnMut(usize, i32, i32)) -> bool {
-    let started = Instant::now();
+    let mut started = Instant::now();
     let due_at = schedule(path, speed);
     for (at, point) in path.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
@@ -377,6 +377,14 @@ pub fn pace_at(path: &[(f32, f32)], speed: f32, stop: &AtomicBool, mut visit: im
             } else {
                 std::hint::spin_loop();
             }
+        }
+        // If OS sleep/preemption overshot `due`, shift `started` forward so subsequent points
+        // preserve their scheduled spacing instead of firing in a 0 ms catch-up burst (which
+        // win32k's InjectSyntheticPointerInput rejects with ERROR_INVALID_PARAMETER).
+        if let Some(overshoot) = started.elapsed().checked_sub(due)
+            && overshoot > Duration::from_millis(2)
+        {
+            started += overshoot;
         }
         visit(at, point.0.round() as i32, point.1.round() as i32);
     }
@@ -1310,5 +1318,28 @@ mod tests {
         assert!(!point_in_rect((f32::INFINITY, 20.0), (0, 0, 100, 100)));
         assert!(point_in_rect((i32::MAX as f32, 5.0), (i32::MAX - 10, 0, 20, 10)));
         assert!(!point_in_rect((10.0, 10.0), (0, 0, 0, 10)));
+    }
+
+    #[test]
+    fn pace_at_does_not_burst_after_stall() {
+        let path: Vec<Point> = (0..8).map(|i| (i as f32 * 10.0, 0.0)).collect();
+        let stop = AtomicBool::new(false);
+        let mut times = Vec::new();
+        let finished = pace_at(&path, 2000.0, &stop, |at, _, _| {
+            times.push(Instant::now());
+            if at == 2 {
+                // Simulate an OS preemption / 15.6ms timer overshoot stall mid-stroke.
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        assert!(finished);
+        assert_eq!(times.len(), 8);
+        // Points after the stall (indices 3..8) must remain paced instead of bursting in <0.5ms.
+        let post_stall_span = times[7].duration_since(times[3]);
+        assert!(
+            post_stall_span >= Duration::from_millis(10),
+            "expected post-stall points to stay paced, got span {:?}",
+            post_stall_span
+        );
     }
 }
