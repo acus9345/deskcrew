@@ -3633,6 +3633,14 @@ fn format_status(stopped: bool, names: &[&str], stop_keys_error: Option<u32>) ->
 pub fn run() {
     crate::overlay::make_aware();
     uia::enter_com();
+    // A window left unable to take focus by a deskcrew that crashed or was killed gets it back, and
+    // a panic now gives windows back before the process aborts.
+    win::recover_no_activate();
+    let earlier = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        win::release_all_no_activate();
+        earlier(info);
+    }));
     let Ok(mut listening) = Pipe::listen(true) else { return };
     let Ok(uia) = Uia::new() else { return };
     let stop = Arc::new(AtomicBool::new(false));
