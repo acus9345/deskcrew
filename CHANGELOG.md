@@ -6,6 +6,15 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.34] - 2026-12-08
+
+- **WinUI and Store apps in the background (Windows):** `click x,y`, `drag` and `draw` now work in WinUI, Store and WPF apps that are behind your window, without taking your focus or moving your pointer: the pen draws while the window is briefly kept from activating. Covered Windows 11 Paint still takes `draw`: the shape is rendered as a transparent image and pasted in, and your clipboard is put back.
+- **Agents ask before taking focus:** where there is no background way (a covered WinUI app other than Paint, or a minimized one), the reply says `--real` would bring the window forward and take your focus, and that the agent must ask you first. The skill says the same. Quiet mode still refuses `--real`.
+- **Smoother pen strokes:** a stroke delayed by the system no longer sends its points in a burst that Windows drops, which could leave kinks in lines.
+- **Fixed:** WinUI sliders and scroll areas no longer fail with a raw `0x80131509` error, and a minimized Paint is no longer reported as clicked when nothing happened.
+- **Safety:** if deskcrew crashes or is killed mid-stroke, the app it was drawing in still gets its focus behaviour back, when the service next starts.
+- New demo recording with the current cursor motion.
+
 ## [0.1.33] - 2026-11-27
 
 - **Browser control through CDP (Windows, macOS, Linux):** read and act on Chromium and Electron web pages directly through their live DOM instead of the OS accessibility tree, with zero added crate dependencies and no focus stealing or cursor movement. Supports open Shadow DOM, same-origin `<iframe>`s, `<canvas>` drawing, native and custom ARIA selects, password redaction, `table`, `is`, `shot`, `do`, `launch <browser> --cdp`, `cdp [status|on|off|port|tabs|use|goto|back|forward|reload]`, and direct tab targeting (`-w cdp`, `-w t1`, `-w cdp:<query>`).
