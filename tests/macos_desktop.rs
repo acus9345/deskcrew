@@ -711,7 +711,7 @@ fn macos_desktop_suite() {
     );
 
     // Person switches focus to `form` themselves: subsequent background commands must NOT yank focus back to `cover`.
-    let switched = activate_pid(form_pid);
+    let switched = activate_pid(form_pid) || (dc("person", &["focus", &title]).0 && frontmost_pid() == Some(form_pid));
     thread::sleep(Duration::from_millis(120));
     let (ok, reply) = dc(a, &["click", "Alpha"]);
     thread::sleep(Duration::from_millis(120));
@@ -721,7 +721,7 @@ fn macos_desktop_suite() {
         switched && ok && kept_front == Some(form_pid),
         format!("switched={switched} expected={form_pid} got={kept_front:?} | {reply}"),
     );
-    let _ = activate_pid(cover_pid);
+    let _ = activate_pid(cover_pid) || dc("person", &["focus", &cover_title]).0;
     thread::sleep(Duration::from_millis(120));
 
     // -------------------------------------------------------------------------
