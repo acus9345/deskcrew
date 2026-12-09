@@ -40,8 +40,12 @@ final class LoggingTextField: NSTextField {
     }
 
     override func setAccessibilityValue(_ value: Any?) {
-        super.setAccessibilityValue(value)
-        onValueChange?(self.stringValue)
+        if let s = value as? String {
+            self.stringValue = s
+        } else {
+            super.setAccessibilityValue(value)
+            onValueChange?(self.stringValue)
+        }
     }
 
     override func keyDown(with event: NSEvent) {

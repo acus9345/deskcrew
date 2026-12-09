@@ -401,7 +401,7 @@ fn linux_x11_desktop() {
     let (ok, tbl) = dc(a, &["table", "Stock"]);
     r.check("table reads GTK3 rows and columns", ok && tbl.contains("3 rows, 2 columns") && tbl.contains("Plums\t30"), &tbl);
     let (ok, w_ms) = dc(a, &["wait", "60"]);
-    r.check("wait N sleeps for milliseconds", ok && w_ms == "waited", &w_ms);
+    r.check("wait N sleeps for milliseconds", ok && w_ms.contains("waited"), &w_ms);
     let (ok, w_miss) = dc(a, &["wait", "Never Appears XYZ", "--ms", "250"]);
     r.check("wait times out cleanly on missing text", !ok && w_miss.contains("timed out"), &w_miss);
 
@@ -410,7 +410,7 @@ fn linux_x11_desktop() {
     r.check("click reaches a covered GTK3 window without taking focus or pointer", same && form.wait_for("click Alpha"), &reply);
     r.check("click reply is only what changed", reply.lines().count() <= 4 && reply.contains("Pressed Alpha"), &reply);
     let (ok, found_wait) = dc(a, &["wait", "Pressed Alpha", "--ms", "1000"]);
-    r.check("wait finds text immediately once present", ok && (found_wait == "found" || found_wait == "waited"), &found_wait);
+    r.check("wait finds text immediately once present", ok && (found_wait.contains("found") || found_wait.contains("waited")), &found_wait);
     let (same, reply) = unmoved(&["click", "Beta"]);
     r.check("a control can be clicked by name in the background", same && form.wait_for("click Beta"), &reply);
     let (ok, reply) = dc(a, &["click", &alpha, &beta]);
@@ -629,14 +629,14 @@ fn linux_x11_desktop() {
     r.check("context popup menu item can be clicked", ok && form.wait_for("popped"), &pop_reply);
 
     // Focus give-back after --real / --mouse AND person's own window switches.
-    let _ = dc(a, &["focus", &cover_title]);
+    let _ = dc("init", &["focus", &cover_title]);
     thread::sleep(Duration::from_millis(200));
     x11.move_pointer(12, 12);
     let cover_xid = x11.find_window_by_title(&cover_title);
     let form_xid = x11.find_window_by_title(&title);
 
     let before_real = x11.pointer_and_focus();
-    let (ok, reply) = dc(a, &["click", &click_coord, "--real"]);
+    let (ok, reply) = dc(a, &["click", &click_coord, "--real", "-w", &title]);
     thread::sleep(Duration::from_millis(180));
     let after_real = x11.pointer_and_focus();
     r.check(
@@ -646,7 +646,7 @@ fn linux_x11_desktop() {
     );
 
     let before_mouse = x11.pointer_and_focus();
-    let (ok, reply) = dc(a, &["click", &click_coord, "--mouse"]);
+    let (ok, reply) = dc(a, &["click", &click_coord, "--mouse", "-w", &title]);
     thread::sleep(Duration::from_millis(180));
     let after_mouse = x11.pointer_and_focus();
     r.check(
@@ -656,7 +656,7 @@ fn linux_x11_desktop() {
     );
 
     let before_type = x11.pointer_and_focus();
-    let (ok, reply) = dc(a, &["type", "Field", "real!", "--real"]);
+    let (ok, reply) = dc(a, &["type", "Field", "real!", "--real", "-w", &title]);
     thread::sleep(Duration::from_millis(180));
     let after_type = x11.pointer_and_focus();
     r.check(

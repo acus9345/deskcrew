@@ -60,6 +60,14 @@ pub fn image_of(frame: &Frame) -> Option<Owned> {
     }
 }
 
+/// Execution order for Vision OCR: hardware-accelerated first, then CPU-only fallback for
+/// virtualized/headless Macs where Metal or the Neural Engine is unavailable.
+const VISION_CPU_MODES: [bool; 2] = [false, true];
+
+fn should_retry_cpu(cpu_only: bool, succeeded: bool) -> bool {
+    !succeeded && !cpu_only
+}
+
 pub fn read_text(frame: &Frame) -> Result<Vec<Text>, String> {
     let Some(expected) = frame_byte_len(frame.w, frame.h, frame.pixels.len()) else {
         return Ok(Vec::new());
@@ -70,48 +78,57 @@ pub fn read_text(frame: &Frame) -> Result<Vec<Text>, String> {
     }
     let image = image_of(&opaque).ok_or("could not hand the picture to Vision")?;
     autoreleasepool(|_| unsafe {
-        let request: *mut AnyObject = msg_send![class!(VNRecognizeTextRequest), new];
-        if request.is_null() {
-            return Err("Vision is not available".to_string());
-        }
-        let _: () = msg_send![request, setRecognitionLevel: 0isize];
-        let _: () = msg_send![request, setUsesLanguageCorrection: true];
-        let options: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
-        let handler: *mut AnyObject = msg_send![class!(VNImageRequestHandler), alloc];
-        let handler: *mut AnyObject = msg_send![handler, initWithCGImage: image.0 as *mut AnyObject, options: options];
-        let requests: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: request];
-        let mut error: *mut AnyObject = null_mut();
-        let done: bool = msg_send![handler, performRequests: requests, error: &mut error];
-        let _: () = msg_send![handler, release];
-        if !done {
+        for cpu_only in VISION_CPU_MODES {
+            let request: *mut AnyObject = msg_send![class!(VNRecognizeTextRequest), new];
+            if request.is_null() {
+                return Err("Vision is not available".to_string());
+            }
+            let _: () = msg_send![request, setRecognitionLevel: 0isize];
+            let _: () = msg_send![request, setUsesLanguageCorrection: true];
+            if cpu_only {
+                let _: () = msg_send![request, setUsesCPUOnly: true];
+            }
+            let options: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
+            let handler: *mut AnyObject = msg_send![class!(VNImageRequestHandler), alloc];
+            let handler: *mut AnyObject = msg_send![handler, initWithCGImage: image.0 as *mut AnyObject, options: options];
+            let requests: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: request];
+            let mut error: *mut AnyObject = null_mut();
+            let done: bool = msg_send![handler, performRequests: requests, error: &mut error];
+            let _: () = msg_send![handler, release];
+            if !done {
+                let _: () = msg_send![request, release];
+                if should_retry_cpu(cpu_only, done) {
+                    continue;
+                }
+                return Err("Vision could not read the picture".to_string());
+            }
+            let results: *mut AnyObject = msg_send![request, results];
+            let count: usize = if results.is_null() { 0 } else { msg_send![results, count] };
+            let mut out = Vec::new();
+            for at in 0..count.min(MAX_TEXT_LINES) {
+                let observation: *mut AnyObject = msg_send![results, objectAtIndex: at];
+                let candidates: *mut AnyObject = msg_send![observation, topCandidates: 1usize];
+                let best: *mut AnyObject = msg_send![candidates, firstObject];
+                if best.is_null() {
+                    continue;
+                }
+                let string: *mut AnyObject = msg_send![best, string];
+                let utf8: *const c_char = msg_send![string, UTF8String];
+                if utf8.is_null() {
+                    continue;
+                }
+                let text = CStr::from_ptr(utf8).to_string_lossy().into_owned();
+                // Vision measures from the bottom left, as a share of the picture.
+                let bounds: CGRect = msg_send![observation, boundingBox];
+                let rect = vision_box_to_rect(bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height, frame.w, frame.h);
+                if !text.trim().is_empty() {
+                    out.push(Text { text, rect });
+                }
+            }
             let _: () = msg_send![request, release];
-            return Err("Vision could not read the picture".to_string());
+            return Ok(out);
         }
-        let results: *mut AnyObject = msg_send![request, results];
-        let count: usize = if results.is_null() { 0 } else { msg_send![results, count] };
-        let mut out = Vec::new();
-        for at in 0..count.min(MAX_TEXT_LINES) {
-            let observation: *mut AnyObject = msg_send![results, objectAtIndex: at];
-            let candidates: *mut AnyObject = msg_send![observation, topCandidates: 1usize];
-            let best: *mut AnyObject = msg_send![candidates, firstObject];
-            if best.is_null() {
-                continue;
-            }
-            let string: *mut AnyObject = msg_send![best, string];
-            let utf8: *const c_char = msg_send![string, UTF8String];
-            if utf8.is_null() {
-                continue;
-            }
-            let text = CStr::from_ptr(utf8).to_string_lossy().into_owned();
-            // Vision measures from the bottom left, as a share of the picture.
-            let bounds: CGRect = msg_send![observation, boundingBox];
-            let rect = vision_box_to_rect(bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height, frame.w, frame.h);
-            if !text.trim().is_empty() {
-                out.push(Text { text, rect });
-            }
-        }
-        let _: () = msg_send![request, release];
-        Ok(out)
+        Err("Vision could not read the picture".to_string())
     })
 }
 
@@ -143,5 +160,14 @@ mod tests {
     fn vision_box_flips_bottom_left_origin_to_top_left_pixels() {
         // Vision bottom-left (0.25, 0.60) size (0.50, 0.20) in a 400x200 frame -> top-left y = (1 - 0.60 - 0.20)*200 = 40.
         assert_eq!(vision_box_to_rect(0.25, 0.60, 0.50, 0.20, 400, 200), (100, 40, 200, 40));
+    }
+
+    #[test]
+    fn vision_cpu_fallback_retries_only_after_gpu_failure() {
+        assert_eq!(VISION_CPU_MODES, [false, true]);
+        assert!(should_retry_cpu(false, false));
+        assert!(!should_retry_cpu(false, true));
+        assert!(!should_retry_cpu(true, false));
+        assert!(!should_retry_cpu(true, true));
     }
 }

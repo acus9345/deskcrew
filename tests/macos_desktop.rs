@@ -27,6 +27,9 @@ struct CGPoint {
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
+    fn AXUIElementCreateSystemWide() -> *const c_void;
+    fn AXUIElementCopyAttributeValue(element: *const c_void, attribute: *const c_void, value: *mut *const c_void) -> i32;
+    fn AXUIElementGetPid(element: *const c_void, pid: *mut i32) -> i32;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -39,6 +42,7 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
+    fn CFStringCreateWithBytes(alloc: *const c_void, bytes: *const u8, num_bytes: isize, encoding: u32, is_external: u8) -> *const c_void;
 }
 
 #[link(name = "AppKit", kind = "framework")]
@@ -71,6 +75,30 @@ fn pointer_pos() -> (i32, i32) {
 }
 
 fn frontmost_pid() -> Option<i32> {
+    // Query AXFocusedApplication directly so this CLI test process sees live focus changes
+    // without running an NSRunLoop (NSWorkspace.frontmostApplication caches without a runloop).
+    unsafe {
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return None;
+        }
+        let attr_bytes = b"AXFocusedApplication";
+        let attr = CFStringCreateWithBytes(std::ptr::null(), attr_bytes.as_ptr(), attr_bytes.len() as isize, 0x0800_0100, 0);
+        let mut app: *const c_void = std::ptr::null();
+        let err = if attr.is_null() { -1 } else { AXUIElementCopyAttributeValue(sys, attr, &mut app) };
+        if !attr.is_null() {
+            CFRelease(attr);
+        }
+        CFRelease(sys);
+        if err == 0 && !app.is_null() {
+            let mut pid: i32 = 0;
+            let got = AXUIElementGetPid(app, &mut pid);
+            CFRelease(app);
+            if got == 0 && pid > 0 {
+                return Some(pid);
+            }
+        }
+    }
     autoreleasepool(|_| unsafe {
         let ws: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
         let app: *mut AnyObject = msg_send![ws, frontmostApplication];
@@ -360,7 +388,7 @@ fn macos_desktop_suite() {
     let (ok, reply) = dc(a, &["scroll", "Rows", "down", "2"]);
     r.check("a scrollable list scrolls", ok, &reply);
 
-    let (ok, reply) = dc(a, &["wait", "Pressed Alpha", "--ms", "2000"]);
+    let (ok, reply) = dc(a, &["wait", "Pressed Beta", "--ms", "2000"]);
     r.check("wait succeeds when text is present", ok && (reply.contains("found") || reply.contains("waited")), &reply);
     let (ok, reply) = dc(a, &["wait", "never-appears-xyz", "--ms", "300"]);
     r.check("wait times out cleanly for missing text", !ok && reply.contains("timed out"), &reply);

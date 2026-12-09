@@ -60,9 +60,106 @@ fn aim(event: CGEventRef, window: u32) {
     }
 }
 
+/// Convert top-left screen points (CoreGraphics coordinates) to window-local AppKit bottom-left points.
+fn screen_to_window_local(at: (f64, f64), window_rect: (i32, i32, i32, i32)) -> CGPoint {
+    CGPoint {
+        x: at.0 - window_rect.0 as f64,
+        y: (window_rect.1 + window_rect.3) as f64 - at.1,
+    }
+}
+
+#[allow(non_upper_case_globals)]
+fn ns_mouse_event_type(cg_kind: u32) -> Option<usize> {
+    Some(match cg_kind {
+        kCGEventLeftMouseDown => 1,
+        kCGEventLeftMouseUp => 2,
+        kCGEventRightMouseDown => 3,
+        kCGEventRightMouseUp => 4,
+        kCGEventMouseMoved => 5,
+        kCGEventLeftMouseDragged => 6,
+        kCGEventRightMouseDragged => 7,
+        kCGEventOtherMouseDown => 25,
+        kCGEventOtherMouseUp => 26,
+        kCGEventOtherMouseDragged => 27,
+        _ => return None,
+    })
+}
+
+/// Build a mouse `CGEvent` aimed at `window`. Creating it via `NSEvent.mouseEventWithType:...`
+/// embeds the target `windowNumber` and `locationInWindow` inside the underlying `CGEvent` so
+/// AppKit routes background `CGEventPostToPid` clicks and strokes straight to a covered window.
+#[allow(clippy::too_many_arguments, non_upper_case_globals)]
+fn make_mouse_event(
+    kind: u32,
+    at: (f64, f64),
+    code: u32,
+    number: i64,
+    click_count: isize,
+    flags: u64,
+    window: u32,
+    window_rect: Option<(i32, i32, i32, i32)>,
+) -> CGEventRef {
+    let mut event: CGEventRef = std::ptr::null_mut();
+    if window != 0
+        && let Some(rect) = window_rect
+        && let Some(ns_type) = ns_mouse_event_type(kind)
+    {
+        let local = screen_to_window_local(at, rect);
+        let pressure: f32 = if matches!(
+            kind,
+            kCGEventLeftMouseDown
+                | kCGEventRightMouseDown
+                | kCGEventOtherMouseDown
+                | kCGEventLeftMouseDragged
+                | kCGEventRightMouseDragged
+                | kCGEventOtherMouseDragged
+        ) {
+            1.0
+        } else {
+            0.0
+        };
+        event = objc2::rc::autoreleasepool(|_| unsafe {
+            let info: *mut objc2::runtime::AnyObject = objc2::msg_send![objc2::class!(NSProcessInfo), processInfo];
+            let timestamp: f64 = if info.is_null() { 0.0 } else { objc2::msg_send![info, systemUptime] };
+            let ns_ev: *mut objc2::runtime::AnyObject = objc2::msg_send![
+                objc2::class!(NSEvent),
+                mouseEventWithType: ns_type,
+                location: local,
+                modifierFlags: flags as usize,
+                timestamp: timestamp,
+                windowNumber: window as isize,
+                context: std::ptr::null_mut::<objc2::runtime::AnyObject>(),
+                eventNumber: 0isize,
+                clickCount: click_count,
+                pressure: pressure
+            ];
+            if ns_ev.is_null() {
+                return std::ptr::null_mut();
+            }
+            let cg: CGEventRef = objc2::msg_send![ns_ev, CGEvent];
+            if cg.is_null() {
+                return std::ptr::null_mut();
+            }
+            CFRetain(cg as CFTypeRef) as CGEventRef
+        });
+    }
+    if event.is_null() {
+        event = unsafe { CGEventCreateMouseEvent(null(), kind, CGPoint { x: at.0, y: at.1 }, code) };
+    }
+    if !event.is_null() {
+        unsafe {
+            CGEventSetIntegerValueField(event, kCGMouseEventClickState, click_count as i64);
+            CGEventSetIntegerValueField(event, kCGMouseEventButtonNumber, number);
+            CGEventSetFlags(event, flags);
+        }
+        aim(event, window);
+    }
+    event
+}
+
 /// A click at a screen point, in points, aimed at one window of the app, with modifier keys held.
 pub fn click(pid: i32, window: u32, at: (f64, f64), button: Button, count: u32, flags: u64, hold: Duration) -> Result<(), String> {
-    let at = CGPoint { x: at.0, y: at.1 };
+    let window_rect = super::apps::find(window).map(|w| w.rect);
     let (down, up, code, number) = match button {
         Button::Left => (kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGMouseButtonLeft, 0),
         Button::Right => (kCGEventRightMouseDown, kCGEventRightMouseUp, kCGMouseButtonRight, 1),
@@ -72,15 +169,7 @@ pub fn click(pid: i32, window: u32, at: (f64, f64), button: Button, count: u32, 
     };
     for click in 1..=count {
         for (idx, kind) in [down, up].into_iter().enumerate() {
-            let event = unsafe { CGEventCreateMouseEvent(null(), kind, at, code) };
-            if !event.is_null() {
-                unsafe {
-                    CGEventSetIntegerValueField(event, kCGMouseEventClickState, click as i64);
-                    CGEventSetIntegerValueField(event, kCGMouseEventButtonNumber, number);
-                    CGEventSetFlags(event, flags);
-                }
-            }
-            aim(event, window);
+            let event = make_mouse_event(kind, at, code, number, click as isize, flags, window, window_rect);
             post(To::App(pid), event)?;
             thread::sleep(if idx == 0 { hold.max(CLICK_GAP) } else { CLICK_GAP });
         }
@@ -90,8 +179,8 @@ pub fn click(pid: i32, window: u32, at: (f64, f64), button: Button, count: u32, 
 
 /// The pointer passing over a point, so hover effects and tooltips show.
 pub fn hover(pid: i32, window: u32, x: f64, y: f64) -> Result<(), String> {
-    let event = unsafe { CGEventCreateMouseEvent(null(), kCGEventMouseMoved, CGPoint { x, y }, kCGMouseButtonLeft) };
-    aim(event, window);
+    let window_rect = super::apps::find(window).map(|w| w.rect);
+    let event = make_mouse_event(kCGEventMouseMoved, (x, y), kCGMouseButtonLeft, 0, 0, 0, window, window_rect);
     post(To::App(pid), event)
 }
 
@@ -106,6 +195,7 @@ pub fn stroke(
     moved: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<bool, String> {
     let Some(&first) = points.first() else { return Ok(true) };
+    let window_rect = super::apps::find(window).map(|w| w.rect);
     let (down, up, drag, code, number) = match button {
         Button::Left => (kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGEventLeftMouseDragged, kCGMouseButtonLeft, 0),
         Button::Right => (kCGEventRightMouseDown, kCGEventRightMouseUp, kCGEventRightMouseDragged, kCGMouseButtonRight, 1),
@@ -113,17 +203,7 @@ pub fn stroke(
         Button::Back => (kCGEventOtherMouseDown, kCGEventOtherMouseUp, kCGEventOtherMouseDragged, 3, 3),
         Button::Forward => (kCGEventOtherMouseDown, kCGEventOtherMouseUp, kCGEventOtherMouseDragged, 4, 4),
     };
-    let make = |kind: u32, (x, y): (f64, f64)| {
-        let event = unsafe { CGEventCreateMouseEvent(null(), kind, CGPoint { x, y }, code) };
-        if !event.is_null() {
-            unsafe {
-                CGEventSetIntegerValueField(event, kCGMouseEventButtonNumber, number);
-                CGEventSetFlags(event, flags);
-            }
-        }
-        aim(event, window);
-        event
-    };
+    let make = |kind: u32, pt: (f64, f64)| make_mouse_event(kind, pt, code, number, 1, flags, window, window_rect);
     post(To::App(pid), make(down, first))?;
     let mut last = first;
     let mut finished = true;
@@ -427,5 +507,16 @@ mod tests {
         assert!(Button::named("back") == Some(Button::Back));
         assert!(Button::named("forward") == Some(Button::Forward));
         assert!(Button::named("side").is_none());
+    }
+
+    #[test]
+    fn screen_to_window_local_flips_y_into_appkit_window_coords() {
+        let win = (140, 100, 680, 488);
+        assert_eq!(screen_to_window_local((140.0, 100.0), win), CGPoint { x: 0.0, y: 488.0 });
+        assert_eq!(screen_to_window_local((240.0, 300.0), win), CGPoint { x: 100.0, y: 288.0 });
+        assert_eq!(screen_to_window_local((820.0, 588.0), win), CGPoint { x: 680.0, y: 0.0 });
+        assert_eq!(ns_mouse_event_type(kCGEventLeftMouseDown), Some(1));
+        assert_eq!(ns_mouse_event_type(kCGEventOtherMouseDragged), Some(27));
+        assert_eq!(ns_mouse_event_type(999), None);
     }
 }

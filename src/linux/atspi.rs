@@ -457,6 +457,16 @@ fn is_clipped_node(role: Option<&str>, rect: Bounds, window: Bounds) -> bool {
     outside(rect, window)
 }
 
+/// Whether a listed control should be counted as off-screen/hidden when `all` is false.
+/// Submenu items under a currently selected menu bar item stay visible even when a headless
+/// Wayland compositor does not map the popup surface (so GTK leaves `SHOWING` unset).
+fn is_hidden_node(role: Option<&str>, state: u64, rect: Bounds, window: Bounds, in_selected_menu: bool) -> bool {
+    if in_selected_menu && role == Some("menuitem") && has(state, VISIBLE) {
+        return false;
+    }
+    (!has(state, SHOWING) && role != Some("pane")) || is_clipped_node(role, rect, window)
+}
+
 struct Walk<'a> {
     nodes: &'a mut Vec<Node>,
     hidden: &'a mut usize,
@@ -467,7 +477,7 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    fn walk(&mut self, obj: &Obj, parent: &str, row: Option<usize>, depth: usize) {
+    fn walk(&mut self, obj: &Obj, parent: &str, row: Option<usize>, depth: usize, in_selected_menu: bool) {
         if depth > MAX_DEPTH || self.seen >= MAX_NODES || !self.visited.insert(obj.clone()) {
             return;
         }
@@ -482,7 +492,9 @@ impl Walk<'_> {
         }
         // Only prune subtrees that are neither VISIBLE nor SHOWING: Chromium, Electron, Qt and GTK
         // containers routinely set VISIBLE without SHOWING while their child controls are SHOWING.
-        if !self.all && depth > 0 && !has(state, VISIBLE) && !has(state, SHOWING) {
+        // Also descend through a selected menu's popup container on headless Wayland where the
+        // popup surface may not be mapped yet.
+        if !self.all && depth > 0 && !in_selected_menu && !has(state, VISIBLE) && !has(state, SHOWING) {
             return;
         }
         let need_ifaces = matches!(role_name.as_str(), "text" | "paragraph") || role(&role_name, false).is_some();
@@ -523,7 +535,7 @@ impl Walk<'_> {
                 }
             }
             for child in children(obj) {
-                self.walk(&child, &name, row, depth + 1);
+                self.walk(&child, &name, row, depth + 1, false);
             }
             return;
         }
@@ -538,7 +550,7 @@ impl Walk<'_> {
         };
         let mut own = row;
         if listed {
-            if !self.all && ((!has(state, SHOWING) && role != Some("pane")) || is_clipped_node(role, rect, self.window)) {
+            if !self.all && is_hidden_node(role, state, rect, self.window, in_selected_menu) {
                 *self.hidden += 1;
             } else {
                 let role = role.unwrap_or_default();
@@ -590,8 +602,10 @@ impl Walk<'_> {
             return;
         }
         let shown = if listed { name.as_str() } else { parent };
+        let child_in_selected_menu =
+            (role == Some("menuitem") && has(state, SELECTED)) || (in_selected_menu && matches!(role_name.as_str(), "menu" | "popup menu"));
         for child in children(obj) {
-            self.walk(&child, shown, own, depth + 1);
+            self.walk(&child, shown, own, depth + 1, child_in_selected_menu);
         }
     }
 }
@@ -610,7 +624,7 @@ pub fn read(frame: &Obj, window: Bounds, all: bool) -> (Vec<Node>, usize) {
     let mut hidden = 0;
     let mut walk = Walk { nodes: &mut nodes, hidden: &mut hidden, window, all, seen: 0, visited: std::collections::HashSet::new() };
     for child in children(frame) {
-        walk.walk(&child, "", None, 1);
+        walk.walk(&child, "", None, 1, false);
     }
     (nodes, hidden)
 }
@@ -1183,5 +1197,17 @@ mod tests {
         assert!(selection_matches("Green", None, Some(" Green "), "Colour"));
         assert!(selection_matches("Green", None, None, "Green"));
         assert!(!selection_matches("Green", Some("Red"), Some("Red"), "Colour"));
+    }
+
+    #[test]
+    fn selected_submenu_items_stay_visible_without_showing_state() {
+        let visible_only = 1u64 << VISIBLE;
+        // On headless Wayland, a submenu item under a selected menu bar item may be VISIBLE
+        // without SHOWING and with a zero rect; it must still be listed.
+        assert!(!is_hidden_node(Some("menuitem"), visible_only, (0, 0, 0, 0), (0, 0, 0, 0), true));
+        // Outside a selected menu, an unshown menuitem stays hidden.
+        assert!(is_hidden_node(Some("menuitem"), visible_only, (0, 0, 0, 0), (0, 0, 0, 0), false));
+        // Non-menu controls without SHOWING still stay hidden even inside a selected menu.
+        assert!(is_hidden_node(Some("button"), visible_only, (0, 0, 0, 0), (0, 0, 0, 0), true));
     }
 }
