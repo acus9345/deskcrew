@@ -705,7 +705,6 @@ impl Service {
 
     fn read(&self, tracked: &Tracked, view: &mut View, all: bool) -> Result<(), String> {
         let window = self.window_of(tracked)?;
-        view.ocr_hits.clear();
         let bus_result = atspi::bus();
         if let Err(err) = bus_result {
             if tracked.x11.is_some() {
@@ -962,7 +961,10 @@ impl Service {
         }
         let result = work();
         thread::sleep(FRONT_SETTLE);
-        let still_ours = should_restore_front(xid, before, x::front());
+        let target_pid = x::find(xid).map(|w| w.pid).unwrap_or(0);
+        let after = x::front();
+        let after_pid = after.and_then(|id| x::find(id).map(|w| w.pid)).filter(|&p| p > 0);
+        let still_ours = should_restore_front(xid, target_pid, before, after, after_pid);
         if still_ours && let Some(window) = before {
             let _ = x::activate(window);
         }
@@ -2932,8 +2934,9 @@ pub fn run() {
     service.release(true);
 }
 
-fn should_restore_front(target_xid: u32, before: Option<u32>, after: Option<u32>) -> bool {
-    matches!(before, Some(prev) if prev != target_xid) && after == Some(target_xid)
+fn should_restore_front(target_xid: u32, target_pid: u32, before: Option<u32>, after: Option<u32>, after_pid: Option<u32>) -> bool {
+    matches!(before, Some(prev) if prev != target_xid)
+        && (after == Some(target_xid) || (target_pid > 0 && after_pid == Some(target_pid)))
 }
 
 fn should_restore_keyboard(
@@ -3036,13 +3039,15 @@ mod tests {
     #[test]
     fn should_restore_front_preserves_person_switch_to_third_window() {
         // Normal --real/--mouse give-back: A -> B -> still B => restore A.
-        assert!(should_restore_front(200, Some(100), Some(200)));
-        // Person switched to third window C during action: never yank back to A.
-        assert!(!should_restore_front(200, Some(100), Some(300)));
+        assert!(should_restore_front(200, 42, Some(100), Some(200), Some(42)));
+        // Same target PID under a different X11 sub-window/focus window still restores A.
+        assert!(should_restore_front(200, 42, Some(100), Some(201), Some(42)));
+        // Person switched to third window C (different PID) during action: never yank back to A.
+        assert!(!should_restore_front(200, 42, Some(100), Some(300), Some(99)));
         // Target was already active before: no restore needed.
-        assert!(!should_restore_front(200, Some(200), Some(200)));
+        assert!(!should_restore_front(200, 42, Some(200), Some(200), Some(42)));
         // No previous window: nothing to restore.
-        assert!(!should_restore_front(200, None, Some(200)));
+        assert!(!should_restore_front(200, 42, None, Some(200), Some(42)));
     }
 
     #[test]

@@ -151,6 +151,10 @@ pub fn pid_of_app(name: &str) -> Option<i32> {
     }
 }
 
+fn should_try_ax_frontmost(ns_asked: bool, front: Option<i32>, target_pid: i32) -> bool {
+    target_pid > 0 && (!ns_asked || front != Some(target_pid))
+}
+
 /// Bring an app to the front. True once it is there.
 pub fn activate(pid: i32) -> bool {
     use objc2::runtime::AnyObject;
@@ -163,7 +167,11 @@ pub fn activate(pid: i32) -> bool {
             done
         }
     };
-    if !asked {
+    if should_try_ax_frontmost(asked, front_pid(), pid)
+        && let Some(app_el) = Owned::new(unsafe { AXUIElementCreateApplication(pid) })
+    {
+        let _ = ax::set_bool(&app_el, "AXFrontmost", true);
+    } else if !asked {
         return false;
     }
     for _ in 0..20 {
@@ -418,4 +426,17 @@ pub fn set_clipboard(text: Option<&str>) -> Result<(), String> {
         let done: bool = msg_send![board, setString: ns_string(text), forType: kind];
         if done { Ok(()) } else { Err("macOS refused the clipboard text".into()) }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ax_frontmost_fallback_runs_when_ns_activation_does_not_switch() {
+        assert!(should_try_ax_frontmost(false, Some(10), 42));
+        assert!(should_try_ax_frontmost(true, Some(10), 42));
+        assert!(!should_try_ax_frontmost(true, Some(42), 42));
+        assert!(!should_try_ax_frontmost(false, Some(10), 0));
+    }
 }

@@ -28,7 +28,9 @@ struct CGPoint {
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXUIElementCreateSystemWide() -> *const c_void;
+    fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
     fn AXUIElementCopyAttributeValue(element: *const c_void, attribute: *const c_void, value: *mut *const c_void) -> i32;
+    fn AXUIElementSetAttributeValue(element: *const c_void, attribute: *const c_void, value: *const c_void) -> i32;
     fn AXUIElementGetPid(element: *const c_void, pid: *mut i32) -> i32;
 }
 
@@ -41,6 +43,7 @@ unsafe extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFBooleanTrue: *const c_void;
     fn CFRelease(cf: *const c_void);
     fn CFStringCreateWithBytes(alloc: *const c_void, bytes: *const u8, num_bytes: isize, encoding: u32, is_external: u8) -> *const c_void;
 }
@@ -117,12 +120,18 @@ fn pointer_and_focus() -> ((i32, i32), Option<i32>) {
 fn activate_pid(pid: i32) -> bool {
     autoreleasepool(|_| unsafe {
         let app: *mut AnyObject = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
-        if app.is_null() {
-            return false;
+        if !app.is_null() {
+            let _: bool = msg_send![app, activateWithOptions: 2usize];
         }
-        let asked: bool = msg_send![app, activateWithOptions: 2usize];
-        if !asked {
-            return false;
+        let ax_app = AXUIElementCreateApplication(pid);
+        if !ax_app.is_null() {
+            let attr_bytes = b"AXFrontmost";
+            let attr = CFStringCreateWithBytes(std::ptr::null(), attr_bytes.as_ptr(), attr_bytes.len() as isize, 0x0800_0100, 0);
+            if !attr.is_null() {
+                let _ = AXUIElementSetAttributeValue(ax_app, attr, kCFBooleanTrue);
+                CFRelease(attr);
+            }
+            CFRelease(ax_app);
         }
         for _ in 0..25 {
             if frontmost_pid() == Some(pid) {
@@ -617,7 +626,8 @@ fn macos_desktop_suite() {
         // Vision OCR on the AX-invisible OcrCanvasView via see's blind_spot.
         let (ok, ocr_see) = dc(a, &["see", "-f"]);
         let ocr_found = ok && (ocr_see.contains("VISION") || ocr_see.contains("TARGET") || ocr_see.contains("CANVAS"));
-        r.check("Vision OCR reads text drawn on an AX-invisible canvas", ocr_found, &ocr_see);
+        let ocr_tail = ocr_see.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
+        r.check("Vision OCR reads text drawn on an AX-invisible canvas", ocr_found, &ocr_tail);
         if let Some(pt) = parse_ocr_point(&ocr_see, "TARGET")
             .or_else(|| parse_ocr_point(&ocr_see, "VISION"))
             .or_else(|| parse_ocr_point(&ocr_see, "CANVAS"))

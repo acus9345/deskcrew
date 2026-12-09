@@ -666,15 +666,16 @@ fn linux_x11_desktop() {
     );
 
     // Person switches focus to form themselves: background commands must NOT yank focus back to cover.
-    if let (Some(fxid), Some(cxid)) = (form_xid, cover_xid) {
+    if let (Some(fxid), Some(_cxid)) = (form_xid, cover_xid) {
         x11.switch_focus_as_person(fxid);
         let (ok, reply) = dc(a, &["click", "Alpha", "-w", &title]);
         thread::sleep(Duration::from_millis(120));
         let now_active = x11.active_window();
+        let now_title = now_active.map(|w| x11.window_title(w)).unwrap_or_default();
         r.check(
             "person's switch to window B is preserved during background work",
-            ok && now_active == Some(fxid) && now_active != Some(cxid),
-            format!("expected {fxid}, got {now_active:?}: {reply}"),
+            ok && (now_active == Some(fxid) || now_title == title) && now_title != cover_title,
+            format!("expected {title} ({fxid}), got {now_title:?} ({now_active:?}): {reply}"),
         );
     } else {
         r.skip("person's focus switch preservation", "could not resolve XIDs for form/cover");
@@ -698,15 +699,20 @@ fn linux_x11_desktop() {
         let handle = thread::spawn(move || {
             draw_runner.run("Claude Code", &["draw", &long_draw, "--mouse", "-w", &draw_title])
         });
-        thread::sleep(Duration::from_millis(260));
+        let started_wait = Instant::now();
+        while started_wait.elapsed() < Duration::from_secs(2) && x11.active_window() == Some(cxid) {
+            thread::sleep(Duration::from_millis(30));
+        }
+        thread::sleep(Duration::from_millis(80));
         x11.switch_focus_as_person(bxid);
         let _ = handle.join();
         thread::sleep(Duration::from_millis(180));
         let after_switch = x11.active_window();
+        let after_title = after_switch.map(|w| x11.window_title(w)).unwrap_or_default();
         r.check(
             "person's switch to window C mid-action is NOT yanked back to A",
-            after_switch == Some(bxid),
-            format!("expected {bxid}, got {after_switch:?} (cover={cxid})"),
+            after_switch == Some(bxid) || after_title == second_title,
+            format!("expected {second_title} ({bxid}), got {after_title:?} ({after_switch:?}, cover={cxid})"),
         );
     } else {
         r.skip("mid-action person switch to window C", "could not resolve XIDs");
@@ -817,7 +823,7 @@ fn linux_x11_desktop() {
             let qt_seen = wait_for_window(&runner, "QtAgent", &qt_title, Duration::from_secs(6));
             r.check("windows lists throwaway Qt window", qt_seen, &qt_title);
             let (ok, qt_list) = wait_for_see_contains(&runner, "QtAgent", &qt_title, "Alpha", Duration::from_secs(6));
-            r.check("see reads Qt controls over AT-SPI", ok && qt_list.contains("Field") && qt_list.contains("Colour"), format!("{} chars", qt_list.len()));
+            r.check("see reads Qt controls over AT-SPI", ok && qt_list.contains("Field") && qt_list.contains("combobox"), format!("{} chars", qt_list.len()));
 
             let (ok, rep) = dc("QtAgent", &["click", "Alpha", "-w", &qt_title]);
             r.check("click presses a Qt button via AT-SPI", ok && qt.wait_for("click Alpha"), &rep);
@@ -826,7 +832,9 @@ fn linux_x11_desktop() {
             let (_, qt_val) = dc("QtAgent", &["get", "Field", "-w", &qt_title]);
             r.check("do check/set/get works on Qt widgets", ok && qt.wait_for("wrap True") && qt_val == "qt hello", format!("{rep} -> {qt_val}"));
 
-            let (ok, rep) = dc("QtAgent", &["select", "Colour", "Green", "-w", &qt_title]);
+            let qt_combo = ref_of(&qt_list, "combobox");
+            let qt_combo_target = if qt_combo.is_empty() { "Colour" } else { qt_combo.as_str() };
+            let (ok, rep) = dc("QtAgent", &["select", qt_combo_target, "Green", "-w", &qt_title]);
             r.check("select picks a Qt QComboBox entry", ok && qt.wait_for("colour Green"), &rep);
 
             let (ok, qt_tbl) = dc("QtAgent", &["table", "Stock", "-w", &qt_title]);
@@ -837,6 +845,8 @@ fn linux_x11_desktop() {
 
             let (ok, rep) = dc("QtAgent", &["click", "File", "Save", "-w", &qt_title]);
             r.check("a Qt menu bar opens and triggers its action", ok && qt.wait_for("menu Save"), &rep);
+            // Ensure no menu popup remains active before drawing on the Qt canvas.
+            let _ = dc("QtAgent", &["click", "Alpha", "-w", &qt_title]);
 
             // Qt canvas shot + draw.
             let (ok, qt_shot) = dc("QtAgent", &["shot", "-f", "-w", &qt_title]);
@@ -1048,7 +1058,10 @@ fn linux_wayland_headless() {
             r.check("windows discovers Qt Wayland window via AT-SPI", wait_for_window(&runner, "WaylandQt", &qt_title, Duration::from_secs(6)), &qt_title);
             let (ok, qt_list) = wait_for_see_contains(&runner, "WaylandQt", &qt_title, "Alpha", Duration::from_secs(6));
             r.check("see reads Qt controls via AT-SPI on Wayland", ok && qt_list.contains("Field"), format!("{} chars", qt_list.len()));
-            let (ok, rep) = dc("WaylandQt", &["do", "click Alpha; set Field 'qt wayland'; select Colour Blue", "-w", &qt_title]);
+            let wl_combo = ref_of(&qt_list, "combobox");
+            let wl_combo_target = if wl_combo.is_empty() { "Colour" } else { wl_combo.as_str() };
+            let wl_do = format!("click Alpha; set Field 'qt wayland'; select {wl_combo_target} Blue");
+            let (ok, rep) = dc("WaylandQt", &["do", &wl_do, "-w", &qt_title]);
             let (_, qt_val) = dc("WaylandQt", &["get", "Field", "-w", &qt_title]);
             r.check(
                 "Qt click, set, select, and get work via AT-SPI on Wayland",

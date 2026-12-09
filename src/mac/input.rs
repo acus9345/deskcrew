@@ -148,6 +148,7 @@ fn make_mouse_event(
     }
     if !event.is_null() {
         unsafe {
+            CGEventSetLocation(event, CGPoint { x: at.0, y: at.1 });
             CGEventSetIntegerValueField(event, kCGMouseEventClickState, click_count as i64);
             CGEventSetIntegerValueField(event, kCGMouseEventButtonNumber, number);
             CGEventSetFlags(event, flags);
