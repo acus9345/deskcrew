@@ -704,19 +704,22 @@ fn macos_desktop_suite() {
     let switched_title = format!("deskcrew-switch-{stamp}");
     let switched_win = open_mac_form(&form_bin, &work, &switched_title, 220, 140, &["--cover"]);
     let switched_pid = switched_win.pid() as i32;
-    let _ = activate_pid(switched_pid);
-    let mut switched = false;
-    for _ in 0..30 {
-        if frontmost_pid() == Some(switched_pid) {
-            switched = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
+    let act_ok = activate_pid(switched_pid);
+    let mut switched = act_ok && frontmost_pid() == Some(switched_pid);
+    let mut focus_probe = String::new();
+    if !switched {
+        let (f_ok, f_rep) = dc(a, &["focus", "-w", &switched_title]);
+        thread::sleep(Duration::from_millis(120));
+        switched = frontmost_pid() == Some(switched_pid);
+        focus_probe = format!("deskcrew focus=({f_ok},{f_rep})");
     }
     if !switched {
         r.skip(
             "person's own window switch is respected and never yanked back",
-            format!("runner could not activate switch window pid {switched_pid} (frontmost={:?})", frontmost_pid()),
+            format!(
+                "hosted macOS runner limit: cannot activate second unbundled Swift CLI pid {switched_pid} while pid {:?} is frontmost (activate_pid={act_ok}, {focus_probe})",
+                frontmost_pid()
+            ),
         );
     } else {
         let (ok, reply) = dc(a, &["click", "Alpha"]);

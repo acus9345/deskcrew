@@ -1102,7 +1102,8 @@ impl Service {
             }
             return Ok("paste".into());
         }
-        let field = if should_resolve_focused_field(field.is_some(), flags.real) {
+        let explicit_target = field.is_some();
+        let field = if should_resolve_focused_field(explicit_target, flags.real) {
             ax::focused_element(tracked.pid, tracked.window, view.element.as_ref())
         } else {
             field
@@ -1110,8 +1111,9 @@ impl Service {
         let before = field.as_ref().and_then(|f| ax::text(f, "AXValue"));
         let stop = || STOP.load(Ordering::Relaxed);
         // Chromium and Electron apps ignore keys while they are behind other windows, or take only
-        // the first. A field that did not get every letter gets the rest letter by letter through
-        // accessibility, which needs no focus, at the same speed as typing.
+        // the first. A field that did not get every letter gets the rest through accessibility,
+        // which needs no focus. For an untargeted (implicitly resolved) field, only fall back when
+        // AXValue did not change at all and prefer AXSelectedText so mid-text carets are preserved.
         let mut rest = text;
         if let (Some(field), Some(before_val)) = (&field, &before)
             && !flags.real
@@ -1120,13 +1122,24 @@ impl Service {
             self.keep_behind(tracked, flags, || input::type_text(input::To::App(tracked.pid), &first.to_string(), &stop))?;
             thread::sleep(SETTLE_FIRST);
             let wanted = before_val.clone() + text;
-            if ax::text(field, "AXValue").as_deref() == Some(before_val.as_str()) {
-                if ax::settable(field, "AXValue") {
-                    return self.keep_behind(tracked, flags, || fill(field, before_val.clone(), &wanted, &stop));
-                }
-                if ax::settable(field, "AXSelectedText") {
-                    self.keep_behind(tracked, flags, || ax::insert_selected_text(field, text))?;
-                    return Ok("selected text".into());
+            let now = ax::text(field, "AXValue").unwrap_or_default();
+            if now == *before_val {
+                match choose_type_fallback(
+                    explicit_target,
+                    before_val,
+                    &now,
+                    &wanted,
+                    ax::settable(field, "AXValue"),
+                    ax::settable(field, "AXSelectedText"),
+                ) {
+                    TypeFallback::FillValue => {
+                        return self.keep_behind(tracked, flags, || fill(field, before_val.clone(), &wanted, &stop));
+                    }
+                    TypeFallback::InsertSelectedText => {
+                        self.keep_behind(tracked, flags, || ax::insert_selected_text(field, text))?;
+                        return Ok("selected text".into());
+                    }
+                    TypeFallback::None => {}
                 }
             }
             rest = &text[first.len_utf8()..];
@@ -1146,16 +1159,24 @@ impl Service {
             thread::sleep(SETTLE_FIRST);
             let wanted = before_val.clone() + text;
             let now = ax::text(&field, "AXValue").unwrap_or_default();
-            if now != wanted {
-                if ax::settable(&field, "AXValue") {
+            match choose_type_fallback(
+                explicit_target,
+                &before_val,
+                &now,
+                &wanted,
+                ax::settable(&field, "AXValue"),
+                ax::settable(&field, "AXSelectedText"),
+            ) {
+                TypeFallback::FillValue => {
                     // Keep what did land, as far as it matches, and put the rest in.
                     let kept: String = now.chars().zip(wanted.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a).collect();
                     return self.keep_behind(tracked, flags, || fill(&field, kept, &wanted, &stop));
                 }
-                if now == before_val && ax::settable(&field, "AXSelectedText") {
+                TypeFallback::InsertSelectedText => {
                     self.keep_behind(tracked, flags, || ax::insert_selected_text(&field, text))?;
                     return Ok("selected text".into());
                 }
+                TypeFallback::None => {}
             }
         }
         Ok(if flags.real { "keyboard".into() } else { "keys".into() })
@@ -2451,9 +2472,54 @@ fn validate_point_in_window(word: &str, point: (i32, i32), window: Bounds) -> Re
 }
 
 /// Resolve the window's currently focused AX element for background `type` without an explicit
-/// target so the AXValue / AXSelectedText fallback works if the app ignores background `CGEvent`s.
+/// target so the AXSelectedText fallback works if the app ignores background `CGEvent`s.
 fn should_resolve_focused_field(has_target: bool, real: bool) -> bool {
     !has_target && !real
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypeFallback {
+    None,
+    FillValue,
+    InsertSelectedText,
+}
+
+/// Decide whether background `type` should fall back to AX after posting `CGEvent` keys.
+/// - Explicitly targeted fields keep `main`'s behaviour (rewrite `AXValue` when `now != wanted`,
+///   else insert via `AXSelectedText` if unchanged).
+/// - Implicitly resolved (untargeted) fields fall back ONLY when `AXValue` did not change at all,
+///   inserting at the caret via `AXSelectedText` so mid-text caret edits are never overwritten.
+fn choose_type_fallback(
+    explicit_target: bool,
+    before: &str,
+    now: &str,
+    wanted: &str,
+    can_value: bool,
+    can_selected: bool,
+) -> TypeFallback {
+    if explicit_target {
+        if now == wanted {
+            return TypeFallback::None;
+        }
+        if can_value {
+            return TypeFallback::FillValue;
+        }
+        if now == before && can_selected {
+            return TypeFallback::InsertSelectedText;
+        }
+        TypeFallback::None
+    } else {
+        if now != before {
+            return TypeFallback::None;
+        }
+        if can_selected {
+            TypeFallback::InsertSelectedText
+        } else if can_value && before.is_empty() {
+            TypeFallback::FillValue
+        } else {
+            TypeFallback::None
+        }
+    }
 }
 
 /// True when `after` contains at least one popup surface hash not present in `before`.
@@ -2532,5 +2598,41 @@ mod tests {
         assert!(!should_resolve_focused_field(true, false));
         assert!(!should_resolve_focused_field(false, true));
         assert!(!should_resolve_focused_field(true, true));
+    }
+
+    #[test]
+    fn choose_type_fallback_preserves_mid_text_caret_for_untargeted_type() {
+        // Untargeted, AXValue unchanged -> insert at caret via AXSelectedText (even when AXValue is settable).
+        assert_eq!(
+            choose_type_fallback(false, "hello world", "hello world", "hello world!", true, true),
+            TypeFallback::InsertSelectedText
+        );
+        // Untargeted, AXValue changed (e.g. keys landed mid-text at caret) -> never rewrite AXValue.
+        assert_eq!(
+            choose_type_fallback(false, "hello world", "hello MID world", "hello worldMID ", true, true),
+            TypeFallback::None
+        );
+        // Untargeted, AXValue unchanged, AXSelectedText unavailable: only fill when empty.
+        assert_eq!(
+            choose_type_fallback(false, "hello", "hello", "hello!", true, false),
+            TypeFallback::None
+        );
+        assert_eq!(
+            choose_type_fallback(false, "", "", "hello", true, false),
+            TypeFallback::FillValue
+        );
+        // Explicitly targeted fields keep main's behaviour.
+        assert_eq!(
+            choose_type_fallback(true, "hello", "hello!", "hello!", true, true),
+            TypeFallback::None
+        );
+        assert_eq!(
+            choose_type_fallback(true, "hello", "heXllo", "helloX", true, true),
+            TypeFallback::FillValue
+        );
+        assert_eq!(
+            choose_type_fallback(true, "hello", "hello", "hello!", false, true),
+            TypeFallback::InsertSelectedText
+        );
     }
 }
