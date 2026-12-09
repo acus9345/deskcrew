@@ -934,13 +934,23 @@ impl Service {
             return Err("sending keys on Wayland needs X11 (or the RemoteDesktop portal)".into());
         };
         let _turn = self.real_input.lock().unwrap();
+        let front_before = x::front();
         let ptr_before = x::pointer_state();
         let before = x::focus_keys(xid)?;
         thread::sleep(KEYS_SETTLE);
         let result = work();
         thread::sleep(KEYS_SETTLE);
-        if should_restore_keyboard(xid, before, x::focus_belongs_to(xid), ptr_before, x::pointer_state()) {
+        let focus_still_ours = x::focus_belongs_to(xid) || x::front().is_some_and(|now| x::same_window_or_app(xid, now));
+        if should_restore_keyboard(xid, before, focus_still_ours, ptr_before, x::pointer_state()) {
             x::restore_keys(before);
+            if let Some(prev) = front_before
+                && should_restore_active_after_keyboard(
+                    x::same_window_or_app(xid, prev),
+                    x::front().is_some_and(|now| x::same_window_or_app(xid, now)),
+                )
+            {
+                let _ = x::activate(prev);
+            }
         }
         result
     }
@@ -2937,6 +2947,10 @@ fn should_restore_front(target_xid: u32, before: Option<u32>, after_is_target: b
     matches!(before, Some(prev) if prev != target_xid) && after_is_target
 }
 
+fn should_restore_active_after_keyboard(prev_is_target: bool, now_is_target: bool) -> bool {
+    !prev_is_target && now_is_target
+}
+
 fn should_restore_keyboard(
     target_xid: u32,
     before: u32,
@@ -3059,6 +3073,10 @@ mod tests {
         // Same window or root/none: never restore.
         assert!(!should_restore_keyboard(200, 200, true, Some((10, 10, 0)), Some((10, 10, 0))));
         assert!(!should_restore_keyboard(200, 1, true, Some((10, 10, 0)), Some((10, 10, 0))));
+        // Restore _NET_ACTIVE_WINDOW only when a different window was active before and target became active.
+        assert!(should_restore_active_after_keyboard(false, true));
+        assert!(!should_restore_active_after_keyboard(true, true));
+        assert!(!should_restore_active_after_keyboard(false, false));
     }
 
     #[test]

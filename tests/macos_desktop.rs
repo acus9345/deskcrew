@@ -123,15 +123,6 @@ fn cf_str(s: &[u8]) -> *const c_void {
 }
 
 fn activate_pid(pid: i32) -> bool {
-    let wait_front = || {
-        for _ in 0..25 {
-            if frontmost_pid() == Some(pid) {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        false
-    };
     autoreleasepool(|_| unsafe {
         let app: *mut AnyObject = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
         if !app.is_null() {
@@ -160,14 +151,13 @@ fn activate_pid(pid: i32) -> bool {
             CFRelease(ax_app);
         }
     });
-    if wait_front() {
-        return true;
+    for _ in 0..25 {
+        if frontmost_pid() == Some(pid) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(25));
     }
-    let script = format!(
-        "tell application \"System Events\" to set frontmost of first process whose unix id is {pid} to true"
-    );
-    let _ = Command::new("osascript").args(["-e", &script]).status();
-    wait_front()
+    false
 }
 
 fn ns_string(s: &str) -> *mut AnyObject {
@@ -711,17 +701,18 @@ fn macos_desktop_suite() {
     );
 
     // Person switches focus to `form` themselves: subsequent background commands must NOT yank focus back to `cover`.
-    let switched = activate_pid(form_pid) || (dc("person", &["focus", &title]).0 && frontmost_pid() == Some(form_pid));
+    let (focused_ok, focus_rep) = dc("person", &["focus", &title]);
     thread::sleep(Duration::from_millis(120));
+    let switched = focused_ok && frontmost_pid() == Some(form_pid);
     let (ok, reply) = dc(a, &["click", "Alpha"]);
     thread::sleep(Duration::from_millis(120));
     let kept_front = frontmost_pid();
     r.check(
         "person's own window switch is respected and never yanked back",
         switched && ok && kept_front == Some(form_pid),
-        format!("switched={switched} expected={form_pid} got={kept_front:?} | {reply}"),
+        format!("switched={switched} focus=({focused_ok},{focus_rep}) expected={form_pid} got={kept_front:?} | {reply}"),
     );
-    let _ = activate_pid(cover_pid) || dc("person", &["focus", &cover_title]).0;
+    let _ = dc("person", &["focus", &cover_title]);
     thread::sleep(Duration::from_millis(120));
 
     // -------------------------------------------------------------------------
