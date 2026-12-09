@@ -294,7 +294,6 @@ fn macos_desktop_suite() {
     let cover_title = format!("deskcrew-cover-{stamp}");
     let form = open_mac_form(&form_bin, &work, &title, 140, 100, &[]);
     let cover = open_mac_form(&form_bin, &work, &cover_title, 140, 100, &["--cover"]);
-    let form_pid = form.pid() as i32;
     let cover_pid = cover.pid() as i32;
     let _ = activate_pid(cover_pid);
     thread::sleep(Duration::from_millis(150));
@@ -700,19 +699,28 @@ fn macos_desktop_suite() {
         format!("after={front_after_key:?} | {reply}"),
     );
 
-    // Person switches focus to `form` themselves: subsequent background commands must NOT yank focus back to `cover`.
-    let (focused_ok, focus_rep) = dc("person", &["focus", &title]);
-    thread::sleep(Duration::from_millis(120));
-    let switched = focused_ok && frontmost_pid() == Some(form_pid);
+    // Person switches focus to a new foreground window themselves: subsequent background commands
+    // on `form` must NOT yank focus back to `cover` or `form`.
+    let switched_title = format!("deskcrew-switch-{stamp}");
+    let switched_win = open_mac_form(&form_bin, &work, &switched_title, 220, 140, &["--cover"]);
+    let switched_pid = switched_win.pid() as i32;
+    let mut switched = false;
+    for _ in 0..30 {
+        if frontmost_pid() == Some(switched_pid) {
+            switched = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
     let (ok, reply) = dc(a, &["click", "Alpha"]);
     thread::sleep(Duration::from_millis(120));
     let kept_front = frontmost_pid();
     r.check(
         "person's own window switch is respected and never yanked back",
-        switched && ok && kept_front == Some(form_pid),
-        format!("switched={switched} focus=({focused_ok},{focus_rep}) expected={form_pid} got={kept_front:?} | {reply}"),
+        switched && ok && kept_front == Some(switched_pid),
+        format!("switched={switched} expected={switched_pid} got={kept_front:?} | {reply}"),
     );
-    let _ = dc("person", &["focus", &cover_title]);
+    switched_win.close();
     thread::sleep(Duration::from_millis(120));
 
     // -------------------------------------------------------------------------
