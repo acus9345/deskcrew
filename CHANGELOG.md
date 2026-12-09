@@ -6,6 +6,13 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.35] - 2026-12-09
+
+- **Prebuilt downloads:** each GitHub release now carries ready-to-run binaries for Windows x64, macOS (Apple silicon and Intel) and Linux x64, plus one-line shell and PowerShell installers, so you no longer need Rust to install deskcrew.
+- **Linux fixes:** moving the mouse while an agent types no longer leaves your keyboard on the agent's window; GTK and Qt controls that don't report an enabled state are no longer refused as disabled; clicking by OCR text after a window moves now lands on the text; focus goes back to the right window in apps with several sub-windows.
+- **macOS fixes:** typing into a background field without naming it now works even when the app ignores background keys, and inserts at the caret instead of appending; clicks and keys in background apps are delivered with the right position and timing; text recognition falls back to the CPU when the GPU isn't available.
+- Live desktop test suites for Linux (X11 and Wayland) and macOS now run in CI on every change, alongside Windows.
+
 ## [0.1.34] - 2026-12-08
 
 - **WinUI and Store apps in the background (Windows):** `click x,y`, `drag` and `draw` now work in WinUI, Store and WPF apps that are behind your window, without taking your focus or moving your pointer: the pen draws while the window is briefly kept from activating. Covered Windows 11 Paint still takes `draw`: the shape is rendered as a transparent image and pasted in, and your clipboard is put back.
