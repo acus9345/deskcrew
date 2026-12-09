@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
     fn AXUIElementCopyAttributeValue(element: *const c_void, attribute: *const c_void, value: *mut *const c_void) -> i32;
     fn AXUIElementSetAttributeValue(element: *const c_void, attribute: *const c_void, value: *const c_void) -> i32;
+    fn AXUIElementPerformAction(element: *const c_void, action: *const c_void) -> i32;
     fn AXUIElementGetPid(element: *const c_void, pid: *mut i32) -> i32;
 }
 
@@ -117,22 +118,12 @@ fn pointer_and_focus() -> ((i32, i32), Option<i32>) {
     (pointer_pos(), frontmost_pid())
 }
 
+fn cf_str(s: &[u8]) -> *const c_void {
+    unsafe { CFStringCreateWithBytes(std::ptr::null(), s.as_ptr(), s.len() as isize, 0x0800_0100, 0) }
+}
+
 fn activate_pid(pid: i32) -> bool {
-    autoreleasepool(|_| unsafe {
-        let app: *mut AnyObject = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
-        if !app.is_null() {
-            let _: bool = msg_send![app, activateWithOptions: 2usize];
-        }
-        let ax_app = AXUIElementCreateApplication(pid);
-        if !ax_app.is_null() {
-            let attr_bytes = b"AXFrontmost";
-            let attr = CFStringCreateWithBytes(std::ptr::null(), attr_bytes.as_ptr(), attr_bytes.len() as isize, 0x0800_0100, 0);
-            if !attr.is_null() {
-                let _ = AXUIElementSetAttributeValue(ax_app, attr, kCFBooleanTrue);
-                CFRelease(attr);
-            }
-            CFRelease(ax_app);
-        }
+    let wait_front = || {
         for _ in 0..25 {
             if frontmost_pid() == Some(pid) {
                 return true;
@@ -140,7 +131,43 @@ fn activate_pid(pid: i32) -> bool {
             thread::sleep(Duration::from_millis(25));
         }
         false
-    })
+    };
+    autoreleasepool(|_| unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
+        if !app.is_null() {
+            let _: bool = msg_send![app, activateWithOptions: 2usize];
+        }
+        let ax_app = AXUIElementCreateApplication(pid);
+        if !ax_app.is_null() {
+            let main_attr = cf_str(b"AXMainWindow");
+            let mut win: *const c_void = std::ptr::null();
+            if !main_attr.is_null() {
+                if AXUIElementCopyAttributeValue(ax_app, main_attr, &mut win) == 0 && !win.is_null() {
+                    let raise = cf_str(b"AXRaise");
+                    if !raise.is_null() {
+                        let _ = AXUIElementPerformAction(win, raise);
+                        CFRelease(raise);
+                    }
+                    CFRelease(win);
+                }
+                CFRelease(main_attr);
+            }
+            let attr = cf_str(b"AXFrontmost");
+            if !attr.is_null() {
+                let _ = AXUIElementSetAttributeValue(ax_app, attr, kCFBooleanTrue);
+                CFRelease(attr);
+            }
+            CFRelease(ax_app);
+        }
+    });
+    if wait_front() {
+        return true;
+    }
+    let script = format!(
+        "tell application \"System Events\" to set frontmost of first process whose unix id is {pid} to true"
+    );
+    let _ = Command::new("osascript").args(["-e", &script]).status();
+    wait_front()
 }
 
 fn ns_string(s: &str) -> *mut AnyObject {
@@ -692,7 +719,7 @@ fn macos_desktop_suite() {
     r.check(
         "person's own window switch is respected and never yanked back",
         switched && ok && kept_front == Some(form_pid),
-        format!("expected {form_pid}, got {kept_front:?} | {reply}"),
+        format!("switched={switched} expected={form_pid} got={kept_front:?} | {reply}"),
     );
     let _ = activate_pid(cover_pid);
     thread::sleep(Duration::from_millis(120));
