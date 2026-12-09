@@ -144,11 +144,14 @@ fn make_mouse_event(
         });
     }
     if event.is_null() {
-        event = unsafe { CGEventCreateMouseEvent(null(), kind, CGPoint { x: at.0, y: at.1 }, code) };
+        let source = Owned::new(unsafe { CGEventSourceCreate(1) });
+        let src_ptr = source.as_ref().map_or(null(), |s| s.0);
+        event = unsafe { CGEventCreateMouseEvent(src_ptr, kind, CGPoint { x: at.0, y: at.1 }, code) };
     }
     if !event.is_null() {
         unsafe {
             CGEventSetLocation(event, CGPoint { x: at.0, y: at.1 });
+            CGEventSetTimestamp(event, mach_absolute_time());
             CGEventSetIntegerValueField(event, kCGMouseEventClickState, click_count as i64);
             CGEventSetIntegerValueField(event, kCGMouseEventButtonNumber, number);
             CGEventSetFlags(event, flags);

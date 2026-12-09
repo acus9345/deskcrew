@@ -394,11 +394,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextFieldDelegate,
         scroll.documentView = tableView
         rootView.addSubview(scroll)
 
-        let pad = PadView(frame: NSRect(x: 12, y: 196, width: 420, height: 248), log: log)
-        rootView.addSubview(pad)
-
-        let ocr = OcrCanvasView(frame: NSRect(x: 446, y: 196, width: 222, height: 248), log: log)
+        // Place OcrCanvasView on the left (clear of NSTableView's off-screen row rects on the right)
+        // so look::empty_area always detects it as an AX-invisible canvas.
+        let ocr = OcrCanvasView(frame: NSRect(x: 12, y: 196, width: 300, height: 248), log: log)
         rootView.addSubview(ocr)
+
+        let pad = PadView(frame: NSRect(x: 324, y: 196, width: 344, height: 248), log: log)
+        rootView.addSubview(pad)
     }
 
     private func makeButton(_ title: String, x: CGFloat, action: Selector) -> NSButton {
