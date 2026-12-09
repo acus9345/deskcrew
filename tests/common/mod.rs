@@ -78,7 +78,7 @@ impl AsRef<Path> for WorkDir {
 
 impl Drop for WorkDir {
     fn drop(&mut self) {
-        if !self.keep {
+        if !self.keep && !std::thread::panicking() {
             let _ = fs::remove_dir_all(&self.path);
         }
     }

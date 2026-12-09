@@ -704,6 +704,7 @@ fn macos_desktop_suite() {
     let switched_title = format!("deskcrew-switch-{stamp}");
     let switched_win = open_mac_form(&form_bin, &work, &switched_title, 220, 140, &["--cover"]);
     let switched_pid = switched_win.pid() as i32;
+    let _ = activate_pid(switched_pid);
     let mut switched = false;
     for _ in 0..30 {
         if frontmost_pid() == Some(switched_pid) {
@@ -712,14 +713,21 @@ fn macos_desktop_suite() {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    let (ok, reply) = dc(a, &["click", "Alpha"]);
-    thread::sleep(Duration::from_millis(120));
-    let kept_front = frontmost_pid();
-    r.check(
-        "person's own window switch is respected and never yanked back",
-        switched && ok && kept_front == Some(switched_pid),
-        format!("switched={switched} expected={switched_pid} got={kept_front:?} | {reply}"),
-    );
+    if !switched {
+        r.skip(
+            "person's own window switch is respected and never yanked back",
+            format!("runner could not activate switch window pid {switched_pid} (frontmost={:?})", frontmost_pid()),
+        );
+    } else {
+        let (ok, reply) = dc(a, &["click", "Alpha"]);
+        thread::sleep(Duration::from_millis(120));
+        let kept_front = frontmost_pid();
+        r.check(
+            "person's own window switch is respected and never yanked back",
+            ok && kept_front == Some(switched_pid),
+            format!("switched={switched} expected={switched_pid} got={kept_front:?} | {reply}"),
+        );
+    }
     switched_win.close();
     thread::sleep(Duration::from_millis(120));
 

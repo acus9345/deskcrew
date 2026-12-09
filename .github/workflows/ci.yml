@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Packages for X11, compositor, accessibility, OCR, GTK3 and Qt5
+      - name: Packages for X11, compositor, accessibility, OCR, GTK3 and Qt6
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -56,7 +56,7 @@ jobs:
         run: |
           target/release/deskcrew --version
           python3 scripts/mcp-smoke.py target/release/deskcrew
-      - name: Live desktop test suite (X11 / Xvfb, GTK3 + Qt5)
+      - name: Live desktop test suite (X11 / Xvfb, GTK3 + Qt6)
         run: |
           dbus-run-session -- bash -c '
             set -euo pipefail
@@ -112,7 +112,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Packages for headless Wayland, accessibility, GTK3 and Qt5
+      - name: Packages for headless Wayland, accessibility, GTK3 and Qt6
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \

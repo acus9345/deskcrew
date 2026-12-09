@@ -386,7 +386,7 @@ fn skipped(role_name: &str) -> bool {
     matches!(role_name, "scroll bar" | "separator" | "tool tip")
 }
 
-fn acts(role: &str) -> bool {
+pub fn acts(role: &str) -> bool {
     !matches!(role, "" | "image" | "progress" | "header" | "document" | "table" | "pane" | "tabs" | "toolbar" | "list" | "tree")
 }
 

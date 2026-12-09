@@ -81,8 +81,17 @@ fn is_ocr_container(role: &str, name: &str) -> bool {
     matches!(role, "canvas" | "document" | "pane") || (matches!(role, "" | "image") && name.is_empty())
 }
 
+fn is_role_disabled(role: &str, live_disabled: Option<bool>, states: &[&str]) -> bool {
+    atspi::acts(role) && live_disabled.unwrap_or_else(|| states.contains(&"disabled"))
+}
+
 fn node_disabled(node: &Node) -> bool {
-    atspi::is_disabled(&node.element).unwrap_or_else(|| node.parts.states.contains(&"disabled"))
+    is_role_disabled(&node.parts.role, atspi::is_disabled(&node.element), &node.parts.states)
+}
+
+fn ocr_hit_screen_centre(window_origin: (i32, i32), rel_rect: Bounds) -> (i32, i32) {
+    let (cx, cy) = centre(rel_rect);
+    (window_origin.0 + cx, window_origin.1 + cy)
 }
 
 fn should_use_atspi_append(real: bool, paste: bool, has_field: bool, editable: bool) -> bool {
@@ -869,10 +878,7 @@ impl Service {
                 if let Ok((frame, _)) = x::window_picture(xid)
                     && let Ok(lines) = look::read_text(&frame)
                 {
-                    view.ocr_hits = lines
-                        .into_iter()
-                        .map(|l| (l.text, (window.rect.0 + l.rect.0, window.rect.1 + l.rect.1, l.rect.2, l.rect.3)))
-                        .collect();
+                    view.ocr_hits = lines.into_iter().map(|l| (l.text, l.rect)).collect();
                 }
             }
             let exact: Vec<&(String, Bounds)> = view.ocr_hits.iter().filter(|(t, _)| t.trim().to_lowercase() == wanted).collect();
@@ -887,14 +893,17 @@ impl Service {
                     continue;
                 }
                 [] => return Ok(None),
-                [(_, rect)] => return Ok(Some(Target::Point(centre(*rect).0, centre(*rect).1))),
+                [(_, rect)] => {
+                    let (sx, sy) = ocr_hit_screen_centre((window.rect.0, window.rect.1), *rect);
+                    return Ok(Some(Target::Point(sx, sy)));
+                }
                 many => {
                     let shown: Vec<String> = many
                         .iter()
                         .take(6)
                         .map(|(t, r)| {
                             let (cx, cy) = centre(*r);
-                            format!("\"{}\" {},{}", lines::clip(t, 40), cx - window.rect.0, cy - window.rect.1)
+                            format!("\"{}\" {cx},{cy}", lines::clip(t, 40))
                         })
                         .collect();
                     return Err(format!("'{word}' matches {} OCR labels:\n{}", many.len(), shown.join("\n")));
@@ -935,13 +944,12 @@ impl Service {
         };
         let _turn = self.real_input.lock().unwrap();
         let front_before = x::front();
-        let ptr_before = x::pointer_state();
         let before = x::focus_keys(xid)?;
         thread::sleep(KEYS_SETTLE);
         let result = work();
         thread::sleep(KEYS_SETTLE);
         let focus_still_ours = x::focus_belongs_to(xid) || x::front().is_some_and(|now| x::same_window_or_app(xid, now));
-        if should_restore_keyboard(xid, before, focus_still_ours, ptr_before, x::pointer_state()) {
+        if should_restore_keyboard(xid, before, focus_still_ours) {
             x::restore_keys(before);
             if let Some(prev) = front_before
                 && should_restore_active_after_keyboard(
@@ -2192,7 +2200,7 @@ impl Service {
         let text = look::read_text(&part).unwrap_or_default();
         view.ocr_hits = text
             .iter()
-            .map(|line| (line.text.clone(), (bx + line.rect.0, by + line.rect.1, line.rect.2, line.rect.3)))
+            .map(|line| (line.text.clone(), ((bx - rect.0) + line.rect.0, (by - rect.1) + line.rect.1, line.rect.2, line.rect.3)))
             .collect();
         if text.is_empty() {
             said.push(format!("no controls in {},{} {w}x{h}, only drawing: shot --region {bx},{by},{w},{h}", bx - rect.0, by - rect.1));
@@ -2951,26 +2959,8 @@ fn should_restore_active_after_keyboard(prev_is_target: bool, now_is_target: boo
     !prev_is_target && now_is_target
 }
 
-fn should_restore_keyboard(
-    target_xid: u32,
-    before: u32,
-    focus_still_on_target: bool,
-    ptr_before: Option<(i32, i32, u16)>,
-    ptr_after: Option<(i32, i32, u16)>,
-) -> bool {
-    use x11rb::protocol::xproto::KeyButMask;
-    if before <= 1 || before == target_xid || !focus_still_on_target {
-        return false;
-    }
-    let switch_mask = KeyButMask::MOD1.bits()
-        | KeyButMask::MOD4.bits()
-        | KeyButMask::BUTTON1.bits()
-        | KeyButMask::BUTTON2.bits()
-        | KeyButMask::BUTTON3.bits();
-    match (ptr_before, ptr_after) {
-        (Some((x1, y1, m1)), Some((x2, y2, m2))) => (x1, y1) == (x2, y2) && ((m1 | m2) & switch_mask) == 0,
-        _ => true,
-    }
+fn should_restore_keyboard(target_xid: u32, before: u32, focus_still_on_target: bool) -> bool {
+    before > 1 && before != target_xid && focus_still_on_target
 }
 
 fn should_restore_behind(
@@ -3061,22 +3051,39 @@ mod tests {
     }
 
     #[test]
-    fn should_restore_keyboard_respects_user_focus_and_pointer_switch() {
-        use x11rb::protocol::xproto::KeyButMask;
-        // Normal keyboard borrow: restore previous focus when target still holds it and pointer stayed put.
-        assert!(should_restore_keyboard(200, 100, true, Some((10, 10, 0)), Some((10, 10, 0))));
+    fn should_restore_keyboard_restores_after_pointer_movement_and_respects_focus_switch() {
+        // Normal keyboard borrow: restore previous focus when target still holds it, even if the
+        // person merely moved the mouse pointer during the background keystroke.
+        assert!(should_restore_keyboard(200, 100, true));
         // User switched focus to another window during keyboard work: do not yank back.
-        assert!(!should_restore_keyboard(200, 100, false, Some((10, 10, 0)), Some((10, 10, 0))));
-        // User moved pointer or clicked to switch: do not yank back.
-        assert!(!should_restore_keyboard(200, 100, true, Some((10, 10, 0)), Some((40, 40, 0))));
-        assert!(!should_restore_keyboard(200, 100, true, Some((10, 10, 0)), Some((10, 10, KeyButMask::BUTTON1.bits()))));
+        assert!(!should_restore_keyboard(200, 100, false));
         // Same window or root/none: never restore.
-        assert!(!should_restore_keyboard(200, 200, true, Some((10, 10, 0)), Some((10, 10, 0))));
-        assert!(!should_restore_keyboard(200, 1, true, Some((10, 10, 0)), Some((10, 10, 0))));
+        assert!(!should_restore_keyboard(200, 200, true));
+        assert!(!should_restore_keyboard(200, 1, true));
         // Restore _NET_ACTIVE_WINDOW only when a different window was active before and target became active.
         assert!(should_restore_active_after_keyboard(false, true));
         assert!(!should_restore_active_after_keyboard(true, true));
         assert!(!should_restore_active_after_keyboard(false, false));
+    }
+
+    #[test]
+    fn role_disabled_gates_on_acting_roles() {
+        assert!(is_role_disabled("button", Some(true), &[]));
+        assert!(is_role_disabled("edit", None, &["disabled"]));
+        assert!(!is_role_disabled("button", Some(false), &["disabled"]));
+        // Non-acting containers/labels lacking ENABLED/SENSITIVE must not be rejected as disabled.
+        assert!(!is_role_disabled("", Some(true), &["disabled"]));
+        assert!(!is_role_disabled("document", Some(true), &["disabled"]));
+        assert!(!is_role_disabled("pane", Some(true), &["disabled"]));
+        assert!(!is_role_disabled("table", Some(true), &["disabled"]));
+    }
+
+    #[test]
+    fn ocr_hits_resolve_relative_to_current_window_origin() {
+        let rel = (40, 20, 60, 20); // relative centre = (70, 30)
+        assert_eq!(ocr_hit_screen_centre((100, 200), rel), (170, 230));
+        // Window moves to a new position: same stored window-relative hit maps to the new screen spot.
+        assert_eq!(ocr_hit_screen_centre((500, 350), rel), (570, 380));
     }
 
     #[test]
