@@ -260,6 +260,28 @@ pub fn front() -> Option<u32> {
     (focus > 1).then_some(focus)
 }
 
+fn same_xid_client(a: u32, b: u32, resource_id_mask: u32) -> bool {
+    a > 0 && b > 0 && resource_id_mask != 0 && (a & !resource_id_mask) == (b & !resource_id_mask)
+}
+
+/// True when two X11 windows belong to the same client window, WM frame, or process (for example,
+/// a GTK3 top-level window and its internal focus/sub-window XID).
+pub fn same_window_or_app(a: u32, b: u32) -> bool {
+    if a == b {
+        return true;
+    }
+    let Ok(x) = x() else { return false };
+    if same_xid_client(a, b, x.conn.setup().resource_id_mask) {
+        return true;
+    }
+    if wm_frame(x, a) == wm_frame(x, b) {
+        return true;
+    }
+    let pa = x.numbers(a, "_NET_WM_PID", AtomEnum::CARDINAL.into()).first().copied().unwrap_or(0);
+    let pb = x.numbers(b, "_NET_WM_PID", AtomEnum::CARDINAL.into()).first().copied().unwrap_or(0);
+    pa > 0 && pa == pb
+}
+
 /// Raise the window and give it the keyboard, through the window manager when there is one.
 /// Give a window the keyboard without raising it or making it the active window: on X the keyboard
 /// focus and the stacking are separate, so the window in front stays in front. Returns the window
@@ -2014,5 +2036,14 @@ mod tests {
         assert!(is_text_clipboard_kind("TEXT"));
         assert!(is_text_clipboard_kind("text/plain;charset=utf-8"));
         assert!(!is_text_clipboard_kind("image/png"));
+    }
+
+    #[test]
+    fn same_xid_client_matches_same_client_base_and_rejects_other_clients() {
+        let mask = 0x001f_ffff;
+        assert!(same_xid_client(0x00c0_0004, 0x00c0_0005, mask));
+        assert!(!same_xid_client(0x00c0_0004, 0x00e0_0003, mask));
+        assert!(!same_xid_client(0, 0x00c0_0004, mask));
+        assert!(!same_xid_client(0x00c0_0004, 0x00c0_0005, 0));
     }
 }
