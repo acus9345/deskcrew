@@ -10,10 +10,28 @@ It is a single command, so any agent that can run a shell command on this comput
 
 ## Quick start
 
-```bash
+**Windows (PowerShell):**
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/acus9345/deskcrew/releases/latest/download/deskcrew-installer.ps1 | iex"
+deskcrew setup
+```
+
+**macOS / Linux:**
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/acus9345/deskcrew/releases/latest/download/deskcrew-installer.sh | sh
+deskcrew setup
+```
+
+**With Cargo (from source):**
+
+```sh
 cargo install deskcrew
 deskcrew setup
 ```
+
+Prebuilt archives for Windows (x64), macOS (Apple Silicon and Intel), and Linux (x64) are also attached to each [GitHub Release](https://github.com/acus9345/deskcrew/releases/latest).
 
 Then ask your agent to do something in a desktop app, such as "add 12 and 30 in Calculator". `setup` tells every agent app it finds to use deskcrew on its own.
 
