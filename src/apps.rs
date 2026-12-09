@@ -301,6 +301,12 @@ fn quiet_format() -> u32 {
     unsafe { RegisterClipboardFormatW(name.as_ptr()) }
 }
 
+/// Registered `"PNG"` clipboard format (preserves 8-bit alpha in Windows 11 Paint).
+pub fn png_clipboard_format() -> u32 {
+    let name = wide("PNG");
+    unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+}
+
 /// Serializes clipboard loans across concurrent agents so one agent's paste cannot overwrite
 /// another agent's lent text or corrupt the person's saved clipboard.
 static CLIPBOARD_LOAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -362,12 +368,17 @@ impl SavedClipboard {
 
     /// Put the agent's text on the clipboard, kept out of the person's clipboard history.
     pub fn lend(&mut self, text: &str) -> Result<(), String> {
+        self.lend_format(CF_UNICODETEXT, &units_as_bytes(&wide(text)))
+    }
+
+    /// Put raw bytes in a single clipboard format on the clipboard, kept out of clipboard history.
+    pub fn lend_format(&mut self, format: u32, bytes: &[u8]) -> Result<(), String> {
         let quiet = quiet_format();
-        let text_entry = (CF_UNICODETEXT, units_as_bytes(&wide(text)));
+        let entry = (format, bytes.to_vec());
         let res = if quiet != 0 {
-            put_on_clipboard_checked(&[text_entry, (quiet, vec![0; 4])])
+            put_on_clipboard_checked(&[entry, (quiet, vec![0; 4])])
         } else {
-            put_on_clipboard_checked(&[text_entry])
+            put_on_clipboard_checked(&[entry])
         };
         if let Err((err, emptied)) = res {
             if emptied {

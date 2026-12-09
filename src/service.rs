@@ -3,11 +3,12 @@
 use crate::borrow::{CallerLookup, Permission};
 use crate::real::{Button, Loan, Modifiers, MouseButton};
 use crate::{
-    act::{self, NEEDS_REAL},
-    apps,
+    act::{self, NEEDS_REAL, PenRoute},
+    apps, cdp,
     lines::{self, Seen},
     look, motion,
     overlay::{Overlay, Rect},
+    paint,
     pen::Pen,
     pipe::Pipe,
     real,
@@ -68,7 +69,7 @@ const MAX_TABLE_COLUMNS: usize = 20;
 const MAX_CELL_CHARS: usize = 60;
 const STOPPED: &str = "stopped by the person with Ctrl+Alt+Esc: ask them before doing more (deskcrew resume clears it)";
 const MINIMIZED_POINT: &str = "refused: this window is minimized, and Windows would not let deskcrew show it off screen without it coming forward just now, so x,y are nowhere on screen. Use a control by name, or ask the person to restore it";
-const COVERED: &str ="refused: this window is minimized, and browser and Electron apps take no clicks or keys until they are shown again. Windows would not let deskcrew show it without it coming forward just now. Ask the person to restore it, or add --real";
+const COVERED: &str = "refused: this window is minimized, and browser and Electron apps take no clicks or keys until they are shown again. Windows would not let deskcrew show it without it coming forward just now. Ask the person to restore it, or ask them before adding --real (which brings the window forward and takes their focus)";
 /// Commands that act on a window, as opposed to reading it.
 const ACTIONS: [&str; 18] = ["click", "hover", "set", "type", "key", "check", "uncheck", "toggle", "expand", "collapse", "clear", "select", "scroll", "show", "drag", "draw", "down", "pick-file"];
 /// What the pen route cannot do without touching the person's keyboard or mouse.
@@ -86,33 +87,20 @@ fn out_of_sight() -> String {
 
 const NO_WINDOW: &str = "no window yet: run deskcrew windows, then deskcrew see <name>";
 
-pub const HELP: &str = r#"deskcrew drives Windows apps in the background. Fastest: see a window once, then do every step in one call.
-windows [filter]                      list windows
-see [window] [-f] [-a] [--find word] [--from N]
-                                      controls; later reads show only changes (-f for all, -a off-screen too)
-get e3                                a control's full text
-shot [window|e3] [-f] [--marks] [--rulers] [--screen [-a]] [--region x,y,w,h] [--changed] [--edge N]
-                                      PNG path; "unchanged" if it matches the last one
-click e3 [e4 ...] | "Name" | x,y [--right] [--double] [--triple] [--middle] [--back] [--forward] [--with ctrl+shift] [--hold ms]
-hover e3 | x,y     check e3     uncheck e3     toggle e3     expand e3     collapse e3     clear e3
-is e3 on|off|open|closed|selected|enabled|disabled
-down shift --real | down left x,y --mouse     up (lets go; 30 s limit)
-set e3 "value"     type [e3] "text" [--paste]     key enter [--hold ms --real]     select e3 "Item"
-scroll [e3] up|down|left|right [n]     show e3     wait "text" [--gone] [--ms N]
-table e5 [--from N]                   a table or grid, as many rows as fit     pick-file "path"   fill an Open or Save dialog
-drag a b     draw [e3] "x,y x,y; x,y x,y" [--smooth]     both take [--button right|middle] [--with shift|ctrl|alt]
-  shapes in draw: line a b | rect x,y w,h | circle x,y r | ellipse x,y rx,ry | arc x,y r from to | bezier a b c d | poly a b c [--close]; --fill fills rect and circle
-do "set Name Ada; select Country Japan; check 'Gift wrap'; click Submit; click Yes" [--dry] [--risk low|medium|high]
-                                      many steps, one reply; names work as refs, and it goes on into dialogs it opens
-Any action: --expect "text" fails unless the text shows afterwards.
-launch app [args] [--front]     focus     close     place x,y,w,h|min|max|restore|left|right|monitor N
-apps     screens     notifications [close]     clip     clip set "text"     clip clear     status     resume     quit     setup (installs for your coding agents)     mcp (the same as MCP tools, over stdio)
-Every action replies with what changed, new dialogs and their text too: no need to see again or sleep. x,y are pixels in the last shot, or text see read. Ctrl+Alt+Esc stops every agent.
-Flags: -w window, --agent name, --fast (no glide), --force (allow risky keys),
---real (brings the window forward for a moment and uses the keyboard or a pen: a last resort),
---mouse (asks the person to borrow their cursor, if they allow asking: only if nothing else works).
-cursor [off|ask|session|always]   who may borrow the cursor; off by default, and the person confirms anything else.
-quiet [on|off|status]             hard background-only lock: refuses focus, --real, --mouse, --front, and down."#;
+pub const HELP: &str = r#"deskcrew: background Windows & CDP browser control. Read once (`see`), batch steps (`do`).
+windows [filter] | see [win] [-f] [-a] [--find w] [--from N] | get e3 | table e5 [--from N]
+shot [win|e3] [-f] [--marks] [--rulers] [--screen [-a]] [--region x,y,w,h] [--changed] [--edge N]
+click e3 [e4..]|"Name"|x,y [--right|--double|--triple|--middle|--back|--forward] [--with ctrl+shift] [--hold ms]
+hover e3|x,y | check|uncheck|toggle|expand|collapse|clear|show e3 | is e3 on|off|open|closed|selected|enabled|disabled
+set e3 "val" | type [e3] "text" [--paste] | key enter [--hold ms --real] | select e3 "Item" | pick-file "path"
+scroll [e3] up|down|left|right [n] | wait "text"|ms [--gone] [--ms N] | down shift --real | down left x,y --mouse | up
+drag a b | draw [e3] "x,y x,y; line a b; rect x,y w,h; circle x,y r; ellipse x,y rx,ry; arc x,y r a b; bezier a b c d; poly a b c [--close]" [--smooth] [--fill] [--button right|middle] [--with shift|ctrl|alt]
+do "set Name Ada; select Country Japan; click Submit; click Yes" [--dry] [--risk low|medium|high]  (names work as refs; continues into dialogs; replies with changes)
+launch app [args] [--front] [--cdp] | focus | close | place x,y,w,h|min|max|restore|left|right|monitor N
+cdp [status|on|off|port|tabs|use|goto|back|forward|reload]   (DOM control; -w cdp|t1|cdp:<q>)
+apps | screens | notifications [close] | clip [set "text"|clear] | status | resume | quit | setup | mcp
+cursor [off|ask|session|always] | quiet [on|off|status]
+Flags: -w win, --agent name, --expect "text", --fast, --force, --real (focus last resort), --mouse (cursor last resort). Ctrl+Alt+Esc stops all."#;
 
 /// Add text to the end of a control through the value it reports, for a control that takes no
 /// window messages. None if it has no value that can be set.
@@ -122,7 +110,7 @@ fn append_value(node: &Node, root: Hwnd, text: &str) -> Option<Reply> {
     }
     let wanted = format!("{}{text}", node.element.value_text());
     Some(act::set(node, root, &wanted).and_then(|route| {
-        if node.element.value_text() == wanted { Ok(route) } else { Err("the text did not land: try --real".into()) }
+        if node.element.value_text() == wanted { Ok(route) } else { Err("the text did not land: --real brings the window forward and takes the person's focus, so ask the person first".into()) }
     }))
 }
 
@@ -336,6 +324,7 @@ struct Flags {
     changed: bool,
     screen: bool,
     front: bool,
+    cdp: bool,
     smooth: bool,
     fill: bool,
     close: bool,
@@ -354,6 +343,47 @@ struct Flags {
 }
 
 impl Flags {
+    fn to_cdp(&self) -> Result<cdp::ActionFlags, String> {
+        let region = match &self.region {
+            Some(text) => Some(lines::parse_rect(text).ok_or("--region takes x,y,w,h")?),
+            None => None,
+        };
+        let button = self.button.map(|b| match b {
+            MouseButton::Left => "left".to_string(),
+            MouseButton::Right => "right".to_string(),
+            MouseButton::Middle => "middle".to_string(),
+            MouseButton::Back => "back".to_string(),
+            MouseButton::Forward => "forward".to_string(),
+        });
+        Ok(cdp::ActionFlags {
+            full: self.full,
+            all: self.all,
+            find: self.find.clone(),
+            from: self.from,
+            right: self.right,
+            double: self.double,
+            triple: self.triple,
+            middle: self.middle,
+            back: self.back,
+            forward: self.forward,
+            hold: self.hold,
+            with: self.with.clone(),
+            button,
+            smooth: self.smooth,
+            fill: self.fill,
+            close: self.close,
+            gone: self.gone,
+            ms: self.ms,
+            expect: self.expect.clone(),
+            force: self.force,
+            marks: self.marks,
+            rulers: self.rulers,
+            changed: self.changed,
+            edge: self.edge,
+            region,
+        })
+    }
+
     fn button(&self) -> Button {
         match (self.middle, self.back, self.forward, self.right) {
             (true, ..) => Button::Middle,
@@ -458,6 +488,7 @@ fn parse(words: &[String]) -> (Flags, Vec<String>) {
                 "--changed" => flags.changed = true,
                 "--screen" => flags.screen = true,
                 "--front" => flags.front = true,
+                "--cdp" => flags.cdp = true,
                 "--smooth" => flags.smooth = true,
                 "--fill" => flags.fill = true,
                 "--close" => flags.close = true,
@@ -549,6 +580,7 @@ pub struct Service {
     borrow: Permission,
     home: Mutex<Home>,
     keeper: OnceLock<thread::Thread>,
+    cdp: cdp::CdpHub,
     stop: Arc<AtomicBool>,
     quiet: AtomicBool,
     last_request: Mutex<Instant>,
@@ -606,7 +638,7 @@ fn store_control(root: Hwnd, node: &Node, surfaces: &[Hwnd], (x, y): (i32, i32))
     if node.native != 0 {
         return win::draws_itself(node.native);
     }
-    if win::draws_itself(root) {
+    if win::draws_itself(root) || (win::minimized(root) && win::is_store(root)) {
         return true;
     }
     let child = win::child_at(root, x, y).0;
@@ -641,6 +673,44 @@ impl Service {
 
     fn by_id(&self, id: u32) -> Option<Arc<Tracked>> {
         self.windows.lock().unwrap().1.values().find(|t| t.id == id).cloned()
+    }
+
+    /// Resolve a target CDP web page if CDP is enabled and either the spec explicitly names a
+    /// CDP target (`cdp`, `t1`, `cdp:...`) or the matched OS window is a CDP-enabled browser page.
+    fn cdp_target(&self, who: &str, spec: Option<&str>) -> Result<Option<(String, cdp::TargetInfo)>, String> {
+        if !self.cdp.is_enabled() {
+            return Ok(None);
+        }
+        if let Some(spec) = spec {
+            if let Some(direct) = self.cdp.pick_direct_spec(who, spec) {
+                let target = direct?;
+                self.cdp.set_active(who, target.clone());
+                self.agents.lock().unwrap().entry(who.to_string()).or_default().current = None;
+                return Ok(Some((spec.to_string(), target)));
+            }
+            let tracked = self.pick(who, Some(spec))?;
+            if let Some(target) = self.cdp.target_for_window(&win::title(tracked.hwnd), &win::app(tracked.hwnd), win::is_chromium(tracked.hwnd)) {
+                self.cdp.set_active(who, target.clone());
+                return Ok(Some((format!("w{}", tracked.id), target)));
+            }
+            self.cdp.clear_active(who);
+            return Ok(None);
+        }
+        let current = self.agents.lock().unwrap().get(who).and_then(|a| a.current);
+        if let Some(hwnd) = current {
+            if !win::exists(hwnd) {
+                self.cdp.clear_active(who);
+                return Ok(None);
+            }
+            let tracked = self.track(hwnd);
+            if let Some(target) = self.cdp.target_for_window(&win::title(hwnd), &win::app(hwnd), win::is_chromium(hwnd)) {
+                self.cdp.set_active(who, target.clone());
+                return Ok(Some((format!("w{}", tracked.id), target)));
+            }
+            self.cdp.clear_active(who);
+            return Ok(None);
+        }
+        Ok(self.cdp.active_target(who).map(|t| ("cdp".to_string(), t)))
     }
 
     fn set_current(&self, who: &str, hwnd: Hwnd) {
@@ -1078,6 +1148,68 @@ impl Service {
         self.front_inner(tracked, view, points, loan, false, work)
     }
 
+    /// Inject synthetic pen input into a visible-but-background window without activating or
+    /// raising it, by temporarily setting `WS_EX_NOACTIVATE` on the target window.
+    fn background_pen<T>(&self, tracked: &Tracked, view: &View, start_points: &[(i32, i32)], work: impl FnOnce() -> T) -> Result<T, String> {
+        if self.quiet.load(Ordering::Relaxed) {
+            return Err("refused: quiet mode is on (synthetic pen borrows the cursor; run 'deskcrew quiet off' to allow)".into());
+        }
+        let mut family = view.surfaces.clone();
+        family.push(tracked.hwnd);
+        if let Some((x, y)) = start_points.iter().find(|(x, y)| !win::on_screen(*x, *y) || !family.iter().any(|w| win::inside(*w, *x, *y))) {
+            return Err(format!("refused: {x},{y} on screen is not on this window"));
+        }
+        let _turn = self.real_input.lock().unwrap();
+        if start_points.iter().any(|&(x, y)| !win::owns_point(&family, x, y)) {
+            return Err(act::NEEDS_REAL.into());
+        }
+        let was_front = win::foreground();
+        let was_root = win::root_of(was_front);
+        let target_root = win::root_of(tracked.hwnd);
+        let _lock = win::ForegroundLock::try_take();
+        let no_activate = win::NoActivate::apply(tracked.hwnd).map_err(|_| act::NEEDS_REAL.to_string())?;
+        // Pause keep_focus while synthetic pen input runs so InjectSyntheticPointerInput's
+        // VK_LBUTTON edge / cursor move does not latch FOCUS_TRACKER onto tracked.hwnd.
+        struct LoanReset<'a>(&'a Mutex<Home>);
+        impl Drop for LoanReset<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().on_loan = false;
+            }
+        }
+        {
+            let mut home = self.home.lock().unwrap();
+            home.on_loan = true;
+            home.panel = None;
+        }
+        let _loan_reset = LoanReset(&self.home);
+        let result = work();
+        drop(no_activate);
+        let now = win::foreground();
+        let now_root = win::root_of(now);
+        let pids = win::app_pids(tracked.hwnd);
+        let same_app = now == tracked.hwnd || pids.contains(&win::pid(now)) || pids.contains(&win::content_pid(now));
+        // Note: InjectSyntheticPointerInput updates GetLastInputInfo() and sets a synthetic
+        // VK_LBUTTON edge before finish_synthetic_loan drains it, so check only person_switching()
+        // (matching FocusGuard::restore) rather than last_input_tick() or recent_switch_to().
+        let switched = win::person_switching();
+        if act::should_restore_background(target_root, was_front, was_root, now_root, same_app, switched) {
+            if !win::bring_forward(was_front) {
+                win::stop_flashing(was_front);
+            }
+            win::lower_behind(tracked.hwnd, was_front);
+            if now != tracked.hwnd && now != 0 {
+                win::lower_behind(now, was_front);
+            }
+        }
+        win::stop_flashing(tracked.hwnd);
+        drop(_loan_reset);
+        let final_root = win::root_of(win::foreground());
+        if win::finish_synthetic_loan(final_root, true) {
+            self.adopt_front(final_root);
+        }
+        Ok(result)
+    }
+
     fn front_inner<T>(&self, tracked: &Tracked, view: &View, points: &[(i32, i32)], loan: Loan, allow_bring_forward: bool, work: impl FnOnce() -> T) -> Result<T, String> {
         if self.quiet.load(Ordering::Relaxed) {
             return Err("refused: quiet mode is on (real keyboard/pointer input is disabled; run 'deskcrew quiet off' to allow)".into());
@@ -1257,23 +1389,34 @@ impl Service {
                 return pressed.map(|route| format!("{route} on '{}' under {word}", found.parts.name));
             }
         }
-        // WinUI 3 / Store / Paint coordinate clicks: synthetic pen input activates the target window
-        // and borrows the cursor, so only inject without `--real` when the window (or one of its
-        // surfaces) is already in front and uncovered, routed through `front_if_already(..., Loan::Pen)`
-        // so `keep_focus`, `PEN_DRAIN`, and `quiet` mode stay completely synchronized.
+        // WinUI 3 / Store / Paint coordinate clicks: when already in front and uncovered, inject
+        // via `front_if_already`; when in the background and uncovered on screen, temporarily
+        // apply `WS_EX_NOACTIVATE` so synthetic pen input clicks without activating or raising.
         if act::needs_pen_at(tracked.hwnd, x, y) && !act::posts_with_capture(tracked.hwnd) && !win::minimized(tracked.hwnd) && win::inside(tracked.hwnd, x, y) {
             if self.quiet.load(Ordering::Relaxed) {
                 return Err("refused: quiet mode is on (synthetic pen borrows the cursor; run 'deskcrew quiet off' to allow)".into());
             }
             let mut family = view.surfaces.clone();
             family.push(tracked.hwnd);
-            if !win::front_is(tracked.hwnd, &view.surfaces) || !win::owns_point(&family, x, y) {
-                return Err(act::NEEDS_REAL.into());
-            }
-            return self.front_if_already(tracked, view, &[(x, y)], Loan::Pen, || {
+            let uncovered = win::owns_point(&family, x, y);
+            let tap = || {
                 let pen = Pen::new().ok_or(act::NO_PEN)?;
                 if pen.tap(x, y, flags.right, flags.double) { Ok("pen".into()) } else { Err(act::NEEDS_REAL.into()) }
-            })?;
+            };
+            return match act::choose_pen_route(
+                false,
+                win::front_is(tracked.hwnd, &view.surfaces),
+                win::on_screen(x, y),
+                uncovered,
+                uncovered,
+                false,
+                false,
+            ) {
+                PenRoute::FrontPen => self.front_if_already(tracked, view, &[(x, y)], Loan::Pen, tap)?,
+                PenRoute::BackgroundNoActivatePen => self.background_pen(tracked, view, &[(x, y)], tap)?,
+                PenRoute::Minimized => Err(MINIMIZED_POINT.into()),
+                PenRoute::PaintPaste | PenRoute::NeedsReal => Err(act::NEEDS_REAL.into()),
+            };
         }
         act::post_click(qt.unwrap_or(tracked.hwnd), x, y, flags.right, flags.double)
     }
@@ -1531,7 +1674,7 @@ impl Service {
             return result;
         }
         if !flags.real {
-            return Err("holding a key needs --real".into());
+            return Err("holding a key needs --real (which brings the window forward and takes the person's focus, so ask the person first)".into());
         }
         let chord = real::chord(what)?;
         refuse_risky(&chord, what, flags)?;
@@ -2179,8 +2322,9 @@ impl Service {
     }
 
     /// Strokes by the quietest way the app accepts: messages to a classic window, the pen for one
-    /// that draws itself, and the real mouse only for an agent allowed to borrow it.
-    fn walk(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &View, strokes: Vec<Vec<(f32, f32)>>) -> Reply {
+    /// that draws itself (using `WS_EX_NOACTIVATE` in the background when uncovered, or UIA +
+    /// transparent PNG paste for covered Windows 11 Paint), and the real mouse only when allowed.
+    fn walk(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &View, strokes: Vec<Vec<(f32, f32)>>, allow_paint_paste: bool) -> Reply {
         let (button, modifiers) = (flags.mouse_button(), flags.modifiers()?);
         if strokes.iter().flatten().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
             return Err("refused: stroke coordinates must be finite".into());
@@ -2192,29 +2336,82 @@ impl Service {
             let done = self.front(tracked, view, &points, Loan::Mouse, || strokes.iter().all(|path| real::stroke(path, button, modifiers, &self.stop, jump)))?;
             ("mouse", done)
         } else if act::needs_pen_at(tracked.hwnd, x, y) && (flags.real || !act::posts_with_capture(tracked.hwnd)) {
-            if self.quiet.load(Ordering::Relaxed) {
-                return Err("refused: quiet mode is on (synthetic pen borrows the cursor; run 'deskcrew quiet off' to allow)".into());
-            }
-            if !modifiers.is_empty() || button == MouseButton::Middle {
-                return Err(PEN_LIMITS.into());
-            }
+            let paint_paste_ok = allow_paint_paste && !flags.real && button == MouseButton::Left && modifiers.is_empty();
             let draw = || -> Result<bool, String> {
                 let pen = Pen::new().ok_or(act::NO_PEN)?;
                 strokes.iter().try_fold(true, |done, path| Ok::<bool, String>(done && pen.stroke(path, button, &self.stop, jump)?))
             };
             let mut family = view.surfaces.clone();
             family.push(tracked.hwnd);
-            let done = if flags.real {
-                self.front(tracked, view, &points, Loan::Pen, draw)??
-            } else if win::front_is(tracked.hwnd, &view.surfaces) && points.iter().all(|&(px, py)| win::owns_point(&family, px, py)) {
-                self.front_if_already(tracked, view, &points, Loan::Pen, draw)??
-            } else {
-                if win::minimized(tracked.hwnd) {
-                    return Err(MINIMIZED_POINT.into());
+            if flags.real {
+                if self.quiet.load(Ordering::Relaxed) {
+                    return Err("refused: quiet mode is on (synthetic pen borrows the cursor; run 'deskcrew quiet off' to allow)".into());
                 }
-                return Err(act::NEEDS_REAL.into());
-            };
-            ("pen", done)
+                if !modifiers.is_empty() || button == MouseButton::Middle {
+                    return Err(PEN_LIMITS.into());
+                }
+                let done = self.front(tracked, view, &points, Loan::Pen, draw)??;
+                ("pen", done)
+            } else {
+                let start_points: Vec<(i32, i32)> = strokes
+                    .iter()
+                    .filter_map(|s| s.first().map(|p| (p.0.round() as i32, p.1.round() as i32)))
+                    .collect();
+                let points_on_screen = points.iter().all(|&(px, py)| win::on_screen(px, py) && family.iter().any(|w| win::inside(*w, px, py)));
+                let starts_uncovered = !start_points.is_empty() && start_points.iter().all(|&(px, py)| win::owns_point(&family, px, py));
+                let all_uncovered = points.iter().all(|&(px, py)| win::owns_point(&family, px, py));
+                let is_paint = win::is_paint(tracked.hwnd);
+                match act::choose_pen_route(
+                    win::minimized(tracked.hwnd),
+                    win::front_is(tracked.hwnd, &view.surfaces),
+                    points_on_screen,
+                    starts_uncovered,
+                    all_uncovered,
+                    is_paint,
+                    paint_paste_ok,
+                ) {
+                    PenRoute::FrontPen => {
+                        if self.quiet.load(Ordering::Relaxed) {
+                            if is_paint && paint_paste_ok {
+                                let route = paint::draw_via_paste(tracked.hwnd, &self.uia, &view.pids, &strokes, flags.fill)?;
+                                return Ok(route);
+                            }
+                            return Err("refused: quiet mode is on (synthetic pen borrows the cursor; run 'deskcrew quiet off' to allow)".into());
+                        }
+                        if !modifiers.is_empty() || button == MouseButton::Middle {
+                            return Err(PEN_LIMITS.into());
+                        }
+                        let done = self.front_if_already(tracked, view, &points, Loan::Pen, draw)??;
+                        ("pen", done)
+                    }
+                    PenRoute::BackgroundNoActivatePen => {
+                        if self.quiet.load(Ordering::Relaxed) {
+                            if is_paint && paint_paste_ok {
+                                let route = paint::draw_via_paste(tracked.hwnd, &self.uia, &view.pids, &strokes, flags.fill)?;
+                                return Ok(route);
+                            }
+                            return Err("refused: quiet mode is on (synthetic pen borrows the cursor; run 'deskcrew quiet off' to allow)".into());
+                        }
+                        if !modifiers.is_empty() || button == MouseButton::Middle {
+                            return Err(PEN_LIMITS.into());
+                        }
+                        match self.background_pen(tracked, view, &start_points, draw).and_then(|inner| inner) {
+                            Ok(done) => ("pen", done),
+                            Err(_) if is_paint && paint_paste_ok => {
+                                let route = paint::draw_via_paste(tracked.hwnd, &self.uia, &view.pids, &strokes, flags.fill)?;
+                                return Ok(route);
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    PenRoute::PaintPaste => {
+                        let route = paint::draw_via_paste(tracked.hwnd, &self.uia, &view.pids, &strokes, flags.fill)?;
+                        return Ok(route);
+                    }
+                    PenRoute::Minimized => return Err(MINIMIZED_POINT.into()),
+                    PenRoute::NeedsReal => return Err(act::NEEDS_REAL.into()),
+                }
+            }
         } else {
             if let Some((x, y)) = points.iter().find(|(x, y)| !win::inside(tracked.hwnd, *x, *y)) {
                 if win::minimized(tracked.hwnd) {
@@ -2238,14 +2435,14 @@ impl Service {
         let start = self.point_of(from, who, tracked, view)?;
         let end = self.point_of(to, who, tracked, view)?;
         self.overlay.move_to(who, start.0, start.1);
-        self.walk(who, flags, tracked, view, vec![real::trace(&[start, end], false)])
+        self.walk(who, flags, tracked, view, vec![real::trace(&[start, end], false)], false)
     }
 
     fn draw(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, words: &[String]) -> Reply {
         let strokes = self.plan_draw(who, flags, tracked, view, words)?;
         let first = strokes[0][0];
         self.overlay.move_to(who, first.0 as i32, first.1 as i32);
-        self.walk(who, flags, tracked, view, strokes)
+        self.walk(who, flags, tracked, view, strokes, true)
     }
 
     /// Several agents drawing in one browser or Electron window. An app has one pointer, so strokes
@@ -2554,11 +2751,11 @@ impl Service {
                 let picture = if nothing && !waited_only && !routes.iter().any(|r| r.starts_with("dialog") || r == "focus") { picture_before.as_ref().map(|before| self.picture_change(&tracked, before)) } else { None };
                 match picture {
                     Some(Some(note)) => out.push(note),
-                    Some(None) if routes.iter().any(|r| r == "message") => out.push("nothing changed, on screen either: try --real if it should have".into()),
+                    Some(None) if routes.iter().any(|r| r == "message") => out.push("nothing changed, on screen either: ask the person before trying --real (which brings the window forward and takes their focus)".into()),
                     Some(None) => out.push("nothing changed, on screen either".into()),
                     // A minimized window has no picture to tell by, and --real would restore it.
                     None if nothing && win::minimized(tracked.hwnd) => out.push("no control changed; the window is minimized, so its picture could not be checked".into()),
-                    None if nothing && routes.iter().any(|r| r == "message") => out.push("nothing changed: try --real if it should have".into()),
+                    None if nothing && routes.iter().any(|r| r == "message") => out.push("nothing changed: ask the person before trying --real (which brings the window forward and takes their focus)".into()),
                     None if nothing && routes.iter().any(|r| r == "pen" || r == "mouse" || r == "keyboard") => out.push("nothing changed: check with shot".into()),
                     None => {}
                 }
@@ -2591,7 +2788,7 @@ impl Service {
         let current = self.agents.lock().unwrap().get(who).and_then(|a| a.current);
         let listed = win::list();
         self.windows.lock().unwrap().1.retain(|hwnd, _| win::exists(*hwnd));
-        let shown: Vec<String> = listed
+        let mut shown: Vec<String> = listed
             .iter()
             .filter(|w| wanted.as_ref().is_none_or(|f| w.title.to_lowercase().contains(f) || w.app.to_lowercase().contains(f)))
             .take(MAX_WINDOWS)
@@ -2600,6 +2797,7 @@ impl Service {
                 format!("w{}{mark} \"{}\" {}", self.track(w.hwnd).id, lines::clip(&w.title, 50), w.app)
             })
             .collect();
+        shown.extend(self.cdp.window_lines(who, wanted.as_deref()));
         Ok(if shown.is_empty() { format!("no windows{}", out_of_sight()) } else { shown.join("\n") })
     }
 
@@ -2944,7 +3142,19 @@ impl Service {
             return Err(STOPPED.into());
         }
         let app = words.first().ok_or("launch needs an app")?;
-        let args = words[1..].join(" ");
+        let raw_args = words[1..].join(" ");
+        let (args, cdp_port) = if flags.cdp {
+            let port = cdp::allocate_port()?;
+            let (built, used) = cdp::chromium_cdp_args(&raw_args, app, port);
+            (built, Some(used))
+        } else if let Some(port) = cdp::extract_debugging_port(&raw_args) {
+            (raw_args, Some(port))
+        } else {
+            (raw_args, None)
+        };
+        if let Some(port) = cdp_port {
+            self.cdp.register_port(port, app);
+        }
         let opened = apps::launch(app, &args, flags.front)?;
         let Some(hwnd) = opened else { return Ok(format!("started {app}; no new window yet")) };
         if flags.front {
@@ -2952,7 +3162,8 @@ impl Service {
         }
         let tracked = self.track(hwnd);
         self.set_current(who, hwnd);
-        Ok(format!("opened w{} \"{}\"", tracked.id, lines::clip(&win::title(hwnd), 50)))
+        let note = cdp_port.map_or(String::new(), |p| format!(" (cdp port {p})"));
+        Ok(format!("opened w{} \"{}\"{note}", tracked.id, lines::clip(&win::title(hwnd), 50)))
     }
 
     fn place(&self, who: &str, flags: &Flags, words: &[String]) -> Reply {
@@ -3049,10 +3260,53 @@ impl Service {
         }
         match verb {
             "windows" => self.windows_list(who, args.first()),
-            "see" => self.see(who, &flags, args),
-            "get" => self.get(who, &flags, args),
-            "table" => self.table(who, &flags, args),
-            "shot" => self.shot(who, &flags, args),
+            "cdp" => {
+                if matches!(args.first().map(String::as_str), Some("goto" | "back" | "forward" | "reload")) && self.stop.load(Ordering::Relaxed) {
+                    return Err(STOPPED.into());
+                }
+                let reply = self.cdp.command(who, args)?;
+                if matches!(args.first().map(String::as_str), Some("use"))
+                    || args.first().is_some_and(|s| cdp::parse_endpoint(s).is_ok())
+                {
+                    self.agents.lock().unwrap().entry(who.to_string()).or_default().current = None;
+                }
+                Ok(reply)
+            }
+            "see" => {
+                let spec = args.first().map(String::as_str).or(flags.window.as_deref());
+                if let Some((label, target)) = self.cdp_target(who, spec)? {
+                    return self.cdp.see(who, &label, &target, &flags.to_cdp()?);
+                }
+                self.see(who, &flags, args)
+            }
+            "get" => {
+                if let Some((_, target)) = self.cdp_target(who, flags.window.as_deref())? {
+                    let word = args.first().ok_or("get needs a control")?;
+                    return self.cdp.get(&target, word);
+                }
+                self.get(who, &flags, args)
+            }
+            "table" => {
+                if let Some((_, target)) = self.cdp_target(who, flags.window.as_deref())? {
+                    let word = args.first().ok_or("table needs a control")?;
+                    return self.cdp.table(&target, word, flags.from);
+                }
+                self.table(who, &flags, args)
+            }
+            "shot" => {
+                if !flags.screen && (flags.region.is_none() || flags.window.as_deref().is_some_and(cdp::is_direct_spec)) {
+                    let first = args.first().map(String::as_str);
+                    let (spec, control) = match first {
+                        Some(w) if is_ref(w).is_some() => (flags.window.as_deref(), Some(w)),
+                        Some(w) => (Some(w), None),
+                        None => (flags.window.as_deref(), None),
+                    };
+                    if let Some((_, target)) = self.cdp_target(who, spec)? {
+                        return self.cdp.shot(who, &target, control, &flags.to_cdp()?);
+                    }
+                }
+                self.shot(who, &flags, args)
+            }
             "launch" => self.launch(who, &flags, args),
             "focus" => {
                 let tracked = self.pick(who, args.first().map(String::as_str).or(flags.window.as_deref()))?;
@@ -3074,7 +3328,13 @@ impl Service {
                 [clear] if clear == "clear" => apps::set_clipboard("").map(|_| "ok".to_string()),
                 _ => Err("clip, clip set \"text\", or clip clear".into()),
             },
-            "is" => self.is(who, &flags, args),
+            "is" => {
+                if let Some((_, target)) = self.cdp_target(who, flags.window.as_deref())? {
+                    let [word, state] = args else { return Err("is e3 on|off|open|closed|selected|enabled|disabled".into()) };
+                    return self.cdp.is_state(&target, word, state);
+                }
+                self.is(who, &flags, args)
+            }
             "cursor" => self.borrow.set(args.first().map(String::as_str)),
             "quiet" | "background-only" => match args.first().map(String::as_str) {
                 None | Some("status") => Ok(if self.quiet.load(Ordering::Relaxed) {
@@ -3135,6 +3395,13 @@ impl Service {
                     })
                     .collect();
                 if flags.dry {
+                    if let Some((label, target)) = self.cdp_target(who, flags.window.as_deref())? {
+                        let cdp_steps: Result<Vec<cdp::ActionStep>, String> = steps
+                            .iter()
+                            .map(|s| Ok(cdp::ActionStep { flags: s.flags.to_cdp()?, words: s.words.clone() }))
+                            .collect();
+                        return self.cdp.dry_run(&label, &target, &cdp_steps?);
+                    }
                     let tracked = self.pick(who, flags.window.as_deref())?;
                     let mut view = tracked.view.lock().unwrap();
                     if !view.read_once {
@@ -3175,6 +3442,20 @@ impl Service {
                     self.borrow.allow(who, caller.resolve())?;
                 }
                 steps.extend(expected(&flags));
+                let all_cdp = !flags.real
+                    && !flags.mouse
+                    && steps.iter().all(|s| {
+                        !s.flags.real
+                            && !s.flags.mouse
+                            && s.words.first().is_some_and(|v| cdp::CDP_ACTIONS.contains(&v.as_str()) || v == "expect")
+                    });
+                if all_cdp && let Some((_, target)) = self.cdp_target(who, flags.window.as_deref())? {
+                    let cdp_steps: Result<Vec<cdp::ActionStep>, String> = steps
+                        .iter()
+                        .map(|s| Ok(cdp::ActionStep { flags: s.flags.to_cdp()?, words: s.words.clone() }))
+                        .collect();
+                    return self.cdp.run_steps(who, &target, &flags.to_cdp()?, &cdp_steps?, &self.stop);
+                }
                 self.act(who, &flags, &steps)
             }
             "click" if !args.is_empty() => {
@@ -3183,17 +3464,38 @@ impl Service {
                 }
                 let mut steps: Vec<Step> = args.iter().map(|word| Step { flags: Flags::default(), words: vec!["click".to_string(), word.clone()] }).collect();
                 steps.extend(expected(&flags));
+                if !flags.real && !flags.mouse && let Some((_, target)) = self.cdp_target(who, flags.window.as_deref())? {
+                    let cdp_steps: Result<Vec<cdp::ActionStep>, String> = steps
+                        .iter()
+                        .map(|s| Ok(cdp::ActionStep { flags: s.flags.to_cdp()?, words: s.words.clone() }))
+                        .collect();
+                    return self.cdp.run_steps(who, &target, &flags.to_cdp()?, &cdp_steps?, &self.stop);
+                }
                 self.act(who, &flags, &steps)
             }
-            "draw" if !flags.real && !flags.mouse && self.pick(who, flags.window.as_deref()).is_ok_and(|t| win::is_chromium(t.hwnd)) => {
-                let drawn = self.draw_together(who, &flags, args)?;
-                // --expect is checked here too, as on every other action.
-                match expected(&flags) {
-                    Some(step) => self.act(who, &flags, &[step]).map(|found| format!("{drawn}\n{found}")).map_err(|error| format!("{drawn}\n{error}")),
-                    None => Ok(drawn),
+            "draw" if !flags.real && !flags.mouse => {
+                if let Some((_, target)) = self.cdp_target(who, flags.window.as_deref())? {
+                    let mut steps = vec![Step { flags: Flags::default(), words: rest.clone() }];
+                    steps.extend(expected(&flags));
+                    let cdp_steps: Result<Vec<cdp::ActionStep>, String> = steps
+                        .iter()
+                        .map(|s| Ok(cdp::ActionStep { flags: s.flags.to_cdp()?, words: s.words.clone() }))
+                        .collect();
+                    return self.cdp.run_steps(who, &target, &flags.to_cdp()?, &cdp_steps?, &self.stop);
                 }
+                if self.pick(who, flags.window.as_deref()).is_ok_and(|t| win::is_chromium(t.hwnd)) {
+                    let drawn = self.draw_together(who, &flags, args)?;
+                    // --expect is checked here too, as on every other action.
+                    return match expected(&flags) {
+                        Some(step) => self.act(who, &flags, &[step]).map(|found| format!("{drawn}\n{found}")).map_err(|error| format!("{drawn}\n{error}")),
+                        None => Ok(drawn),
+                    };
+                }
+                let mut steps = vec![Step { flags: Flags::default(), words: rest.clone() }];
+                steps.extend(expected(&flags));
+                self.act(who, &flags, &steps)
             }
-            "key" if !flags.real && flags.hold.is_none() && flags.window.is_none() && flags.expect.is_none() && args.len() == 1 => {
+            "key" if !flags.real && !flags.mouse && flags.hold.is_none() && flags.window.is_none() && flags.expect.is_none() && args.len() == 1 => {
                 let spec = &args[0];
                 let chord = real::chord(spec)?;
                 if act::is_shell_win_shortcut(&chord) {
@@ -3208,10 +3510,17 @@ impl Service {
                 }
                 if chord.has_win() && act::WinShortcut::from_chord(&chord).is_none() {
                     refuse_risky(&chord, spec, &flags)?;
-                    return Err(format!("{spec} needs the real keyboard: add --real"));
+                    return Err(format!("{spec} needs the real keyboard: --real brings the window forward and takes the person's focus, so ask the person first"));
                 }
                 let mut steps = vec![Step { flags: Flags::default(), words: rest.clone() }];
                 steps.extend(expected(&flags));
+                if let Some((_, target)) = self.cdp_target(who, None)? {
+                    let cdp_steps: Result<Vec<cdp::ActionStep>, String> = steps
+                        .iter()
+                        .map(|s| Ok(cdp::ActionStep { flags: s.flags.to_cdp()?, words: s.words.clone() }))
+                        .collect();
+                    return self.cdp.run_steps(who, &target, &flags.to_cdp()?, &cdp_steps?, &self.stop);
+                }
                 self.act(who, &flags, &steps)
             }
             "set" | "type" | "key" | "select" | "scroll" | "show" | "drag" | "draw" | "wait" | "click" | "hover" | "check" | "uncheck" | "toggle" | "expand" | "collapse" | "clear" | "down" | "pick-file" => {
@@ -3239,6 +3548,13 @@ impl Service {
                 }
                 let mut steps = vec![Step { flags: Flags::default(), words: rest.clone() }];
                 steps.extend(expected(&flags));
+                if !flags.real && !flags.mouse && cdp::CDP_ACTIONS.contains(&verb) && let Some((_, target)) = self.cdp_target(who, flags.window.as_deref())? {
+                    let cdp_steps: Result<Vec<cdp::ActionStep>, String> = steps
+                        .iter()
+                        .map(|s| Ok(cdp::ActionStep { flags: s.flags.to_cdp()?, words: s.words.clone() }))
+                        .collect();
+                    return self.cdp.run_steps(who, &target, &flags.to_cdp()?, &cdp_steps?, &self.stop);
+                }
                 self.act(who, &flags, &steps)
             }
             "" | "help" => Ok(HELP.to_string()),
@@ -3317,6 +3633,14 @@ fn format_status(stopped: bool, names: &[&str], stop_keys_error: Option<u32>) ->
 pub fn run() {
     crate::overlay::make_aware();
     uia::enter_com();
+    // A window left unable to take focus by a deskcrew that crashed or was killed gets it back, and
+    // a panic now gives windows back before the process aborts.
+    win::recover_no_activate();
+    let earlier = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        win::release_all_no_activate();
+        earlier(info);
+    }));
     let Ok(mut listening) = Pipe::listen(true) else { return };
     let Ok(uia) = Uia::new() else { return };
     let stop = Arc::new(AtomicBool::new(false));
@@ -3330,6 +3654,7 @@ pub fn run() {
         borrow: Permission::default(),
         home: Mutex::new(Home::default()),
         keeper: OnceLock::new(),
+        cdp: cdp::CdpHub::new(),
         stop,
         quiet: AtomicBool::new(env_quiet()),
         last_request: Mutex::new(Instant::now()),

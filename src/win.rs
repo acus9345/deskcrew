@@ -24,8 +24,8 @@ use windows_sys::{
             GA_ROOT, GW_HWNDPREV, GW_OWNER, GetAncestor, GetDlgCtrlID, GetMenu, GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW,
             GetParent, GetSubMenu, GetWindow, GetWindowLongPtrW, HMENU, MF_BYPOSITION, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
             GetWindowThreadProcessId, IsIconic,
-            IsWindow, IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
-            ShowWindow, SwitchToThisWindow, WS_EX_TOOLWINDOW, WindowFromPoint,
+            IsWindow, IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+            ShowWindow, SwitchToThisWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WindowFromPoint,
         },
     },
     core::BOOL,
@@ -76,6 +76,10 @@ pub fn exists(hwnd: Hwnd) -> bool {
 
 pub fn minimized(hwnd: Hwnd) -> bool {
     unsafe { IsIconic(raw(hwnd)) != 0 }
+}
+
+pub fn app(hwnd: Hwnd) -> String {
+    image_name(content_pid(hwnd))
 }
 
 fn image_name(pid: u32) -> String {
@@ -180,6 +184,19 @@ pub fn of_processes(pids: &[u32]) -> Vec<Hwnd> {
     top_level()
         .into_iter()
         .filter(|&hwnd| shown(hwnd) && (pids.contains(&pid(hwnd)) || pids.contains(&content_pid(hwnd))) && class(hwnd) != "deskcrew")
+        .collect()
+}
+
+/// Top-level windows of `pids` matching `class_name`, including hidden ones. WinUI 3 populates
+/// `Microsoft.UI.Content.PopupWindowSiteBridge` (`PopupHost`) menus even while `IsWindowVisible`
+/// is false in the background.
+pub fn popups_of_class(pids: &[u32], class_name: &str) -> Vec<Hwnd> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    top_level()
+        .into_iter()
+        .filter(|&hwnd| (pids.contains(&pid(hwnd)) || pids.contains(&content_pid(hwnd))) && class(hwnd) == class_name)
         .collect()
 }
 
@@ -1694,6 +1711,149 @@ pub fn is_store(hwnd: Hwnd) -> bool {
     found
 }
 
+/// True for Windows 11 Paint (`MSPaintApp` hosting XAML islands), whose WinUI 3 canvas supports
+/// background drawing via UIA + transparent PNG clipboard paste when covered. Classic Windows 10
+/// Paint has no XAML children and accepts posted mouse messages directly.
+pub fn is_paint(hwnd: Hwnd) -> bool {
+    hwnd != 0 && class(hwnd) == "MSPaintApp" && is_store(hwnd)
+}
+
+/// Temporarily adds `WS_EX_NOACTIVATE` to a background top-level window so synthetic pen input on
+/// an uncovered point does not activate or raise the window, always clearing the bit on drop.
+/// The release build aborts on panic, which skips `Drop`, so every window that has the bit from
+/// deskcrew is also listed in memory (cleared by the panic hook) and in a file under `.deskcrew`
+/// (cleared when the service next starts, after a crash or kill). Otherwise a person's app could
+/// be left so that clicking it no longer gives it focus.
+pub struct NoActivate {
+    hwnd: Hwnd,
+    applied: bool,
+}
+
+/// Windows that have `WS_EX_NOACTIVATE` from deskcrew right now, with their process ids.
+static NO_ACTIVATE: std::sync::Mutex<Vec<(Hwnd, u32)>> = std::sync::Mutex::new(Vec::new());
+
+fn no_activate_file() -> std::path::PathBuf {
+    std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join(".deskcrew").join("noactivate.txt")
+}
+
+/// One `hwnd pid` line per window that has the bit from deskcrew.
+fn no_activate_lines(held: &[(Hwnd, u32)]) -> String {
+    held.iter().map(|(hwnd, pid)| format!("{hwnd} {pid}\n")).collect()
+}
+
+fn parse_no_activate(text: &str) -> Vec<(Hwnd, u32)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let hwnd = words.next()?.parse::<Hwnd>().ok()?;
+            let pid = words.next()?.parse::<u32>().ok()?;
+            (hwnd > 0 && words.next().is_none()).then_some((hwnd, pid))
+        })
+        .collect()
+}
+
+fn save_no_activate(held: &[(Hwnd, u32)]) {
+    let file = no_activate_file();
+    if held.is_empty() {
+        let _ = std::fs::remove_file(&file);
+    } else {
+        if let Some(folder) = file.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        let _ = std::fs::write(&file, no_activate_lines(held));
+    }
+}
+
+/// Take `WS_EX_NOACTIVATE` off a window, if it still belongs to the same process.
+fn clear_no_activate(hwnd: Hwnd, owner: u32) {
+    if !exists(hwnd) || pid(hwnd) != owner {
+        return;
+    }
+    unsafe {
+        SetLastError(0);
+        let current = GetWindowLongPtrW(raw(hwnd), GWL_EXSTYLE);
+        if (current == 0 && GetLastError() != 0) || (current as u32 & WS_EX_NOACTIVATE) == 0 {
+            return;
+        }
+        SetWindowLongPtrW(raw(hwnd), GWL_EXSTYLE, current & !(WS_EX_NOACTIVATE as isize));
+        SetWindowPos(raw(hwnd), null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
+
+/// For the panic hook: give back every window that has the bit from deskcrew. Never blocks.
+pub fn release_all_no_activate() {
+    if let Ok(mut held) = NO_ACTIVATE.try_lock() {
+        for (hwnd, owner) in held.drain(..) {
+            clear_no_activate(hwnd, owner);
+        }
+        save_no_activate(&[]);
+    }
+}
+
+/// At service start: give back windows left with the bit by a deskcrew that crashed or was killed.
+pub fn recover_no_activate() {
+    let file = no_activate_file();
+    if let Ok(text) = std::fs::read_to_string(&file) {
+        for (hwnd, owner) in parse_no_activate(&text) {
+            clear_no_activate(hwnd, owner);
+        }
+    }
+    let _ = std::fs::remove_file(&file);
+}
+
+impl NoActivate {
+    pub fn apply(hwnd: Hwnd) -> Result<NoActivate, String> {
+        let root = root_of(hwnd);
+        if root == 0 || !is_background(root) {
+            return Err("window is not in the background".into());
+        }
+        let owner = pid(root);
+        unsafe {
+            SetLastError(0);
+            let ex = GetWindowLongPtrW(raw(root), GWL_EXSTYLE);
+            if ex == 0 && GetLastError() != 0 {
+                return Err("could not read window style".into());
+            }
+            if (ex as u32 & WS_EX_NOACTIVATE) != 0 {
+                return Ok(NoActivate { hwnd: root, applied: false });
+            }
+            // Listed before the bit is set, so a crash between the two still gets it cleared.
+            {
+                let mut held = NO_ACTIVATE.lock().unwrap_or_else(|e| e.into_inner());
+                held.push((root, owner));
+                save_no_activate(&held);
+            }
+            SetLastError(0);
+            let prev = SetWindowLongPtrW(raw(root), GWL_EXSTYLE, ex | WS_EX_NOACTIVATE as isize);
+            if prev == 0 && GetLastError() != 0 {
+                forget_no_activate(root);
+                return Err("could not apply WS_EX_NOACTIVATE to window".into());
+            }
+            SetWindowPos(raw(root), null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            Ok(NoActivate { hwnd: root, applied: true })
+        }
+    }
+}
+
+fn forget_no_activate(hwnd: Hwnd) -> Option<u32> {
+    let mut held = NO_ACTIVATE.lock().unwrap_or_else(|e| e.into_inner());
+    let at = held.iter().position(|(h, _)| *h == hwnd)?;
+    let (_, owner) = held.remove(at);
+    save_no_activate(&held);
+    Some(owner)
+}
+
+impl Drop for NoActivate {
+    fn drop(&mut self) {
+        if !self.applied {
+            return;
+        }
+        if let Some(owner) = forget_no_activate(self.hwnd) {
+            clear_no_activate(self.hwnd, owner);
+        }
+    }
+}
+
 /// Windows drawn by their own engine: their controls are not separate windows, and posted
 /// messages do not reach them, Qt's pointer input aside.
 pub fn draws_itself(hwnd: Hwnd) -> bool {
@@ -2499,6 +2659,20 @@ mod tests {
         assert!(!is_chromium_input_class("Intermediate D3D Window"));
         assert!(is_chromium_non_input_child("Intermediate D3D Window"));
         assert!(is_chromium_non_input_child("Chrome_RenderWidgetHostHWND"));
+    }
+
+    #[test]
+    fn no_activate_list_round_trips_and_skips_bad_lines() {
+        let held = vec![(1234, 56), (98765, 4321)];
+        assert_eq!(parse_no_activate(&no_activate_lines(&held)), held);
+        assert_eq!(parse_no_activate("12 34
+zero
+0 5
+7
+8 9 10
+ -1 2
+"), vec![(12, 34)]);
+        assert!(parse_no_activate("").is_empty());
     }
 
     fn base_sample(now_ms: u64, guard_front: Hwnd, front_root: Hwnd, front_is_target: bool) -> FocusSample {

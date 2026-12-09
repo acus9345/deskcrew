@@ -16,11 +16,11 @@ use windows_sys::Win32::{
     },
 };
 
-pub const NEEDS_REAL: &str = "no background way to do this here: add --real";
+pub const NEEDS_REAL: &str = "no background way to do this here: --real brings the window forward and takes the person's focus, so ask the person first before adding --real";
 /// Part of the reply for keys that would go to the app the person has in front.
 pub const IN_FRONT: &str = "goes to the window in front";
 pub const NEEDS_MOUSE: &str = "this control only answers the real mouse: try click x,y on it, or --mouse to ask the person to borrow their cursor";
-const MINIMIZED_WPF: &str = "refused: this WPF window is minimized, and it takes no keys until it is shown again. Windows would not let deskcrew show it off screen without it coming forward just now. Ask the person to restore it, or add --real";
+const MINIMIZED_WPF: &str = "refused: this WPF window is minimized, and it takes no keys until it is shown again. Windows would not let deskcrew show it off screen without it coming forward just now. Ask the person to restore it, or ask them before adding --real (which brings the window forward and takes their focus)";
 /// Closing or moving one of these takes the person's desktop with it.
 const SHELL_WINDOWS: [&str; 4] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
 
@@ -75,7 +75,7 @@ pub fn press(node: &Node) -> Option<Result<String, String>> {
     if can.expand {
         return Some(element.open_or_close().map(|d| route("expand", d)));
     }
-    if can.legacy {
+    if can.legacy_default {
         return Some(element.default_action().map(|d| route("default", d)));
     }
     None
@@ -184,7 +184,7 @@ pub fn behind<T>(root: Hwnd, work: impl FnOnce() -> T) -> T {
 
 /// Press a control of `root`, keeping its app behind.
 pub fn press_behind(node: &Node, root: Hwnd) -> Option<Result<String, String>> {
-    if !node.can.toggle && !node.can.invoke && !node.can.select && !node.can.expand && !node.can.legacy {
+    if !node.can.toggle && !node.can.invoke && !node.can.select && !node.can.expand && !node.can.legacy_default {
         return None;
     }
     behind(root, || press(node))
@@ -199,7 +199,7 @@ pub fn expand_behind(node: &Node, root: Hwnd, open: bool) -> Result<String, Stri
 /// Accessibility's toggle needs the window active, and WinForms drops a posted click on a spot
 /// another window covers.
 pub fn flip_self_drawn(node: &Node) -> Option<Result<String, String>> {
-    if !matches!(node.parts.role.as_str(), "checkbox" | "radio") || !node.can.legacy || !win::self_drawn_button(node.native) {
+    if !matches!(node.parts.role.as_str(), "checkbox" | "radio") || !node.can.legacy_default || !win::self_drawn_button(node.native) {
         return None;
     }
     Some(node.element.default_action().map(|d| route("default", d)))
@@ -233,7 +233,53 @@ fn mouse_ignored_at(root: Hwnd, child: Hwnd) -> bool {
     if win::is_chromium_class(&win::class(child)) {
         return false;
     }
-    win::ignores_posted_mouse(child) || win::ignores_posted_mouse(root)
+    win::ignores_posted_mouse(child)
+        || win::ignores_posted_mouse(root)
+        || win::is_paint(root)
+        || (win::minimized(root) && win::is_store(root))
+}
+
+/// How to route a pointer click or stroke on a window that ignores posted mouse messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PenRoute {
+    /// Window is already foreground and uncovered: inject pen via `front_if_already`.
+    FrontPen,
+    /// Window is in the background, not minimized, and the start/target point(s) are uncovered on
+    /// screen: temporarily apply `WS_EX_NOACTIVATE` and inject pen without activating or raising.
+    BackgroundNoActivatePen,
+    /// Covered Windows 11 Paint (`MSPaintApp`) on a plain left-button `draw`: render transparent
+    /// RGBA PNG via `tiny-skia` and paste + commit via UIA in the background.
+    PaintPaste,
+    /// Window is minimized: refuse without stealing focus.
+    Minimized,
+    /// No background path is possible: ask the person before using `--real`.
+    NeedsReal,
+}
+
+/// Pure decision function for background pen routing on WinUI/Store/WPF windows.
+#[allow(clippy::too_many_arguments)]
+pub fn choose_pen_route(
+    minimized: bool,
+    is_front: bool,
+    points_on_screen: bool,
+    starts_uncovered: bool,
+    all_uncovered: bool,
+    is_paint: bool,
+    allow_paint_paste: bool,
+) -> PenRoute {
+    if minimized {
+        return PenRoute::Minimized;
+    }
+    if is_front && all_uncovered {
+        return PenRoute::FrontPen;
+    }
+    if !is_front && points_on_screen && starts_uncovered {
+        return PenRoute::BackgroundNoActivatePen;
+    }
+    if is_paint && allow_paint_paste {
+        return PenRoute::PaintPaste;
+    }
+    PenRoute::NeedsReal
 }
 
 /// True for a point where posted mouse messages do nothing, so only pen input can reach it.
@@ -844,7 +890,7 @@ pub fn post_key(root: Hwnd, chord: &Chord, spec: &str) -> Result<String, String>
     let _keep = KeepBehind::new(root);
     let _lock = win::is_background(root).then(win::ForegroundLock::take);
     if chord.has_win() {
-        return Err(format!("{spec} needs the real keyboard: add --real"));
+        return Err(format!("{spec} needs the real keyboard: --real brings the window forward and takes the person's focus, so ask the person first"));
     }
     // WPF reads keys only while its window has keyboard focus, which a minimized one cannot get.
     if win::is_wpf(root) && win::minimized(root) {
@@ -935,7 +981,7 @@ const REPEAT_EVERY: std::time::Duration = std::time::Duration::from_millis(33);
 pub fn post_hold(root: Hwnd, chord: &Chord, hold: std::time::Duration, stop: &AtomicBool) -> Result<String, String> {
     let _keep = KeepBehind::new(root);
     if chord.has_win() {
-        return Err("holding the Windows key needs the real keyboard: add --real".into());
+        return Err("holding the Windows key needs the real keyboard: --real brings the window forward and takes the person's focus, so ask the person first".into());
     }
     if win::is_wpf(root) && win::minimized(root) {
         return Err(MINIMIZED_WPF.into());
@@ -1031,7 +1077,7 @@ fn post_chord(target: Hwnd, chord: &Chord, spec: &str, focus: bool) -> Result<St
     use windows_sys::Win32::UI::WindowsAndMessaging::{WM_SYSKEYDOWN, WM_SYSKEYUP};
     let Some(((key, extended), held)) = chord.keys.split_last() else { return Err("no key given".into()) };
     if chord.has_win() {
-        return Err(format!("{spec} needs the real keyboard: add --real"));
+        return Err(format!("{spec} needs the real keyboard: --real brings the window forward and takes the person's focus, so ask the person first"));
     }
     let alt = held.iter().any(|(vk, _)| *vk == VK_MENU);
     let ctrl = held.iter().any(|(vk, _)| *vk == VK_CONTROL);
@@ -1102,7 +1148,7 @@ fn attached<T>(target: Hwnd, spec: &str, focus: bool, work: impl FnOnce() -> Res
         // An app the person is using shares its thread keyboard state with them (including
         // other browser/PWA windows on the same UI thread): never mutate its keyboard state.
         if theirs == 0 || theirs == GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut()) {
-            return Err(format!("{spec} {IN_FRONT}: add --real"));
+            return Err(format!("{spec} {IN_FRONT}: --real brings the window forward and takes the person's focus, so ask the person first"));
         }
         let _lock = focus.then(win::ForegroundLock::take);
         let mine = GetCurrentThreadId();
@@ -1571,5 +1617,30 @@ mod tests {
         assert!(should_restore_background(200, 100, 100, 205, true, false));
         // Unrelated app C came forward on its own: do not yank it back.
         assert!(!should_restore_background(200, 100, 100, 300, false, false));
+    }
+
+    #[test]
+    fn choose_pen_route_prefers_background_noactivate_then_paint_paste_then_needs_real() {
+        // Minimized always refuses without stealing focus.
+        assert_eq!(choose_pen_route(true, false, false, false, false, true, true), PenRoute::Minimized);
+        // Already in front and uncovered uses FrontPen.
+        assert_eq!(choose_pen_route(false, true, true, true, true, true, true), PenRoute::FrontPen);
+        // Background, on screen, and start points uncovered uses BackgroundNoActivatePen (even if end passes under another window).
+        assert_eq!(choose_pen_route(false, false, true, true, false, true, true), PenRoute::BackgroundNoActivatePen);
+        assert_eq!(choose_pen_route(false, false, true, true, true, false, false), PenRoute::BackgroundNoActivatePen);
+        // Background and covered: Paint draw falls back to PaintPaste; drag or other apps fall back to NeedsReal.
+        assert_eq!(choose_pen_route(false, false, true, false, false, true, true), PenRoute::PaintPaste);
+        assert_eq!(choose_pen_route(false, false, true, false, false, true, false), PenRoute::NeedsReal);
+        assert_eq!(choose_pen_route(false, false, true, false, false, false, true), PenRoute::NeedsReal);
+        // Off-screen points cannot use synthetic pen (win32k clamps to monitor bounds), so Paint uses PaintPaste and others NeedsReal.
+        assert_eq!(choose_pen_route(false, false, false, true, true, true, true), PenRoute::PaintPaste);
+        assert_eq!(choose_pen_route(false, false, false, true, true, false, false), PenRoute::NeedsReal);
+    }
+
+    #[test]
+    fn needs_real_message_warns_about_focus_and_asking_person() {
+        assert!(NEEDS_REAL.contains("--real"));
+        assert!(NEEDS_REAL.contains("focus"));
+        assert!(NEEDS_REAL.contains("ask the person"));
     }
 }

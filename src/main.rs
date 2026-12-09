@@ -8,6 +8,7 @@ mod act;
 mod apps;
 #[cfg(windows)]
 mod borrow;
+mod cdp;
 mod client;
 #[cfg(windows)]
 mod demo;
@@ -27,6 +28,8 @@ mod overlay;
 #[cfg(target_os = "macos")]
 #[path = "mac/overlay.rs"]
 mod overlay;
+#[cfg(windows)]
+mod paint;
 #[cfg(windows)]
 mod pen;
 #[cfg(windows)]

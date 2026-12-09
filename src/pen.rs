@@ -2,7 +2,7 @@
 // apps). Windows moves the person's pointer along with a synthetic pen, so the pen puts it back
 // where it was when it is done, unless the person has moved it since.
 use crate::{motion, real::Button};
-use std::{cell::Cell, mem::zeroed, sync::atomic::AtomicBool, thread, time::Duration};
+use std::{cell::Cell, mem::zeroed, sync::atomic::AtomicBool, thread, time::{Duration, Instant}};
 use windows_sys::Win32::{
     Foundation::POINT,
     UI::{
@@ -21,6 +21,9 @@ const PRESSURE: u32 = 512;
 const SPEED: f32 = 4000.0;
 const SETTLE: Duration = Duration::from_millis(30);
 const PRESS: Duration = Duration::from_millis(40);
+/// Minimum interval between consecutive `InjectSyntheticPointerInput` calls: win32k rejects
+/// sub-millisecond bursts with `ERROR_INVALID_PARAMETER` (87).
+const MIN_PACKET_GAP: Duration = Duration::from_millis(1);
 const PEN_FLAG_BARREL: u32 = 1;
 
 pub struct Pen {
@@ -31,6 +34,7 @@ pub struct Pen {
     sent: Cell<Option<POINT>>,
     prev_sent: Cell<Option<POINT>>,
     observed: Cell<Option<POINT>>,
+    last_sent: Cell<Option<Instant>>,
 }
 
 /// How far a pointer may be from the pen's last spot and still count as left there by the pen.
@@ -61,10 +65,20 @@ impl Pen {
             sent: Cell::new(None),
             prev_sent: Cell::new(None),
             observed: Cell::new(None),
+            last_sent: Cell::new(None),
         })
     }
 
+    fn wait_packet_gap(&self) {
+        if let Some(last) = self.last_sent.get() {
+            while last.elapsed() < MIN_PACKET_GAP {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
     fn send(&self, x: i32, y: i32, flags: POINTER_FLAGS, pressure: u32) -> bool {
+        self.wait_packet_gap();
         let ok = unsafe {
             let mut input: POINTER_TYPE_INFO = zeroed();
             input.r#type = PT_PEN;
@@ -79,8 +93,19 @@ impl Pen {
                 pen.penFlags = PEN_FLAG_BARREL;
             }
             pen.pressure = pressure;
-            InjectSyntheticPointerInput(self.device, &input, 1) != 0
+            let first = InjectSyntheticPointerInput(self.device, &input, 1) != 0;
+            if first {
+                true
+            } else {
+                // Retry once after a 1 ms gap in case win32k rate-limited a closely-spaced packet.
+                let retry_at = Instant::now();
+                while retry_at.elapsed() < MIN_PACKET_GAP {
+                    std::hint::spin_loop();
+                }
+                InjectSyntheticPointerInput(self.device, &input, 1) != 0
+            }
         };
+        self.last_sent.set(Some(Instant::now()));
         if ok {
             self.prev_sent.set(self.sent.get());
             self.sent.set(Some(POINT { x, y }));
