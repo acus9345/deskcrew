@@ -708,16 +708,17 @@ fn macos_desktop_suite() {
     let mut switched = act_ok && frontmost_pid() == Some(switched_pid);
     let mut focus_probe = String::new();
     if !switched {
-        let (f_ok, f_rep) = dc(a, &["focus", "-w", &switched_title]);
+        // Use a separate agent name so agent `a` keeps `form` as its current window.
+        let (f_ok, f_rep) = dc("probe", &["focus", "-w", &switched_title]);
         thread::sleep(Duration::from_millis(120));
         switched = frontmost_pid() == Some(switched_pid);
-        focus_probe = format!("deskcrew focus=({f_ok},{f_rep})");
+        focus_probe = format!("focus=({f_ok},'{f_rep}')");
     }
     if !switched {
         r.skip(
             "person's own window switch is respected and never yanked back",
             format!(
-                "hosted macOS runner limit: cannot activate second unbundled Swift CLI pid {switched_pid} while pid {:?} is frontmost (activate_pid={act_ok}, {focus_probe})",
+                "runner limit: {focus_probe} activate={act_ok} pid={switched_pid} front={:?}",
                 frontmost_pid()
             ),
         );
