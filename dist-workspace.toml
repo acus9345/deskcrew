@@ -20,3 +20,5 @@ targets = [
 hosting = "github"
 # Attach artifacts to the existing GitHub Release created by `ship`
 create-release = false
+# release.yml is hand-edited (gh release upload --clobber), so dist must not treat it as out of date
+allow-dirty = ["ci"]
