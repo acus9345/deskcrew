@@ -1102,6 +1102,11 @@ impl Service {
             }
             return Ok("paste".into());
         }
+        let field = if should_resolve_focused_field(field.is_some(), flags.real) {
+            ax::focused_element(tracked.pid, tracked.window, view.element.as_ref())
+        } else {
+            field
+        };
         let before = field.as_ref().and_then(|f| ax::text(f, "AXValue"));
         let stop = || STOP.load(Ordering::Relaxed);
         // Chromium and Electron apps ignore keys while they are behind other windows, or take only
@@ -2445,6 +2450,12 @@ fn validate_point_in_window(word: &str, point: (i32, i32), window: Bounds) -> Re
     Ok(point)
 }
 
+/// Resolve the window's currently focused AX element for background `type` without an explicit
+/// target so the AXValue / AXSelectedText fallback works if the app ignores background `CGEvent`s.
+fn should_resolve_focused_field(has_target: bool, real: bool) -> bool {
+    !has_target && !real
+}
+
 /// True when `after` contains at least one popup surface hash not present in `before`.
 fn has_new_surface(before: &std::collections::HashSet<usize>, after: &[usize]) -> bool {
     after.iter().any(|h| !before.contains(h))
@@ -2513,5 +2524,13 @@ mod tests {
         assert!(!has_new_surface(&before, &[11, 22]));
         assert!(!has_new_surface(&before, &[]));
         assert!(has_new_surface(&before, &[11, 22, 33]));
+    }
+
+    #[test]
+    fn focused_field_fallback_runs_for_untargeted_background_type_only() {
+        assert!(should_resolve_focused_field(false, false));
+        assert!(!should_resolve_focused_field(true, false));
+        assert!(!should_resolve_focused_field(false, true));
+        assert!(!should_resolve_focused_field(true, true));
     }
 }
