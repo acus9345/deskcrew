@@ -22,6 +22,16 @@ expect "First Text View" see TextEdit
 expect "from deskcrew" do "type 'hello from deskcrew'" -w TextEdit
 # Typing opens untitled panels in TextEdit: the window being worked in must still be the one picked.
 expect "from deskcrew" get "First Text View" -w TextEdit
+# Move the caret mid-text (before "deskcrew") and verify untargeted `type` lands at the caret, not at the end.
+osascript -e 'tell application "TextEdit" to activate' >/dev/null 2>&1 || true
+sleep 0.3
+for _ in 1 2 3 4 5 6 7 8; do
+    "$exe" key left -w TextEdit >/dev/null 2>&1 || true
+done
+run do "type 'mid '" -w TextEdit
+expect "from mid deskcrew" get "First Text View" -w TextEdit
+# Move caret back to the end before the --paste check below.
+"$exe" key cmd+right -w TextEdit >/dev/null 2>&1 || true
 run shot TextEdit
 expect "ok" clip set "deskcrew clip"
 expect "deskcrew clip" clip

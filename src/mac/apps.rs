@@ -119,19 +119,34 @@ pub fn main_height() -> f64 {
     unsafe { CGDisplayBounds(CGMainDisplayID()).size.height }
 }
 
-/// The app in front, by process id.
+fn pick_front_pid(ax_pid: Option<i32>, ns_pid: Option<i32>) -> Option<i32> {
+    ax_pid.filter(|&p| p > 0).or_else(|| ns_pid.filter(|&p| p > 0))
+}
+
+/// The app in front, by process id. Prefers `AXFocusedApplication` so background worker threads
+/// always observe live focus switches even before `NSWorkspace.frontmostApplication` updates.
 pub fn front_pid() -> Option<i32> {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
-    unsafe {
+    let ax_pid = Owned::new(unsafe { AXUIElementCreateSystemWide() }).and_then(|sys| {
+        let app = ax::attribute(&sys, "AXFocusedApplication")?;
+        let mut pid: i32 = 0;
+        (unsafe { AXUIElementGetPid(app.0, &mut pid) } == 0 && pid > 0).then_some(pid)
+    });
+    if ax_pid.is_some() {
+        return pick_front_pid(ax_pid, None);
+    }
+    let ns_pid = unsafe {
         let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
         let app: *mut AnyObject = msg_send![workspace, frontmostApplication];
         if app.is_null() {
-            return None;
+            None
+        } else {
+            let pid: i32 = msg_send![app, processIdentifier];
+            Some(pid)
         }
-        let pid: i32 = msg_send![app, processIdentifier];
-        Some(pid)
-    }
+    };
+    pick_front_pid(ax_pid, ns_pid)
 }
 
 /// Find the PID of a running application by localized name or bundle executable name (e.g. NotificationCenter).
@@ -151,6 +166,10 @@ pub fn pid_of_app(name: &str) -> Option<i32> {
     }
 }
 
+fn should_try_ax_frontmost(ns_asked: bool, front: Option<i32>, target_pid: i32) -> bool {
+    target_pid > 0 && (!ns_asked || front != Some(target_pid))
+}
+
 /// Bring an app to the front. True once it is there.
 pub fn activate(pid: i32) -> bool {
     use objc2::runtime::AnyObject;
@@ -163,7 +182,11 @@ pub fn activate(pid: i32) -> bool {
             done
         }
     };
-    if !asked {
+    if should_try_ax_frontmost(asked, front_pid(), pid)
+        && let Some(app_el) = Owned::new(unsafe { AXUIElementCreateApplication(pid) })
+    {
+        let _ = ax::set_bool(&app_el, "AXFrontmost", true);
+    } else if !asked {
         return false;
     }
     for _ in 0..20 {
@@ -418,4 +441,21 @@ pub fn set_clipboard(text: Option<&str>) -> Result<(), String> {
         let done: bool = msg_send![board, setString: ns_string(text), forType: kind];
         if done { Ok(()) } else { Err("macOS refused the clipboard text".into()) }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ax_frontmost_fallback_runs_when_ns_activation_does_not_switch() {
+        assert!(should_try_ax_frontmost(false, Some(10), 42));
+        assert!(should_try_ax_frontmost(true, Some(10), 42));
+        assert!(!should_try_ax_frontmost(true, Some(42), 42));
+        assert!(!should_try_ax_frontmost(false, Some(10), 0));
+        assert_eq!(pick_front_pid(Some(42), Some(10)), Some(42));
+        assert_eq!(pick_front_pid(None, Some(10)), Some(10));
+        assert_eq!(pick_front_pid(Some(0), Some(10)), Some(10));
+        assert_eq!(pick_front_pid(None, Some(0)), None);
+    }
 }

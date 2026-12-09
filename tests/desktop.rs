@@ -3,12 +3,14 @@
 // Every window it touches is a throwaway it opened itself.
 #![cfg(windows)]
 
+mod common;
+
+use common::{Report, Runner, ThrowawayWindow, WorkDir, dc, picture, ref_of, shot_path, test_script};
 use std::{
-    env, fs,
-    sync::atomic::{AtomicUsize, Ordering},
     io::Read,
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    path::Path,
+    process::{Command, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -22,8 +24,6 @@ use windows_sys::Win32::{
         },
     },
 };
-
-const EXE: &str = env!("CARGO_BIN_EXE_deskcrew");
 
 /// Every synthetic mouse event on the machine: the proof that nobody took the person's cursor.
 static SYNTHETIC: AtomicUsize = AtomicUsize::new(0);
@@ -48,45 +48,18 @@ fn watch_for_synthetic_mouse() {
     thread::sleep(Duration::from_millis(200));
 }
 
-struct Report {
-    passed: usize,
-    failed: Vec<String>,
-}
-
-impl Report {
-    fn check(&mut self, name: &str, ok: bool, detail: impl AsRef<str>) {
-        let line: String = detail.as_ref().replace('\n', " | ").chars().take(150).collect();
-        println!("{} {name} - {line}", if ok { "ok  " } else { "FAIL" });
-        if ok {
-            self.passed += 1;
-        } else {
-            self.failed.push(name.to_string());
-        }
-    }
-}
-
-fn dc(agent: &str, args: &[&str]) -> (bool, String) {
-    let output = Command::new(EXE).args(["--agent", agent]).args(args).output().expect("deskcrew runs");
-    let mut text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    text.push_str(String::from_utf8_lossy(&output.stderr).trim());
-    (output.status.success(), text)
-}
-
-struct Form {
-    child: Child,
-    log: PathBuf,
-}
+struct Form;
 
 impl Form {
-    fn open(work: &Path, title: &str, x: i32, y: i32) -> Form {
+    fn open(work: &Path, title: &str, x: i32, y: i32) -> ThrowawayWindow {
         Form::open_script(work, "form.ps1", title, x, y)
     }
 
-    fn open_script(work: &Path, name: &str, title: &str, x: i32, y: i32) -> Form {
+    fn open_script(work: &Path, name: &str, title: &str, x: i32, y: i32) -> ThrowawayWindow {
         let log = work.join(format!("{title}.log"));
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(name);
-        let child = Command::new("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File"])
+        let script = test_script(name);
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File"])
             .arg(&script)
             .args(["-Title", title])
             .arg("-Log")
@@ -94,44 +67,8 @@ impl Form {
             .args(["-X", &x.to_string(), "-Y", &y.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("form opens");
-        let form = Form { child, log };
-        let started = Instant::now();
-        while !form.logged("ready") && started.elapsed() < Duration::from_secs(10) {
-            thread::sleep(Duration::from_millis(50));
-        }
-        thread::sleep(Duration::from_millis(200));
-        form
-    }
-
-    fn text(&self) -> String {
-        fs::read_to_string(&self.log).unwrap_or_default()
-    }
-
-    fn logged(&self, wanted: &str) -> bool {
-        self.text().lines().any(|line| line.contains(wanted))
-    }
-
-    fn wait_for(&self, wanted: &str) -> bool {
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(3) {
-            if self.logged(wanted) {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(30));
-        }
-        false
-    }
-
-    fn close(self) {}
-}
-
-impl Drop for Form {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+            .stderr(Stdio::null());
+        ThrowawayWindow::spawn(cmd, log, "ready", Duration::from_secs(10))
     }
 }
 
@@ -160,31 +97,6 @@ fn overlay_windows() -> Vec<usize> {
     list
 }
 
-fn ref_of(reply: &str, text: &str) -> String {
-    reply.lines().find(|l| l.contains(text)).and_then(|l| l.split_whitespace().next()).map(|r| r.trim_start_matches(['+', '~']).to_string()).unwrap_or_default()
-}
-
-struct Picture {
-    pixels: Vec<u8>,
-    line: usize,
-    width: u32,
-}
-
-fn picture(path: &str) -> Picture {
-    let decoder = png::Decoder::new(fs::File::open(path).expect("shot exists"));
-    let mut reader = decoder.read_info().expect("png header");
-    let mut pixels = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut pixels).expect("png body");
-    Picture { pixels, line: info.line_size, width: info.width }
-}
-
-impl Picture {
-    fn rgb(&self, x: u32, y: u32) -> (u8, u8, u8) {
-        let at = (y as usize) * self.line + (x as usize) * 3;
-        (self.pixels[at], self.pixels[at + 1], self.pixels[at + 2])
-    }
-}
-
 fn press_stop_hotkey() {
     unsafe {
         keybd_event(VK_CONTROL as u8, 0, 0, 0);
@@ -199,17 +111,16 @@ fn press_stop_hotkey() {
 #[test]
 #[ignore = "drives real windows"]
 fn everything_on_a_real_desktop() {
-    let stamp = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() & 0xFFFFFF);
-    let work = env::temp_dir().join(format!("deskcrew-e2e-{stamp}"));
-    fs::create_dir_all(&work).unwrap();
-    let mut r = Report { passed: 0, failed: Vec::new() };
+    let work = WorkDir::new("deskcrew-e2e");
+    let stamp = work.stamp().to_string();
+    let mut r = Report::new();
     let _ = dc("t", &["quit"]);
     thread::sleep(Duration::from_millis(300));
     watch_for_synthetic_mouse();
 
     let title = format!("deskcrew-a-{stamp}");
-    let form = Form::open(&work, &title, 200, 120);
-    let cover = Form::open(&work, &format!("deskcrew-cover-{stamp}"), 200, 120);
+    let form = Form::open(work.path(), &title, 200, 120);
+    let cover = Form::open(work.path(), &format!("deskcrew-cover-{stamp}"), 200, 120);
     let a = "Claude Code";
     // Measured around one action at a time, so a person using the mouse meanwhile cannot fail it.
     let unmoved = |action: &[&str]| {
@@ -299,7 +210,7 @@ fn everything_on_a_real_desktop() {
 
     // Pictures of a covered window.
     let (ok, shot) = dc(a, &["shot"]);
-    let path = shot.split(".png").next().unwrap_or("").to_string() + ".png";
+    let path = shot_path(&shot).unwrap_or_default();
     r.check("a covered window can be pictured", ok && shot.contains("scale"), &shot);
     let (_, unchanged) = dc(a, &["shot"]);
     r.check("the same picture is not produced twice", unchanged == "unchanged", &unchanged);
@@ -413,8 +324,8 @@ fn everything_on_a_real_desktop() {
     // Agents side by side.
     let second = format!("deskcrew-b-{stamp}");
     let third = format!("deskcrew-c-{stamp}");
-    let form_b = Form::open(&work, &second, 860, 120);
-    let form_c = Form::open(&work, &third, 860, 560);
+    let form_b = Form::open(work.path(), &second, 860, 120);
+    let form_c = Form::open(work.path(), &third, 860, 560);
     let script = |n: usize| (0..n).map(|_| "click Alpha").collect::<Vec<_>>().join("; ");
     let started = Instant::now();
     let solo = script(6);
@@ -467,7 +378,7 @@ fn everything_on_a_real_desktop() {
     // WPF takes posted strokes in the back while it is lent the mouse capture, so drawing there
     // touches neither the front nor the pointer.
     let ink_title = format!("deskcrew-ink-{stamp}");
-    let ink = Form::open_script(&work, "wpf.ps1", &ink_title, 300, 300);
+    let ink = Form::open_script(work.path(), "wpf.ps1", &ink_title, 300, 300);
     let _ = dc(a, &["see", "-w", &ink_title]);
     let _ = dc(a, &["shot", "-f"]);
     let before = pointer_and_focus();
@@ -501,7 +412,7 @@ fn everything_on_a_real_desktop() {
     let (ok, _) = dc(a, &["clip", "set", "deskcrew clipboard"]);
     let saved = (ok, dc(a, &["clip"]).1);
     r.check("the clipboard can be set and read", saved.1 == "deskcrew clipboard", &saved.1);
-    let mut stdout = Command::new(EXE).args(["--agent", a, "status"]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdout = Runner::new().command(a, &["status"]).stdout(Stdio::piped()).spawn().unwrap();
     let mut piped = String::new();
     stdout.stdout.take().unwrap().read_to_string(&mut piped).unwrap();
     let _ = stdout.wait();
@@ -511,6 +422,5 @@ fn everything_on_a_real_desktop() {
     cover.close();
     form_b.close();
     let _ = dc(a, &["quit"]);
-    println!("{} passed, {} failed", r.passed, r.failed.len());
-    assert!(r.failed.is_empty(), "failed: {:?}", r.failed);
+    r.finish();
 }

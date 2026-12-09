@@ -30,11 +30,19 @@ pub fn frame_of(image: CGImageRef) -> Option<Frame> {
     }
 }
 
+static ASKED_SCREEN: AtomicBool = AtomicBool::new(false);
+
+fn should_prompt_screen_access(preflight: bool, already_asked: bool) -> bool {
+    !preflight && !already_asked
+}
+
 fn allowed() -> Result<(), String> {
     if unsafe { CGPreflightScreenCaptureAccess() } {
         return Ok(());
     }
-    unsafe { CGRequestScreenCaptureAccess() };
+    if should_prompt_screen_access(false, ASKED_SCREEN.swap(true, Ordering::Relaxed)) {
+        unsafe { CGRequestScreenCaptureAccess() };
+    }
     Err("pictures need screen recording permission: System Settings > Privacy & Security > Screen Recording, allow the app running your agent, then restart it".into())
 }
 
@@ -43,7 +51,10 @@ use objc2::runtime::{AnyClass, AnyObject};
 use objc2::msg_send;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
-use std::sync::{Arc, Condvar, Mutex, Once};
+use std::sync::{
+    Arc, Condvar, Mutex, Once,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 const SCK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -454,5 +465,13 @@ mod tests {
     fn screen_rejects_non_positive_dimensions() {
         assert!(screen(0, 0, 0, 100).is_err());
         assert!(screen(0, 0, 100, -5).is_err());
+    }
+
+    #[test]
+    fn screen_access_prompts_at_most_once_when_denied() {
+        assert!(!should_prompt_screen_access(true, false));
+        assert!(!should_prompt_screen_access(true, true));
+        assert!(should_prompt_screen_access(false, false));
+        assert!(!should_prompt_screen_access(false, true));
     }
 }

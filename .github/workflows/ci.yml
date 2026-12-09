@@ -5,15 +5,23 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_self_hosted_macos:
+        description: "Run the full macOS live suite (including ScreenCaptureKit & Vision OCR) on a self-hosted Mac runner"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   windows:
+    name: Windows
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Build
         run: cargo build --release --locked
       - name: Unit tests
@@ -25,13 +33,21 @@ jobs:
           python scripts/mcp-smoke.py target/release/deskcrew.exe
 
   linux:
+    name: Linux (X11 / Xvfb)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Packages for X11, accessibility and a GTK test window
+      - name: Packages for X11, compositor, accessibility, OCR, GTK3 and Qt6
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb at-spi2-core dbus-x11 python3-gi gir1.2-gtk-3.0 libatk-adaptor xclip x11-apps xdotool fonts-liberation
+          sudo apt-get install -y --no-install-recommends \
+            xvfb openbox xcompmgr at-spi2-core dbus-x11 \
+            python3-gi python3-gi-cairo gir1.2-gtk-3.0 libatk-adaptor python3-pyqt6 \
+            tesseract-ocr tesseract-ocr-eng \
+            xclip xsel xdotool x11-apps \
+            fonts-liberation fonts-dejavu-core
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Build
         run: cargo build --release --locked --bins --examples
       - name: Unit tests
@@ -40,23 +56,119 @@ jobs:
         run: |
           target/release/deskcrew --version
           python3 scripts/mcp-smoke.py target/release/deskcrew
+      - name: Live desktop test suite (X11 / Xvfb, GTK3 + Qt6)
+        run: |
+          dbus-run-session -- bash -c '
+            set -euo pipefail
+            xvfb_pid=""
+            wm_pid=""
+            comp_pid=""
+            cleanup() {
+              mkdir -p shots/x11
+              cp -f ~/.cache/deskcrew/shots/*.png shots/x11/ 2>/dev/null || true
+              cp -f /tmp/xvfb.log /tmp/openbox.log /tmp/xcompmgr.log shots/x11/ 2>/dev/null || true
+              for pid in $comp_pid $wm_pid $xvfb_pid; do
+                kill "$pid" 2>/dev/null || true
+              done
+              for pid in $comp_pid $wm_pid $xvfb_pid; do
+                wait "$pid" 2>/dev/null || true
+              done
+            }
+            trap cleanup EXIT
+            Xvfb :99 -screen 0 1280x800x24 +extension COMPOSITE +extension RENDER >/tmp/xvfb.log 2>&1 &
+            xvfb_pid=$!
+            for _ in $(seq 50); do
+              [ -S /tmp/.X11-unix/X99 ] && break
+              sleep 0.1
+            done
+            if [ ! -S /tmp/.X11-unix/X99 ]; then
+              cat /tmp/xvfb.log || true
+              exit 1
+            fi
+            export DISPLAY=:99
+            openbox >/tmp/openbox.log 2>&1 &
+            wm_pid=$!
+            sleep 0.5
+            xcompmgr >/tmp/xcompmgr.log 2>&1 &
+            comp_pid=$!
+            sleep 0.5
+            cargo test --release --locked --test linux_desktop linux_x11_desktop -- --ignored --nocapture
+          '
       - name: Live commands on a GTK window under Xvfb
-        run: dbus-run-session -- bash scripts/linux-live.sh target/release/deskcrew
+        run: dbus-run-session -- bash scripts/linux-live.sh target/release/deskcrew 97
       - name: Live commands on a toolkit-free window, without at-spi2-core
         run: DESKCREW_FORM=target/release/examples/linux_form bash scripts/linux-live.sh target/release/deskcrew 98
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: deskcrew-linux
+          if-no-files-found: ignore
           path: |
             target/release/deskcrew
             shots/
 
+  linux-wayland:
+    name: Linux (headless Wayland)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages for headless Wayland, accessibility, GTK3 and Qt6
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            weston at-spi2-core dbus-x11 \
+            python3-gi python3-gi-cairo gir1.2-gtk-3.0 libatk-adaptor \
+            python3-pyqt6 qt6-wayland fonts-liberation
+      - name: Build
+        run: cargo build --release --locked
+      - name: Live desktop test suite (headless Wayland)
+        run: |
+          dbus-run-session -- bash -c '
+            set -euo pipefail
+            weston_pid=""
+            runtime_dir="$(mktemp -d)"
+            chmod 700 "$runtime_dir"
+            cleanup() {
+              mkdir -p shots/wayland
+              cp -f ~/.cache/deskcrew/shots/*.png shots/wayland/ 2>/dev/null || true
+              cp -f /tmp/weston.log shots/wayland/ 2>/dev/null || true
+              if [ -n "$weston_pid" ]; then
+                kill "$weston_pid" 2>/dev/null || true
+                wait "$weston_pid" 2>/dev/null || true
+              fi
+              rm -rf "$runtime_dir"
+            }
+            trap cleanup EXIT
+            export XDG_RUNTIME_DIR="$runtime_dir"
+            unset DISPLAY
+            export WAYLAND_DISPLAY="wayland-deskcrew"
+            weston --backend=headless --no-config --socket="$WAYLAND_DISPLAY" --width=1280 --height=800 --idle-time=0 >/tmp/weston.log 2>&1 &
+            weston_pid=$!
+            for _ in $(seq 50); do
+              [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] && break
+              sleep 0.1
+            done
+            if [ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then
+              cat /tmp/weston.log || true
+              exit 1
+            fi
+            cargo test --release --locked --test linux_desktop linux_wayland_headless -- --ignored --nocapture
+          '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deskcrew-linux-wayland-logs
+          if-no-files-found: ignore
+          path: shots/wayland/
+
   macos:
+    name: macOS (hosted)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Build both architectures
         run: |
           cargo build --release --locked --target aarch64-apple-darwin
@@ -74,10 +186,48 @@ jobs:
           out/deskcrew --version
           out/deskcrew help | head -3
           python3 scripts/mcp-smoke.py out/deskcrew
-      # GitHub's Mac runners allow Accessibility, so deskcrew can read and type into TextEdit there.
+      # GitHub's macos-15 runners grant Accessibility but not Screen Recording.
+      - name: Live desktop test suite (macOS AppKit, Accessibility)
+        env:
+          DESKCREW_BIN: ${{ github.workspace }}/out/deskcrew
+          DESKCREW_MAC_CI_HOSTED: "1"
+        run: cargo test --release --locked --test macos_desktop macos_desktop_suite -- --ignored --nocapture
       - name: Live commands on TextEdit
         run: bash scripts/mac-live.sh out/deskcrew
+      - name: Collect macOS shots
+        if: always()
+        run: |
+          mkdir -p shots/macos
+          cp -f ~/Library/Caches/deskcrew/shots/*.png shots/macos/ 2>/dev/null || true
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: deskcrew-universal-apple-darwin
-          path: out/deskcrew
+          if-no-files-found: ignore
+          path: |
+            out/deskcrew
+            shots/macos/
+
+  macos-self-hosted:
+    name: macOS (self-hosted full suite)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_self_hosted_macos }}
+    runs-on: [self-hosted, macOS, deskcrew-live]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cargo build --release --locked
+      - name: Full live desktop test suite (Accessibility + Screen Recording)
+        env:
+          DESKCREW_MAC_REQUIRE_SCREEN_RECORDING: "1"
+        run: cargo test --release --locked --test macos_desktop macos_desktop_suite -- --ignored --nocapture
+      - name: Collect macOS shots
+        if: always()
+        run: |
+          mkdir -p shots/macos-self-hosted
+          cp -f ~/Library/Caches/deskcrew/shots/*.png shots/macos-self-hosted/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deskcrew-macos-self-hosted-shots
+          if-no-files-found: ignore
+          path: shots/macos-self-hosted/

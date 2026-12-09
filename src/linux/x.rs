@@ -260,6 +260,28 @@ pub fn front() -> Option<u32> {
     (focus > 1).then_some(focus)
 }
 
+fn same_xid_client(a: u32, b: u32, resource_id_mask: u32) -> bool {
+    a > 0 && b > 0 && resource_id_mask != 0 && (a & !resource_id_mask) == (b & !resource_id_mask)
+}
+
+/// True when two X11 windows belong to the same client window, WM frame, or process (for example,
+/// a GTK3 top-level window and its internal focus/sub-window XID).
+pub fn same_window_or_app(a: u32, b: u32) -> bool {
+    if a == b {
+        return true;
+    }
+    let Ok(x) = x() else { return false };
+    if same_xid_client(a, b, x.conn.setup().resource_id_mask) {
+        return true;
+    }
+    if wm_frame(x, a) == wm_frame(x, b) {
+        return true;
+    }
+    let pa = x.numbers(a, "_NET_WM_PID", AtomEnum::CARDINAL.into()).first().copied().unwrap_or(0);
+    let pb = x.numbers(b, "_NET_WM_PID", AtomEnum::CARDINAL.into()).first().copied().unwrap_or(0);
+    pa > 0 && pa == pb
+}
+
 /// Raise the window and give it the keyboard, through the window manager when there is one.
 /// Give a window the keyboard without raising it or making it the active window: on X the keyboard
 /// focus and the stacking are separate, so the window in front stays in front. Returns the window
@@ -280,6 +302,30 @@ pub fn restore_keys(window: u32) {
         let _ = x.conn.set_input_focus(xproto::InputFocus::PARENT, window, x11rb::CURRENT_TIME);
         let _ = x.conn.flush();
     }
+}
+
+/// True when the X11 input focus is currently on `window` or one of its descendant subwindows.
+pub fn focus_belongs_to(window: u32) -> bool {
+    let Ok(x) = x() else { return false };
+    let Some(mut cur) = x.conn.get_input_focus().ok().and_then(|c| c.reply().ok()).map(|r| r.focus) else {
+        return false;
+    };
+    if cur <= 1 {
+        return false;
+    }
+    for _ in 0..16 {
+        if cur == window {
+            return true;
+        }
+        let Some(tree) = x.conn.query_tree(cur).ok().and_then(|c| c.reply().ok()) else {
+            return false;
+        };
+        if tree.parent == x.root || tree.parent == x11rb::NONE {
+            return false;
+        }
+        cur = tree.parent;
+    }
+    false
 }
 
 pub fn activate(id: u32) -> Result<(), String> {
@@ -462,9 +508,44 @@ pub fn capture(rect: Bounds) -> Result<Frame, String> {
     Ok(Frame { w: w as u32, h: h as u32, pixels })
 }
 
+/// Compute the client-area crop `(x, y, w, h)` inside a reparented WM frame's backing pixmap.
+fn pixmap_crop_rect(frame_size: (u16, u16), client_offset: (i16, i16), client_size: (u16, u16)) -> Option<(i16, i16, u16, u16)> {
+    let (fw, fh) = (frame_size.0 as i32, frame_size.1 as i32);
+    let (ox, oy) = (client_offset.0 as i32, client_offset.1 as i32);
+    let (cw, ch) = (client_size.0 as i32, client_size.1 as i32);
+    if fw < 1 || fh < 1 || cw < 1 || ch < 1 || ox < 0 || oy < 0 || ox + cw > fw || oy + ch > fh {
+        return None;
+    }
+    Some((client_offset.0, client_offset.1, client_size.0, client_size.1))
+}
+
+fn read_pixmap_region(x: &X, source: XWindow, rx: i16, ry: i16, w: u16, h: u16) -> Option<Frame> {
+    let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let pixmap = x.conn.generate_id().ok()?;
+    if x.conn.composite_name_window_pixmap(source, pixmap).ok()?.check().is_err() {
+        return None;
+    }
+    let image = x.conn.get_image(ImageFormat::Z_PIXMAP, pixmap, rx, ry, w, h, !0).ok().and_then(|c| c.reply().ok());
+    let _ = x.conn.free_pixmap(pixmap);
+    let _ = x.conn.flush();
+    let image = image?;
+    if image.depth < 24 || image.data.len() < byte_len {
+        return None;
+    }
+    let mut pixels = image.data;
+    pixels.truncate(byte_len);
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+    let frame = Frame { w: w as u32, h: h as u32, pixels };
+    (!frame.is_blank()).then_some(frame)
+}
+
 /// Capture a window's redirected backing pixmap via `XCompositeNameWindowPixmap` when an X11
 /// compositor (`_NET_WM_CM_S0`) is active, so covered or partially off-screen background windows
-/// can be read without overlapping windows or cursor overlays.
+/// can be read without overlapping windows or cursor overlays. Under reparenting WMs (Openbox,
+/// Metacity, Xfwm4, etc.) the compositor redirects the WM frame directly under root, so we fall
+/// back to cropping the client area out of the WM frame's backing pixmap.
 fn capture_window_pixmap(x: &X, id: u32) -> Option<Frame> {
     let cm_name = format!("_NET_WM_CM_S{}", x.screen);
     let cm = x.conn.intern_atom(false, cm_name.as_bytes()).ok()?.reply().ok()?.atom;
@@ -483,29 +564,20 @@ fn capture_window_pixmap(x: &X, id: u32) -> Option<Frame> {
         return None;
     }
     let geom = x.conn.get_geometry(id).ok()?.reply().ok()?;
-    let (w, h) = (geom.width as i32, geom.height as i32);
-    if w < 1 || h < 1 {
+    if geom.width < 1 || geom.height < 1 {
         return None;
     }
-    let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-    let pixmap = x.conn.generate_id().ok()?;
-    if x.conn.composite_name_window_pixmap(id, pixmap).ok()?.check().is_err() {
+    if let Some(frame) = read_pixmap_region(x, id, 0, 0, geom.width, geom.height) {
+        return Some(frame);
+    }
+    let frame_win = wm_frame(x, id);
+    if frame_win == id {
         return None;
     }
-    let image = x.conn.get_image(ImageFormat::Z_PIXMAP, pixmap, 0, 0, geom.width, geom.height, !0).ok().and_then(|c| c.reply().ok());
-    let _ = x.conn.free_pixmap(pixmap);
-    let _ = x.conn.flush();
-    let image = image?;
-    if image.depth < 24 || image.data.len() < byte_len {
-        return None;
-    }
-    let mut pixels = image.data;
-    pixels.truncate(byte_len);
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel[3] = 255;
-    }
-    let frame = Frame { w: w as u32, h: h as u32, pixels };
-    (!frame.is_blank()).then_some(frame)
+    let frame_geom = x.conn.get_geometry(frame_win).ok()?.reply().ok()?;
+    let rel = x.conn.translate_coordinates(id, frame_win, 0, 0).ok()?.reply().ok()?;
+    let (rx, ry, rw, rh) = pixmap_crop_rect((frame_geom.width, frame_geom.height), (rel.dst_x, rel.dst_y), (geom.width, geom.height))?;
+    read_pixmap_region(x, frame_win, rx, ry, rw, rh)
 }
 
 /// A window's picture: prefers its composited backing pixmap (so covered windows stay readable),
@@ -1689,6 +1761,25 @@ pub fn clipboard() -> Result<Option<String>, String> {
     Err("the clipboard needs xclip or xsel: install one (sudo apt install xclip)".into())
 }
 
+fn clear_x11_clipboard() -> Result<(), String> {
+    if let Ok(x) = x() {
+        let atom = x.atom("CLIPBOARD");
+        x.conn.set_selection_owner(x11rb::NONE, atom, x11rb::CURRENT_TIME).map_err(|e| e.to_string())?;
+        x.conn.flush().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    if let Ok(out) = Command::new("xsel").args(["--clipboard", "--clear"]).stderr(Stdio::null()).output()
+        && out.status.success()
+    {
+        return Ok(());
+    }
+    Err("could not clear the X11 clipboard".into())
+}
+
+fn is_text_clipboard_kind(kind: &str) -> bool {
+    kind == "UTF8_STRING" || kind == "STRING" || kind == "TEXT" || kind.starts_with("text/plain")
+}
+
 fn set_clipboard_unlocked(text: Option<&str>) -> Result<(), String> {
     if use_wayland_clipboard() {
         if let Some(res) = wayland_set_clipboard(text) {
@@ -1698,7 +1789,9 @@ fn set_clipboard_unlocked(text: Option<&str>) -> Result<(), String> {
             return Err("the clipboard on Wayland needs wl-clipboard: install it (sudo apt install wl-clipboard)".into());
         }
     }
-    let text = text.unwrap_or("");
+    let Some(text) = text else {
+        return clear_x11_clipboard();
+    };
     for (program, args) in [("xclip", &["-selection", "clipboard", "-i"][..]), ("xsel", &["--clipboard", "--input"][..])] {
         if let Some(done) = own_clipboard(program, args, text.as_bytes(), Some(text)) {
             return done;
@@ -1796,7 +1889,7 @@ impl SavedClipboard {
             Some((wayland, kinds)) => main_kind(&kinds).and_then(|kind| {
                 let out = if wayland {
                     let mut cmd = Command::new("wl-paste");
-                    if kind == "UTF8_STRING" || kind.starts_with("text/plain") {
+                    if is_text_clipboard_kind(kind) {
                         cmd.arg("--no-newline");
                     }
                     cmd.args(["--type", kind]).stderr(Stdio::null()).output().ok()?
@@ -1848,7 +1941,7 @@ impl Drop for SavedClipboard {
 
 fn restore_kept(kept: Option<&(String, Vec<u8>)>) -> Result<(), String> {
     let Some((kind, bytes)) = kept else { return set_clipboard_unlocked(None) };
-    if kind == "UTF8_STRING" || kind.starts_with("text/plain") {
+    if is_text_clipboard_kind(kind) {
         return set_clipboard_unlocked(Some(&String::from_utf8_lossy(bytes)));
     }
     if use_wayland_clipboard()
@@ -1919,5 +2012,38 @@ mod tests {
         assert!(chord("ctrl++").is_err());
         assert!(chord("win+").is_err());
         assert!(chord("ctrl+a+b").is_err());
+    }
+
+    #[test]
+    fn pixmap_crop_rect_handles_wm_frames_and_bounds() {
+        // Reparented under an Openbox-like frame with 1px border and 24px titlebar.
+        assert_eq!(pixmap_crop_rect((642, 445), (1, 24), (640, 420)), Some((1, 24, 640, 420)));
+        assert_eq!(pixmap_crop_rect((640, 420), (0, 0), (640, 420)), Some((0, 0, 640, 420)));
+        // Client extending past frame or negative offset must be rejected safely.
+        assert_eq!(pixmap_crop_rect((640, 420), (1, 24), (640, 420)), None);
+        assert_eq!(pixmap_crop_rect((640, 420), (-1, 0), (640, 420)), None);
+        assert_eq!(pixmap_crop_rect((640, 420), (0, 0), (0, 420)), None);
+    }
+
+    #[test]
+    fn clipboard_kind_selection_and_text_detection() {
+        let png = vec!["TARGETS".into(), "UTF8_STRING".into(), "image/png".into()];
+        assert_eq!(main_kind(&png).map(String::as_str), Some("image/png"));
+        let plain = vec!["TARGETS".into(), "TIMESTAMP".into(), "STRING".into()];
+        assert_eq!(main_kind(&plain).map(String::as_str), Some("STRING"));
+        assert!(is_text_clipboard_kind("UTF8_STRING"));
+        assert!(is_text_clipboard_kind("STRING"));
+        assert!(is_text_clipboard_kind("TEXT"));
+        assert!(is_text_clipboard_kind("text/plain;charset=utf-8"));
+        assert!(!is_text_clipboard_kind("image/png"));
+    }
+
+    #[test]
+    fn same_xid_client_matches_same_client_base_and_rejects_other_clients() {
+        let mask = 0x001f_ffff;
+        assert!(same_xid_client(0x00c0_0004, 0x00c0_0005, mask));
+        assert!(!same_xid_client(0x00c0_0004, 0x00e0_0003, mask));
+        assert!(!same_xid_client(0, 0x00c0_0004, mask));
+        assert!(!same_xid_client(0x00c0_0004, 0x00c0_0005, 0));
     }
 }

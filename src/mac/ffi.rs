@@ -182,7 +182,9 @@ unsafe extern "C" {
     pub static kAXTrustedCheckOptionPrompt: CFStringRef;
     pub fn AXIsProcessTrusted() -> u8;
     pub fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> u8;
+    pub fn AXUIElementCreateSystemWide() -> AXUIElementRef;
     pub fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
     pub fn AXUIElementCopyElementAtPosition(application: AXUIElementRef, x: f32, y: f32, element: *mut AXUIElementRef) -> AXError;
     pub fn AXUIElementCopyAttributeValue(element: AXUIElementRef, attribute: CFStringRef, value: *mut CFTypeRef) -> AXError;
     pub fn AXUIElementCopyMultipleAttributeValues(element: AXUIElementRef, attributes: CFArrayRef, options: u32, values: *mut CFArrayRef) -> AXError;
@@ -254,6 +256,8 @@ unsafe extern "C" {
     pub fn CGEventSetFlags(event: CGEventRef, flags: u64);
     pub fn CGEventGetFlags(event: CGEventRef) -> u64;
     pub fn CGEventSetLocation(event: CGEventRef, at: CGPoint);
+    pub fn CGEventSetTimestamp(event: CGEventRef, timestamp: u64);
+    pub fn CGEventSourceCreate(state_id: i32) -> CFTypeRef;
     pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     pub fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     pub fn CGEventPostToPid(pid: i32, event: CGEventRef);
@@ -279,6 +283,10 @@ unsafe extern "C" {
 unsafe extern "C" {}
 #[link(name = "Vision", kind = "framework")]
 unsafe extern "C" {}
+
+unsafe extern "C" {
+    pub fn mach_absolute_time() -> u64;
+}
 
 /// A Core Foundation object this code owns, released when dropped.
 pub struct Owned(pub CFTypeRef);

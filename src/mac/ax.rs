@@ -301,6 +301,91 @@ pub fn press_menu_shortcut(pid: i32, key_char: Option<char>, virtual_key: Option
     None
 }
 
+/// Result of looking up an application menu bar item by title without opening the menu.
+pub enum MenuBarMatch {
+    /// A top-level menu or submenu, with its visible entry titles.
+    Submenu(Vec<String>),
+    /// A matching menu item that is currently disabled/greyed out.
+    Disabled(String),
+    /// An enabled leaf menu item that can be triggered via `AXPress` in the background.
+    Item(Owned),
+}
+
+fn menu_title_matches(wanted_lower: &str, title: &str) -> bool {
+    !wanted_lower.is_empty() && !title.is_empty() && title.trim().to_lowercase() == wanted_lower
+}
+
+fn submenu_labels(menu: &Owned) -> Vec<String> {
+    children(menu)
+        .into_iter()
+        .filter_map(|child| {
+            let role = text(&child, "AXRole").unwrap_or_default();
+            if role != "AXMenuItem" {
+                return None;
+            }
+            text(&child, "AXTitle").map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+        })
+        .collect()
+}
+
+/// Find a menu bar entry or submenu item in `pid`'s `AXMenuBar` by exact title (case-insensitive)
+/// without bringing the app forward or touching the mouse.
+pub fn find_menu_bar_item(pid: i32, wanted: &str) -> Option<MenuBarMatch> {
+    const MAX_MENU_ITEMS: usize = 500;
+    const MAX_MENU_DEPTH: usize = 5;
+    let wanted_lower = wanted.trim().to_lowercase();
+    if wanted_lower.is_empty() {
+        return None;
+    }
+    let app = application(pid);
+    let bar = attribute(&app, "AXMenuBar")?;
+    // Skip index 0 (the system Apple menu) so standard app menus are searched.
+    let top_items: Vec<Owned> = children(&bar).into_iter().skip(1).collect();
+    let mut stack: Vec<(Owned, usize)> = top_items.into_iter().rev().map(|c| (c, 0)).collect();
+    let mut visited = 0usize;
+    while let Some((el, depth)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_MENU_ITEMS || depth > MAX_MENU_DEPTH {
+            continue;
+        }
+        let r = text(&el, "AXRole").unwrap_or_default();
+        if matches!(r.as_str(), "AXMenuBarItem" | "AXMenuItem") {
+            let title = text(&el, "AXTitle").unwrap_or_default();
+            if menu_title_matches(&wanted_lower, &title) {
+                let kids = children(&el);
+                if let Some(sub) = kids.iter().find(|c| text(c, "AXRole").as_deref() == Some("AXMenu")) {
+                    let labels = submenu_labels(sub);
+                    if !labels.is_empty() {
+                        return Some(MenuBarMatch::Submenu(labels));
+                    }
+                }
+                let enabled = attribute(&el, "AXEnabled").and_then(|v| bool_of(v.0)).unwrap_or(true);
+                if !enabled {
+                    return Some(MenuBarMatch::Disabled(title));
+                }
+                if r == "AXMenuItem" {
+                    return Some(MenuBarMatch::Item(el));
+                }
+            }
+        }
+        if depth < MAX_MENU_DEPTH {
+            for child in children(&el).into_iter().rev() {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+    None
+}
+
+/// Dismiss any open `AXMenu` child of `element` via `AXCancel` without stealing focus.
+pub fn cancel_menu(element: &Owned) {
+    for child in children(element) {
+        if text(&child, "AXRole").as_deref() == Some("AXMenu") {
+            let _ = perform(&child, "AXCancel");
+        }
+    }
+}
+
 pub fn set_bool(element: &Owned, name: &str, value: bool) -> Result<(), String> {
     set(element, name, unsafe { if value { kCFBooleanTrue } else { kCFBooleanFalse } })
 }
@@ -954,5 +1039,14 @@ mod tests {
         assert_eq!(menu_modifiers_from_cg(kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate), 2);
         assert_eq!(menu_modifiers_from_cg(kCGEventFlagMaskCommand | kCGEventFlagMaskControl), 4);
         assert_eq!(menu_modifiers_from_cg(kCGEventFlagMaskControl), 12);
+    }
+
+    #[test]
+    fn menu_title_matching_ignores_case_and_empty_names() {
+        assert!(menu_title_matches("save", "Save"));
+        assert!(menu_title_matches("pick", "  Pick  "));
+        assert!(!menu_title_matches("", "Save"));
+        assert!(!menu_title_matches("save", ""));
+        assert!(!menu_title_matches("save", "Save As..."));
     }
 }

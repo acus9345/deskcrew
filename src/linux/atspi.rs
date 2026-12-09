@@ -386,7 +386,7 @@ fn skipped(role_name: &str) -> bool {
     matches!(role_name, "scroll bar" | "separator" | "tool tip")
 }
 
-fn acts(role: &str) -> bool {
+pub fn acts(role: &str) -> bool {
     !matches!(role, "" | "image" | "progress" | "header" | "document" | "table" | "pane" | "tabs" | "toolbar" | "list" | "tree")
 }
 
@@ -445,6 +445,28 @@ fn outside(rect: Bounds, window: Bounds) -> bool {
     w <= 0 || h <= 0 || x + w <= wx || y + h <= wy || x >= wx + ww || y >= wy + wh
 }
 
+fn disabled_from_state(state: u64) -> bool {
+    !has(state, ENABLED) && !has(state, SENSITIVE)
+}
+
+/// Showing menu items belong to popup menus that may extend past their parent window's bounds.
+fn is_clipped_node(role: Option<&str>, rect: Bounds, window: Bounds) -> bool {
+    if role == Some("menuitem") && rect.2 > 0 && rect.3 > 0 {
+        return false;
+    }
+    outside(rect, window)
+}
+
+/// Whether a listed control should be counted as off-screen/hidden when `all` is false.
+/// Submenu items under a currently selected menu bar item stay visible even when a headless
+/// Wayland compositor does not map the popup surface (so GTK leaves `SHOWING` unset).
+fn is_hidden_node(role: Option<&str>, state: u64, rect: Bounds, window: Bounds, in_selected_menu: bool) -> bool {
+    if in_selected_menu && role == Some("menuitem") && has(state, VISIBLE) {
+        return false;
+    }
+    (!has(state, SHOWING) && role != Some("pane")) || is_clipped_node(role, rect, window)
+}
+
 struct Walk<'a> {
     nodes: &'a mut Vec<Node>,
     hidden: &'a mut usize,
@@ -455,7 +477,7 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    fn walk(&mut self, obj: &Obj, parent: &str, row: Option<usize>, depth: usize) {
+    fn walk(&mut self, obj: &Obj, parent: &str, row: Option<usize>, depth: usize, in_selected_menu: bool) {
         if depth > MAX_DEPTH || self.seen >= MAX_NODES || !self.visited.insert(obj.clone()) {
             return;
         }
@@ -470,7 +492,9 @@ impl Walk<'_> {
         }
         // Only prune subtrees that are neither VISIBLE nor SHOWING: Chromium, Electron, Qt and GTK
         // containers routinely set VISIBLE without SHOWING while their child controls are SHOWING.
-        if !self.all && depth > 0 && !has(state, VISIBLE) && !has(state, SHOWING) {
+        // Also descend through a selected menu's popup container on headless Wayland where the
+        // popup surface may not be mapped yet.
+        if !self.all && depth > 0 && !in_selected_menu && !has(state, VISIBLE) && !has(state, SHOWING) {
             return;
         }
         let need_ifaces = matches!(role_name.as_str(), "text" | "paragraph") || role(&role_name, false).is_some();
@@ -488,8 +512,9 @@ impl Walk<'_> {
             Some("slider" | "progress" | "spinner") if has_iface("org.a11y.atspi.Value") => property::<f64>(obj, "org.a11y.atspi.Value", "CurrentValue").ok().map(|v| format!("{v}")),
             Some("spinner") if has_iface("org.a11y.atspi.Text") => text_of(obj).map(|t| t.replace('\n', " ")),
             Some("combobox") => {
-                // The chosen entry, then whatever the box shows; a GTK box often names itself by it.
-                selected_name(obj).or_else(|| text_of(obj).filter(|t| !t.is_empty())).or_else(|| (!name.is_empty()).then(|| name.clone()))
+                // The chosen entry (on the box or its child list, as in Qt), then whatever the box
+                // shows; a GTK box often names itself by it.
+                selected_name_deep(obj).or_else(|| text_of(obj).filter(|t| !t.is_empty())).or_else(|| (!name.is_empty()).then(|| name.clone()))
             }
             _ => None,
         };
@@ -510,7 +535,7 @@ impl Walk<'_> {
                 }
             }
             for child in children(obj) {
-                self.walk(&child, &name, row, depth + 1);
+                self.walk(&child, &name, row, depth + 1, false);
             }
             return;
         }
@@ -525,12 +550,12 @@ impl Walk<'_> {
         };
         let mut own = row;
         if listed {
-            if !self.all && ((!has(state, SHOWING) && role != Some("pane")) || outside(rect, self.window)) {
+            if !self.all && is_hidden_node(role, state, rect, self.window, in_selected_menu) {
                 *self.hidden += 1;
             } else {
                 let role = role.unwrap_or_default();
                 let mut flags = Vec::new();
-                if !has(state, ENABLED) && !has(state, SENSITIVE) && acts(role) {
+                if disabled_from_state(state) && acts(role) {
                     flags.push("disabled");
                 }
                 match role {
@@ -577,8 +602,10 @@ impl Walk<'_> {
             return;
         }
         let shown = if listed { name.as_str() } else { parent };
+        let child_in_selected_menu =
+            (role == Some("menuitem") && has(state, SELECTED)) || (in_selected_menu && matches!(role_name.as_str(), "menu" | "popup menu"));
         for child in children(obj) {
-            self.walk(&child, shown, own, depth + 1);
+            self.walk(&child, shown, own, depth + 1, child_in_selected_menu);
         }
     }
 }
@@ -597,7 +624,7 @@ pub fn read(frame: &Obj, window: Bounds, all: bool) -> (Vec<Node>, usize) {
     let mut hidden = 0;
     let mut walk = Walk { nodes: &mut nodes, hidden: &mut hidden, window, all, seen: 0, visited: std::collections::HashSet::new() };
     for child in children(frame) {
-        walk.walk(&child, "", None, 1);
+        walk.walk(&child, "", None, 1, false);
     }
     (nodes, hidden)
 }
@@ -608,7 +635,11 @@ pub fn read_surfaces(surfaces: &[Obj], window: Bounds, all: bool) -> (Vec<Node>,
     let mut hidden = 0;
     let mut seen_keys = std::collections::HashSet::new();
     for (index, surface) in surfaces.iter().enumerate() {
-        let bounds = if index == 0 { window } else { rect(surface).unwrap_or(window) };
+        let bounds = if index == 0 {
+            window
+        } else {
+            rect(surface).filter(|r| r.2 > 0 && r.3 > 0).unwrap_or((0, 0, 0, 0))
+        };
         let (surface_nodes, surface_hidden) = read(surface, bounds, all);
         hidden += surface_hidden;
         for node in surface_nodes {
@@ -903,16 +934,43 @@ pub fn selected_name(obj: &Obj) -> Option<String> {
     (chosen.path != "/org/a11y/atspi/null").then(|| name(&chosen)).filter(|n| !n.is_empty())
 }
 
-/// Choose a combo box's entry by name: GTK's box selects by the entry's place in its list.
+/// Selected item name on `obj` itself or on one of its immediate child lists (as in Qt QComboBox).
+pub fn selected_name_deep(obj: &Obj) -> Option<String> {
+    selected_name(obj).or_else(|| children(obj).iter().find_map(selected_name))
+}
+
+fn selection_matches(wanted: &str, selected: Option<&str>, text: Option<&str>, label: &str) -> bool {
+    let lower = wanted.to_lowercase();
+    selected.is_some_and(|n| n.to_lowercase() == lower)
+        || text.is_some_and(|t| t.trim().to_lowercase() == lower)
+        || label.trim().to_lowercase() == lower
+}
+
+/// Choose a combo box's entry by name: tries `Selection.SelectChild` on the box itself (GTK3),
+/// on its child list/menu (Qt QComboBox), and finally invoking the entry's own AT-SPI action.
 pub fn choose(combo: &Obj, wanted: &str) -> Result<(), String> {
     let lower = wanted.to_lowercase();
     let mut lists = vec![combo.clone()];
     lists.extend(children(combo));
+    let matches_now = |list: &Obj| {
+        let sel = selected_name(combo).or_else(|| selected_name(list));
+        let txt = text_of(combo);
+        let lbl = name(combo);
+        selection_matches(wanted, sel.as_deref(), txt.as_deref(), &lbl)
+    };
     for list in &lists {
         let entries = children(list);
         if let Some(at) = entries.iter().position(|e| name(e).to_lowercase() == lower) {
-            let done: bool = call(combo, "org.a11y.atspi.Selection", "SelectChild", &(at as i32))?;
-            if done && selected_name(combo).is_some_and(|n| n.to_lowercase() == lower) {
+            if call::<_, bool>(combo, "org.a11y.atspi.Selection", "SelectChild", &(at as i32)).unwrap_or(false) && matches_now(list) {
+                return Ok(());
+            }
+            if list != combo
+                && call::<_, bool>(list, "org.a11y.atspi.Selection", "SelectChild", &(at as i32)).unwrap_or(false)
+                && matches_now(list)
+            {
+                return Ok(());
+            }
+            if press(&entries[at]).is_ok() && matches_now(list) {
                 return Ok(());
             }
         }
@@ -991,6 +1049,11 @@ pub fn table(obj: &Obj, skip: usize, rows: usize, columns: usize) -> Result<Tabl
         cells.push(line);
     }
     Ok(Table { headers, rows: cells, total_rows, total_columns })
+}
+
+/// Live disabled state via `GetState` (neither ENABLED nor SENSITIVE).
+pub fn is_disabled(obj: &Obj) -> Option<bool> {
+    try_states(obj).ok().map(disabled_from_state)
 }
 
 /// Live checked state (`"on"`, `"mixed"`, `"off"`) of a checkbox, radio or toggle button.
@@ -1112,5 +1175,39 @@ mod tests {
         assert_eq!(clamp_scroll_target(0.0, -f64::MAX, f64::MAX, 1.0, 2), Some(f64::MAX));
         assert_eq!(clamp_scroll_target(0.0, -f64::MAX, f64::MAX, 1.0, -2), Some(-f64::MAX));
         assert_eq!(clamp_scroll_target(50.0, 0.0, 100.0, 1.0, 1), Some(60.0));
+    }
+
+    #[test]
+    fn disabled_state_and_menuitem_clipping_rules() {
+        assert!(disabled_from_state(0));
+        assert!(!disabled_from_state(1u64 << ENABLED));
+        assert!(!disabled_from_state(1u64 << SENSITIVE));
+        let win = (100, 100, 400, 300);
+        // A showing popup menu item extending below the parent window is not clipped.
+        assert!(!is_clipped_node(Some("menuitem"), (120, 420, 120, 24), win));
+        // A regular button outside the window is still clipped.
+        assert!(is_clipped_node(Some("button"), (120, 420, 120, 24), win));
+        // A zero-sized menuitem is still treated as outside.
+        assert!(is_clipped_node(Some("menuitem"), (120, 420, 0, 0), win));
+    }
+
+    #[test]
+    fn selection_matches_compares_case_insensitively_across_fallbacks() {
+        assert!(selection_matches("Green", Some("green"), None, "Colour"));
+        assert!(selection_matches("Green", None, Some(" Green "), "Colour"));
+        assert!(selection_matches("Green", None, None, "Green"));
+        assert!(!selection_matches("Green", Some("Red"), Some("Red"), "Colour"));
+    }
+
+    #[test]
+    fn selected_submenu_items_stay_visible_without_showing_state() {
+        let visible_only = 1u64 << VISIBLE;
+        // On headless Wayland, a submenu item under a selected menu bar item may be VISIBLE
+        // without SHOWING and with a zero rect; it must still be listed.
+        assert!(!is_hidden_node(Some("menuitem"), visible_only, (0, 0, 0, 0), (0, 0, 0, 0), true));
+        // Outside a selected menu, an unshown menuitem stays hidden.
+        assert!(is_hidden_node(Some("menuitem"), visible_only, (0, 0, 0, 0), (0, 0, 0, 0), false));
+        // Non-menu controls without SHOWING still stay hidden even inside a selected menu.
+        assert!(is_hidden_node(Some("button"), visible_only, (0, 0, 0, 0), (0, 0, 0, 0), true));
     }
 }
