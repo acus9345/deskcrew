@@ -202,6 +202,76 @@ pub fn page(seen: &Seen, find: Option<&str>, from: usize) -> Vec<String> {
     out
 }
 
+/// Valid states accepted by `is <control> <state>`.
+pub const VALID_STATES: [&str; 7] = ["on", "off", "open", "closed", "selected", "enabled", "disabled"];
+
+/// Reject an empty or whitespace-only control target before lookup.
+pub fn require_target(word: &str) -> Result<&str, String> {
+    if word.trim().is_empty() {
+        return Err("target cannot be empty".into());
+    }
+    Ok(word)
+}
+
+/// Reject an empty or whitespace-only `wait` / `--expect` query.
+pub fn require_wait_text(text: &str) -> Result<&str, String> {
+    if text.trim().is_empty() {
+        return Err("wait text cannot be empty".into());
+    }
+    Ok(text)
+}
+
+/// Reject an empty or whitespace-only window selector.
+pub fn require_window(spec: &str) -> Result<&str, String> {
+    if spec.trim().is_empty() {
+        return Err("window target cannot be empty".into());
+    }
+    Ok(spec)
+}
+
+/// Validate a state name for `is`, returning its canonical lowercase form or an error listing valid states.
+pub fn parse_state(wanted: &str) -> Result<&'static str, String> {
+    match wanted.to_ascii_lowercase().as_str() {
+        "on" => Ok("on"),
+        "off" => Ok("off"),
+        "open" => Ok("open"),
+        "closed" => Ok("closed"),
+        "selected" => Ok("selected"),
+        "enabled" => Ok("enabled"),
+        "disabled" => Ok("disabled"),
+        _ => Err(format!("unknown state '{wanted}': use {}", VALID_STATES.join("|"))),
+    }
+}
+
+/// Evaluate `is <control> <state>` against a control's reported states.
+pub fn check_state(states: &[&str], wanted: &str) -> Result<bool, String> {
+    match parse_state(wanted)? {
+        "enabled" => Ok(!states.contains(&"disabled")),
+        canonical => Ok(states.contains(&canonical)),
+    }
+}
+
+/// True when a token looks like an option flag (`--foo` or `-x`), as opposed to a bare `-` or
+/// a negative number/coordinate such as `-5` or `-1920,0,800,600`.
+pub fn is_flag_like(word: &str) -> bool {
+    if let Some(rest) = word.strip_prefix("--") {
+        !rest.is_empty()
+    } else if let Some(rest) = word.strip_prefix('-') {
+        rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+    } else {
+        false
+    }
+}
+
+/// Split a `do` script into non-empty steps, rejecting empty or separator-only scripts.
+pub fn parse_do_steps(script: &str) -> Result<Vec<Vec<String>>, String> {
+    let steps = split_steps(script);
+    if steps.is_empty() {
+        return Err("do needs at least one step".into());
+    }
+    Ok(steps)
+}
+
 /// A command line's pieces, honouring quotes, for the steps of `do`.
 pub fn split_steps(script: &str) -> Vec<Vec<String>> {
     let mut steps = Vec::new();
@@ -374,5 +444,62 @@ mod tests {
         assert_eq!(parse_rect("10,20,0,40"), None);
         assert_eq!(parse_rect("10,20,40,-5"), None);
         assert_eq!(parse_rect(""), None);
+    }
+
+    #[test]
+    fn empty_targets_wait_text_and_windows_are_rejected() {
+        for blank in ["", " ", "\t\n"] {
+            assert!(require_target(blank).is_err());
+            assert!(require_wait_text(blank).is_err());
+            assert!(require_window(blank).is_err());
+        }
+        assert_eq!(require_target("e3").unwrap(), "e3");
+        assert_eq!(require_target("Save").unwrap(), "Save");
+        assert_eq!(require_wait_text("Ready").unwrap(), "Ready");
+        assert_eq!(require_window("Notepad").unwrap(), "Notepad");
+    }
+
+    #[test]
+    fn state_checks_validate_known_states_and_list_valid_ones_on_error() {
+        assert_eq!(check_state(&["on"], "on"), Ok(true));
+        assert_eq!(check_state(&["on"], "ON"), Ok(true));
+        assert_eq!(check_state(&["on"], "off"), Ok(false));
+        assert_eq!(check_state(&[], "enabled"), Ok(true));
+        assert_eq!(check_state(&["disabled"], "enabled"), Ok(false));
+        assert_eq!(check_state(&["disabled"], "disabled"), Ok(true));
+        assert_eq!(check_state(&["open"], "open"), Ok(true));
+        assert_eq!(check_state(&["closed"], "closed"), Ok(true));
+        assert_eq!(check_state(&["selected"], "selected"), Ok(true));
+
+        let err = check_state(&["on"], "bogus").unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+        for valid in VALID_STATES {
+            assert!(err.contains(valid), "missing '{valid}' in '{err}'");
+        }
+        assert!(parse_state("").is_err());
+    }
+
+    #[test]
+    fn flag_like_detects_unknown_flags_without_breaking_negatives_or_minus() {
+        assert!(is_flag_like("--bogus-flag"));
+        assert!(is_flag_like("--foo=bar"));
+        assert!(is_flag_like("-z"));
+        assert!(is_flag_like("-abc"));
+        assert!(is_flag_like("---"));
+        assert!(!is_flag_like("--"));
+        assert!(!is_flag_like("-"));
+        assert!(!is_flag_like("-5"));
+        assert!(!is_flag_like("-1920,0,800,600"));
+        assert!(!is_flag_like("-10,20"));
+        assert!(!is_flag_like("e3"));
+        assert!(!is_flag_like(""));
+    }
+
+    #[test]
+    fn parse_do_steps_rejects_empty_and_separator_only_scripts() {
+        for empty in ["", "   ", ";;;", " ; ; \n ; "] {
+            assert!(parse_do_steps(empty).is_err(), "expected error for {empty:?}");
+        }
+        assert_eq!(parse_do_steps("click e1; ;; key enter").unwrap(), vec![vec!["click", "e1"], vec!["key", "enter"]]);
     }
 }

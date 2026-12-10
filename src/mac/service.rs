@@ -276,9 +276,40 @@ struct Step {
     words: Vec<String>,
 }
 
+fn parse_do(script: &str) -> Result<Vec<Step>, String> {
+    let steps: Vec<Step> = lines::parse_do_steps(script)?
+        .into_iter()
+        .map(|raw| {
+            let (flags, words) = parse(&raw);
+            Step { flags, words }
+        })
+        .collect();
+    for step in &steps {
+        if let Some(error) = &step.flags.flag_error {
+            return Err(error.clone());
+        }
+        if step.words.is_empty() {
+            return Err("empty step in do".into());
+        }
+    }
+    Ok(steps)
+}
+
 fn take_text(dst: &mut Option<String>, next: Option<String>, flag: &str, err: &mut Option<String>) {
     match next {
         Some(value) => *dst = Some(value),
+        None => {
+            err.get_or_insert_with(|| format!("{flag} needs a value"));
+        }
+    }
+}
+
+fn take_nonempty_text(dst: &mut Option<String>, next: Option<String>, flag: &str, err: &mut Option<String>) {
+    match next {
+        Some(value) if !value.trim().is_empty() => *dst = Some(value),
+        Some(_) => {
+            err.get_or_insert_with(|| format!("{flag} cannot be empty"));
+        }
         None => {
             err.get_or_insert_with(|| format!("{flag} needs a value"));
         }
@@ -306,10 +337,10 @@ fn parse(words: &[String]) -> (Flags, Vec<String>) {
         let next = words.get(at + 1).cloned();
         let mut took = true;
         match word.as_str() {
-            "-w" | "--window" => take_text(&mut flags.window, next, word, &mut flags.flag_error),
+            "-w" | "--window" => take_nonempty_text(&mut flags.window, next, word, &mut flags.flag_error),
             "--find" => take_text(&mut flags.find, next, word, &mut flags.flag_error),
             "--region" => take_text(&mut flags.region, next, word, &mut flags.flag_error),
-            "--expect" => take_text(&mut flags.expect, next, word, &mut flags.flag_error),
+            "--expect" => take_nonempty_text(&mut flags.expect, next, word, &mut flags.flag_error),
             "--with" => take_text(&mut flags.with, next, word, &mut flags.flag_error),
             "--button" => match next.as_deref().and_then(input::Button::named) {
                 Some(button @ (input::Button::Left | input::Button::Right | input::Button::Middle)) => flags.button = Some(Ok(button)),
@@ -359,6 +390,9 @@ fn parse(words: &[String]) -> (Flags, Vec<String>) {
             "--rulers" => flags.rulers = true,
             "--changed" => flags.changed = true,
             "--screen" => flags.screen = true,
+            _ if lines::is_flag_like(word) && !(rest.first().map(String::as_str) == Some("launch") && rest.len() >= 2) => {
+                flags.flag_error.get_or_insert_with(|| format!("unknown flag '{word}'"));
+            }
             _ => rest.push(word.clone()),
         }
         at += 1;
@@ -515,6 +549,7 @@ impl Service {
             }
             return Ok(tracked);
         };
+        lines::require_window(spec)?;
         if let Some(id) = spec.strip_prefix('w').and_then(|n| n.parse::<u32>().ok()) {
             let tracked = self.by_id(id).ok_or(format!("no window w{id}: run deskcrew windows"))?;
             if apps::find(tracked.window).is_none() {
@@ -621,6 +656,7 @@ impl Service {
     }
 
     fn resolve_for(&self, word: &str, who: &str, tracked: &Tracked, view: &mut View, fits: impl Fn(&Node) -> bool) -> Result<Target, String> {
+        lines::require_target(word)?;
         if let Some((x, y)) = is_point(word) {
             let frames = self.shot_frames(who, tracked).ok_or("x,y are points in a shot: take one first")?;
             let (sx, sy) = frames.to_screen(x, y);
@@ -977,6 +1013,9 @@ impl Service {
 
     /// Pick an entry: from a pop-up button's menu, by typing into a combo box, or in a list.
     fn select(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, word: &str, item: &str) -> Reply {
+        if item.trim().is_empty() {
+            return Err("select item cannot be empty".into());
+        }
         let (id, rect, element) = self.control(word, who, tracked, view)?;
         let (x, y) = centre(rect);
         self.cursor_on(who, flags, tracked, x, y);
@@ -1452,6 +1491,7 @@ impl Service {
     }
 
     fn wait(&self, flags: &Flags, tracked: &Tracked, view: &mut View, text: &str, allow_ms: bool) -> Reply {
+        lines::require_wait_text(text)?;
         if allow_ms && !flags.gone && let Ok(ms) = text.parse::<u64>() {
             let limit = Duration::from_millis(ms.min(WAIT_MOST_MS));
             let started = Instant::now();
@@ -1610,6 +1650,9 @@ impl Service {
 
     /// Run steps against one window, then report the result as a single set of changes.
     fn act(&self, who: &str, flags: &Flags, steps: &[Step]) -> Reply {
+        if steps.is_empty() {
+            return Err("do needs at least one step".into());
+        }
         if STOP.load(Ordering::Relaxed) {
             return Err(STOPPED.into());
         }
@@ -2002,15 +2045,14 @@ impl Service {
 
     fn is(&self, who: &str, flags: &Flags, words: &[String]) -> Reply {
         let [word, state] = words else { return Err("is e3 on|off|open|closed|selected|enabled|disabled".into()) };
+        lines::require_target(word)?;
+        let state = lines::parse_state(state)?;
         let tracked = self.pick(who, flags.window.as_deref())?;
         let mut view = tracked.view.lock().unwrap();
         self.read(&tracked, &mut view, false)?;
         let Target::Control(id) = self.resolve(word, who, &tracked, &mut view)? else { return Err("is needs a control".into()) };
         let states = &view.nodes.get(&id).ok_or(format!("e{id} is gone: see"))?.parts.states;
-        let yes = match state.as_str() {
-            "enabled" => !states.contains(&"disabled"),
-            other => states.contains(&other),
-        };
+        let yes = lines::check_state(states, state)?;
         Ok(if yes { "yes" } else { "no" }.into())
     }
 
@@ -2237,13 +2279,7 @@ impl Service {
             }
             "do" => {
                 let script = args.join(" ");
-                let steps: Vec<Step> = lines::split_steps(&script)
-                    .into_iter()
-                    .map(|raw| {
-                        let (flags, words) = parse(&raw);
-                        Step { flags, words }
-                    })
-                    .collect();
+                let steps = parse_do(&script)?;
                 if flags.dry {
                     if let Some((label, target)) = self.cdp_target(who, flags.window.as_deref())? {
                         let cdp_steps: Result<Vec<cdp::ActionStep>, String> = steps
@@ -2302,6 +2338,9 @@ impl Service {
                 self.act(who, &flags, &steps)
             }
             "click" if args.len() > 1 => {
+                for word in args {
+                    lines::require_target(word)?;
+                }
                 let steps = with_expect(args.iter().map(|word| Step { flags: Flags::default(), words: vec!["click".to_string(), word.clone()] }).collect());
                 if !flags.real && let Some((_, target)) = self.cdp_target(who, flags.window.as_deref())? {
                     if STOP.load(Ordering::Relaxed) {
@@ -2634,5 +2673,54 @@ mod tests {
             choose_type_fallback(true, "hello", "hello", "hello!", false, true),
             TypeFallback::InsertSelectedText
         );
+    }
+
+    #[test]
+    fn parse_rejects_unknown_flags_and_empty_window_or_expect() {
+        let (flags, _) = parse(&["click".into(), "e3".into(), "--bogus-flag".into()]);
+        assert!(flags.flag_error.as_deref().is_some_and(|e| e.contains("--bogus-flag")));
+
+        let (flags, _) = parse(&["--bogus-flag".into(), "click".into(), "e3".into()]);
+        assert!(flags.flag_error.as_deref().is_some_and(|e| e.contains("--bogus-flag")));
+
+        let (flags, _) = parse(&["hover".into(), "e3".into(), "-z".into()]);
+        assert!(flags.flag_error.as_deref().is_some_and(|e| e.contains("-z")));
+
+        let (flags, _) = parse(&["launch".into(), "--bogus-flag".into()]);
+        assert!(flags.flag_error.as_deref().is_some_and(|e| e.contains("--bogus-flag")));
+
+        let (flags, rest) = parse(&["launch".into(), "Google Chrome".into(), "--remote-debugging-port=9222".into(), "--cdp".into()]);
+        assert!(flags.flag_error.is_none());
+        assert!(flags.cdp);
+        assert_eq!(rest, vec!["launch", "Google Chrome", "--remote-debugging-port=9222"]);
+
+        let (flags, rest) = parse(&["place".into(), "-1920,0,800,600".into()]);
+        assert!(flags.flag_error.is_none());
+        assert_eq!(rest, vec!["place", "-1920,0,800,600"]);
+
+        let (flags, rest) = parse(&["type".into(), "e3".into(), "--".into(), "--bogus-flag".into()]);
+        assert!(flags.flag_error.is_none());
+        assert_eq!(rest, vec!["type", "e3", "--bogus-flag"]);
+
+        let (flags, _) = parse(&["-w".into(), "".into(), "click".into(), "e3".into()]);
+        assert!(flags.flag_error.as_deref().is_some_and(|e| e.contains("-w")));
+        let (flags, _) = parse(&["click".into(), "e3".into(), "--expect".into(), "".into()]);
+        assert!(flags.flag_error.as_deref().is_some_and(|e| e.contains("--expect")));
+    }
+
+    #[test]
+    fn do_step_parsing_rejects_empty_and_unknown_step_flags() {
+        assert!(parse_do("").is_err());
+        assert!(parse_do(";;;").is_err());
+        assert!(parse_do(" ; \n ; ").is_err());
+        assert!(parse_do("--real").is_err());
+        let err = parse_do("click e3; click e4 --bogus-flag").err().unwrap();
+        assert!(err.contains("--bogus-flag"), "{err}");
+        let err = parse_do("click e3; click e4 --expect ''").err().unwrap();
+        assert!(err.contains("--expect"), "{err}");
+        let steps = parse_do("click e3; wait Ready").unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].words, vec!["click", "e3"]);
+        assert_eq!(steps[1].words, vec!["wait", "Ready"]);
     }
 }
