@@ -441,15 +441,21 @@ fn take_num<T: std::str::FromStr>(next: Option<String>, flag: &str, hint: &str, 
 }
 
 fn parse(words: &[String]) -> (Flags, Vec<String>) {
+    let tokens: Vec<lines::Token> = words.iter().map(|w| lines::Token { text: w.clone(), quoted: false }).collect();
+    parse_tokens(&tokens)
+}
+
+fn parse_tokens(tokens: &[lines::Token]) -> (Flags, Vec<String>) {
     let mut flags = Flags::default();
     let mut rest = Vec::new();
     let mut at = 0;
     let mut literal = false;
-    while at < words.len() {
-        let word = words[at].as_str();
-        let next = words.get(at + 1).cloned();
+    while at < tokens.len() {
+        let token = &tokens[at];
+        let word = token.text.as_str();
+        let next = tokens.get(at + 1).map(|t| t.text.clone());
         let mut took_next = false;
-        if literal {
+        if literal || token.quoted {
             rest.push(word.to_string());
         } else {
             match word {
@@ -532,8 +538,10 @@ fn parse(words: &[String]) -> (Flags, Vec<String>) {
                     flags.edge = take_num(next, word, "pixels", &mut flags.flag_error);
                     took_next = true;
                 }
-                _ if lines::is_flag_like(word) && !(rest.first().map(String::as_str) == Some("launch") && rest.len() >= 2) => {
-                    flags.flag_error.get_or_insert_with(|| format!("unknown flag '{word}'"));
+                _ if lines::is_flag_like(word)
+                    && !(rest.first().map(String::as_str) == Some("launch") && rest.get(1).is_some_and(|a| !a.trim().is_empty())) =>
+                {
+                    flags.flag_error.get_or_insert_with(|| lines::unknown_flag_error(&rest, word));
                 }
                 _ => rest.push(word.to_string()),
             }
@@ -561,10 +569,10 @@ struct Step {
 }
 
 fn parse_do(script: &str) -> Result<Vec<Step>, String> {
-    let steps: Vec<Step> = lines::parse_do_steps(script)?
+    let steps: Vec<Step> = lines::parse_do_tokens(script)?
         .into_iter()
         .map(|raw| {
-            let (flags, words) = parse(&raw);
+            let (flags, words) = parse_tokens(&raw);
             Step { flags, words }
         })
         .collect();
@@ -575,6 +583,7 @@ fn parse_do(script: &str) -> Result<Vec<Step>, String> {
         if step.words.is_empty() {
             return Err("empty step in do".into());
         }
+        lines::validate_step_targets(&step.words)?;
     }
     Ok(steps)
 }
@@ -2737,6 +2746,9 @@ impl Service {
         if steps.is_empty() {
             return Err("do needs at least one step".into());
         }
+        for step in steps {
+            lines::validate_step_targets(&step.words)?;
+        }
         if self.stop.load(Ordering::Relaxed) {
             return Err(STOPPED.into());
         }
@@ -3184,7 +3196,7 @@ impl Service {
         if self.stop.load(Ordering::Relaxed) {
             return Err(STOPPED.into());
         }
-        let app = words.first().ok_or("launch needs an app")?;
+        let app = lines::require_app(words.first().ok_or("launch needs an app")?)?;
         let raw_args = words[1..].join(" ");
         let (args, cdp_port) = if flags.cdp {
             let port = cdp::allocate_port()?;
@@ -3969,6 +3981,10 @@ mod tests {
 
         let (flags, _) = parse(&["launch".into(), "--bogus-flag".into()]);
         assert!(flags.flag_error.as_deref().is_some_and(|e| e.contains("--bogus-flag")));
+        let (flags, _) = parse(&["launch".into(), "".into(), "--bogus-flag".into()]);
+        assert!(flags.flag_error.as_deref().is_some_and(|e| e.contains("--bogus-flag")));
+        assert!(lines::require_app("").is_err());
+        assert!(lines::require_app("   ").is_err());
 
         // App arguments after `launch <app>` pass through untouched.
         let (flags, rest) = parse(&["launch".into(), "chrome".into(), "--remote-debugging-port=9222".into(), "--cdp".into()]);
@@ -3986,9 +4002,39 @@ mod tests {
         assert_eq!(rest, vec!["key", "-"]);
 
         // `--` still escapes unknown flags as literal text.
-        let (flags, rest) = parse(&["type".into(), "e3".into(), "--".into(), "--bogus-flag".into()]);
+        let (flags, rest) = parse(&["type".into(), "e3".into(), "--".into(), "-foo".into()]);
         assert!(flags.flag_error.is_none());
-        assert_eq!(rest, vec!["type", "e3", "--bogus-flag"]);
+        assert_eq!(rest, vec!["type", "e3", "-foo"]);
+
+        let (flags, rest) = parse(&["set".into(), "e3".into(), "--".into(), "--x".into()]);
+        assert!(flags.flag_error.is_none());
+        assert_eq!(rest, vec!["set", "e3", "--x"]);
+
+        // Quoted/spaced dash text passes through without needing `--`.
+        for text in ["-foo bar", "--- divider", "-- sql comment"] {
+            let (flags, rest) = parse(&["type".into(), text.into()]);
+            assert!(flags.flag_error.is_none(), "unexpected error for {text:?}: {:?}", flags.flag_error);
+            assert_eq!(rest, vec!["type", text]);
+        }
+
+        // Negative scroll counts and key chords with `-` keep working.
+        let (flags, rest) = parse(&["scroll".into(), "e3".into(), "down".into(), "-3".into()]);
+        assert!(flags.flag_error.is_none());
+        assert_eq!(rest, vec!["scroll", "e3", "down", "-3"]);
+        let (flags, rest) = parse(&["key".into(), "ctrl+-".into()]);
+        assert!(flags.flag_error.is_none());
+        assert_eq!(rest, vec!["key", "ctrl+-"]);
+
+        // Unknown flags in text/value positions redact the secret and hint `--`.
+        let (flags, _) = parse(&["type".into(), "e3".into(), "-Hunter2pass".into()]);
+        let err = flags.flag_error.as_deref().unwrap();
+        assert!(!err.contains("Hunter2pass"), "{err}");
+        assert!(err.contains("--"), "{err}");
+
+        let (flags, _) = parse(&["set".into(), "Password".into(), "--Secret99".into()]);
+        let err = flags.flag_error.as_deref().unwrap();
+        assert!(!err.contains("Secret99"), "{err}");
+        assert!(err.contains("--"), "{err}");
 
         // Empty -w / --expect fail during flag parsing.
         let (flags, _) = parse(&["-w".into(), "".into(), "click".into(), "e3".into()]);
@@ -4004,9 +4050,30 @@ mod tests {
         assert!(parse_do(" ; \n ; ").is_err());
         assert!(parse_do("--real").is_err());
         let err = parse_do("click e3; click e4 --bogus-flag").err().unwrap();
-        assert!(err.contains("--bogus-flag"), "{err}");
+        assert!(err.contains("--bogus-flag") && err.contains("--"), "{err}");
         let err = parse_do("click e3; click e4 --expect ''").err().unwrap();
         assert!(err.contains("--expect"), "{err}");
+
+        // Quoted words in `do` are never treated as flags, even single dash-prefixed tokens.
+        let quoted = parse_do("type '-foo bar'; type '--- divider'; type '-- sql comment'; type e3 '-Hunter2pass'; set e3 '--real'; set e3 ''").unwrap();
+        assert_eq!(quoted.len(), 6);
+        assert_eq!(quoted[0].words, vec!["type", "-foo bar"]);
+        assert_eq!(quoted[3].words, vec!["type", "e3", "-Hunter2pass"]);
+        assert_eq!(quoted[4].words, vec!["set", "e3", "--real"]);
+        assert!(!quoted[4].flags.real);
+        assert_eq!(quoted[5].words, vec!["set", "e3", ""]);
+
+        // Unquoted dash-prefixed text in a `type` step is redacted in the error.
+        let secret_err = parse_do("click e3; type e4 -Hunter2pass").err().unwrap();
+        assert!(!secret_err.contains("Hunter2pass"), "{secret_err}");
+        assert!(secret_err.contains("--"), "{secret_err}");
+
+        // Empty targets in later `do` steps fail upfront before any step runs.
+        assert!(parse_do("click e3; click ''").is_err());
+        assert!(parse_do("click e3; set '' 'Ada'").is_err());
+        assert!(parse_do("click e3; type '' 'hello'").is_err());
+        assert!(parse_do("click e3; wait ''").is_err());
+
         let steps = parse_do("click e3; wait Ready").unwrap();
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0].words, vec!["click", "e3"]);

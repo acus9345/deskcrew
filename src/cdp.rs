@@ -2521,6 +2521,9 @@ impl CdpHub {
         if steps.is_empty() {
             return Err("do needs at least one step".into());
         }
+        for step in steps {
+            lines::validate_step_targets(&step.words)?;
+        }
         check_stop(stop)?;
         let handle = self.page_handle(&target.ws_url);
         let mut page = handle.lock().unwrap();
@@ -3435,6 +3438,22 @@ mod tests {
         assert!(tbl.contains("2 rows, 2 columns") && tbl.contains("Tea\t3"), "{tbl}");
 
         let stop = AtomicBool::new(false);
+        // An empty target in a later step must fail upfront before earlier steps execute.
+        let batch_err = hub
+            .run_steps(
+                "tester",
+                &target,
+                &ActionFlags::default(),
+                &[
+                    ActionStep { flags: ActionFlags::default(), words: vec!["click".into(), "Submit".into()] },
+                    ActionStep { flags: ActionFlags::default(), words: vec!["click".into(), "".into()] },
+                ],
+                &stop,
+            )
+            .unwrap_err();
+        assert!(batch_err.contains("target cannot be empty"), "{batch_err}");
+        assert_eq!(hub.is_state(&target, "e1", "selected").unwrap(), "no");
+
         let click_out = hub
             .run_steps(
                 "tester",

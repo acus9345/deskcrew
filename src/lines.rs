@@ -221,6 +221,14 @@ pub fn require_wait_text(text: &str) -> Result<&str, String> {
     Ok(text)
 }
 
+/// Reject an empty or whitespace-only app name for `launch`.
+pub fn require_app(app: &str) -> Result<&str, String> {
+    if app.trim().is_empty() {
+        return Err("launch needs an app".into());
+    }
+    Ok(app)
+}
+
 /// Reject an empty or whitespace-only window selector.
 pub fn require_window(spec: &str) -> Result<&str, String> {
     if spec.trim().is_empty() {
@@ -251,9 +259,13 @@ pub fn check_state(states: &[&str], wanted: &str) -> Result<bool, String> {
     }
 }
 
-/// True when a token looks like an option flag (`--foo` or `-x`), as opposed to a bare `-` or
-/// a negative number/coordinate such as `-5` or `-1920,0,800,600`.
+/// True when a token looks like an option flag (`--foo` or `-x`), as opposed to a bare `-`,
+/// a negative number/coordinate such as `-5` or `-1920,0,800,600`, or multi-word text containing
+/// whitespace such as `"-foo bar"`, `"--- divider"`, or `"-- sql comment"`.
 pub fn is_flag_like(word: &str) -> bool {
+    if word.chars().any(char::is_whitespace) {
+        return false;
+    }
     if let Some(rest) = word.strip_prefix("--") {
         !rest.is_empty()
     } else if let Some(rest) = word.strip_prefix('-') {
@@ -263,9 +275,87 @@ pub fn is_flag_like(word: &str) -> bool {
     }
 }
 
-/// Split a `do` script into non-empty steps, rejecting empty or separator-only scripts.
-pub fn parse_do_steps(script: &str) -> Result<Vec<Vec<String>>, String> {
-    let steps = split_steps(script);
+/// Format an unknown-flag error, reminding the caller to put `--` before text starting with `-`,
+/// and omitting the rejected token for value-bearing commands (`type`, `set`, `fill`, `clip set`,
+/// `file write|append`) so passwords starting with `-` are never echoed or logged.
+pub fn unknown_flag_error(rest: &[String], word: &str) -> String {
+    let sensitive = match rest.first().map(String::as_str) {
+        Some("type" | "set" | "fill") => true,
+        Some("clip") => rest.get(1).map(String::as_str) == Some("set"),
+        Some("file") => matches!(rest.get(1).map(String::as_str), Some("write" | "append")),
+        _ => false,
+    };
+    if sensitive {
+        "unknown flag (put -- before text starting with '-')".into()
+    } else {
+        format!("unknown flag '{word}' (put -- before text starting with '-')")
+    }
+}
+
+/// Validate control targets and wait queries in a step before any step in a batch runs.
+pub fn validate_step_targets(words: &[String]) -> Result<(), String> {
+    let Some((verb, rest)) = words.split_first() else {
+        return Err("empty step in do".into());
+    };
+    match (verb.as_str(), rest) {
+        (
+            "click" | "hover" | "clear" | "toggle" | "check" | "uncheck" | "expand" | "collapse" | "show",
+            [word, ..],
+        ) => {
+            require_target(word)?;
+        }
+        ("set", [word, ..]) => {
+            require_target(word)?;
+        }
+        ("select", [word, item]) => {
+            require_target(word)?;
+            if item.trim().is_empty() {
+                return Err("select item cannot be empty".into());
+            }
+        }
+        ("select", [word]) => {
+            require_target(word)?;
+        }
+        ("type", [word, _]) => {
+            require_target(word)?;
+        }
+        ("drag", [from, to]) => {
+            require_target(from)?;
+            require_target(to)?;
+        }
+        ("scroll", _) => {
+            if let Some(at) = rest.iter().position(|w| matches!(w.to_ascii_lowercase().as_str(), "up" | "down" | "left" | "right"))
+                && let Some(word) = rest[..at].first()
+            {
+                require_target(word)?;
+            }
+        }
+        ("draw", [first, tail @ ..]) if !tail.is_empty() && first.trim().is_empty() => {
+            require_target(first)?;
+        }
+        ("down", [button, target, ..])
+            if matches!(button.to_ascii_lowercase().as_str(), "left" | "right" | "middle" | "back" | "forward") =>
+        {
+            require_target(target)?;
+        }
+        ("wait" | "expect", [text]) => {
+            require_wait_text(text)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// One token parsed from a `do` script, remembering whether quotes appeared in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    pub text: String,
+    pub quoted: bool,
+}
+
+/// Split a `do` script into non-empty token steps, rejecting empty or separator-only scripts.
+pub fn parse_do_tokens(script: &str) -> Result<Vec<Vec<Token>>, String> {
+    let steps = split_step_tokens(script);
     if steps.is_empty() {
         return Err("do needs at least one step".into());
     }
@@ -273,12 +363,23 @@ pub fn parse_do_steps(script: &str) -> Result<Vec<Vec<String>>, String> {
 }
 
 /// A command line's pieces, honouring quotes, for the steps of `do`.
+#[allow(dead_code)]
 pub fn split_steps(script: &str) -> Vec<Vec<String>> {
+    split_step_tokens(script)
+        .into_iter()
+        .map(|step| step.into_iter().map(|tok| tok.text).collect())
+        .collect()
+}
+
+/// Like `split_steps`, preserving whether each word was quoted so flag parsers never treat
+/// quoted literals as option flags.
+pub fn split_step_tokens(script: &str) -> Vec<Vec<Token>> {
     let mut steps = Vec::new();
     let mut step = Vec::new();
     let mut word = String::new();
     let mut quote = None;
     let mut started = false;
+    let mut quoted = false;
     let mut chars = script.chars().peekable();
     while let Some(c) = chars.next() {
         match quote {
@@ -308,11 +409,13 @@ pub fn split_steps(script: &str) -> Vec<Vec<String>> {
             None if c == '"' || c == '\'' => {
                 quote = Some(c);
                 started = true;
+                quoted = true;
             }
             None if c == ';' || c == '\n' || c.is_whitespace() => {
                 if started {
-                    step.push(std::mem::take(&mut word));
+                    step.push(Token { text: std::mem::take(&mut word), quoted });
                     started = false;
+                    quoted = false;
                 }
                 if (c == ';' || c == '\n') && !step.is_empty() {
                     steps.push(std::mem::take(&mut step));
@@ -325,7 +428,7 @@ pub fn split_steps(script: &str) -> Vec<Vec<String>> {
         }
     }
     if started {
-        step.push(word);
+        step.push(Token { text: word, quoted });
     }
     if !step.is_empty() {
         steps.push(step);
@@ -447,16 +550,18 @@ mod tests {
     }
 
     #[test]
-    fn empty_targets_wait_text_and_windows_are_rejected() {
+    fn empty_targets_wait_text_apps_and_windows_are_rejected() {
         for blank in ["", " ", "\t\n"] {
             assert!(require_target(blank).is_err());
             assert!(require_wait_text(blank).is_err());
             assert!(require_window(blank).is_err());
+            assert!(require_app(blank).is_err());
         }
         assert_eq!(require_target("e3").unwrap(), "e3");
         assert_eq!(require_target("Save").unwrap(), "Save");
         assert_eq!(require_wait_text("Ready").unwrap(), "Ready");
         assert_eq!(require_window("Notepad").unwrap(), "Notepad");
+        assert_eq!(require_app("chrome").unwrap(), "chrome");
     }
 
     #[test]
@@ -480,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn flag_like_detects_unknown_flags_without_breaking_negatives_or_minus() {
+    fn flag_like_detects_unknown_flags_without_breaking_negatives_minus_or_spaced_text() {
         assert!(is_flag_like("--bogus-flag"));
         assert!(is_flag_like("--foo=bar"));
         assert!(is_flag_like("-z"));
@@ -491,15 +596,81 @@ mod tests {
         assert!(!is_flag_like("-5"));
         assert!(!is_flag_like("-1920,0,800,600"));
         assert!(!is_flag_like("-10,20"));
+        assert!(!is_flag_like("-foo bar"));
+        assert!(!is_flag_like("--- divider"));
+        assert!(!is_flag_like("-- sql comment"));
+        assert!(!is_flag_like("-foo\tbar"));
         assert!(!is_flag_like("e3"));
         assert!(!is_flag_like(""));
     }
 
     #[test]
-    fn parse_do_steps_rejects_empty_and_separator_only_scripts() {
+    fn unknown_flag_error_redacts_secrets_and_hints_double_dash() {
+        let type_err = unknown_flag_error(&["type".into(), "e3".into()], "-Hunter2pass");
+        assert!(!type_err.contains("Hunter2pass"), "{type_err}");
+        assert!(type_err.contains("--"), "{type_err}");
+
+        let set_err = unknown_flag_error(&["set".into(), "Password".into()], "--Secret99");
+        assert!(!set_err.contains("Secret99"), "{set_err}");
+        assert!(set_err.contains("--"), "{set_err}");
+
+        let clip_err = unknown_flag_error(&["clip".into(), "set".into()], "-TopSecret");
+        assert!(!clip_err.contains("TopSecret"), "{clip_err}");
+        assert!(clip_err.contains("--"), "{clip_err}");
+
+        let click_err = unknown_flag_error(&["click".into(), "e3".into()], "--bogus-flag");
+        assert!(click_err.contains("--bogus-flag"), "{click_err}");
+        assert!(click_err.contains("--"), "{click_err}");
+    }
+
+    #[test]
+    fn validate_step_targets_catches_empty_targets_and_allows_valid_values() {
+        let to_vec = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(validate_step_targets(&to_vec(&["click", ""])).is_err());
+        assert!(validate_step_targets(&to_vec(&["hover", "  "])).is_err());
+        assert!(validate_step_targets(&to_vec(&["set", "", "val"])).is_err());
+        assert!(validate_step_targets(&to_vec(&["type", "", "hello"])).is_err());
+        assert!(validate_step_targets(&to_vec(&["select", "", "Japan"])).is_err());
+        assert!(validate_step_targets(&to_vec(&["select", "e3", ""])).is_err());
+        assert!(validate_step_targets(&to_vec(&["drag", "e1", ""])).is_err());
+        assert!(validate_step_targets(&to_vec(&["scroll", "", "down", "-3"])).is_err());
+        assert!(validate_step_targets(&to_vec(&["draw", "", "rect 0,0 10,10"])).is_err());
+        assert!(validate_step_targets(&to_vec(&["down", "left", ""])).is_err());
+        assert!(validate_step_targets(&to_vec(&["wait", ""])).is_err());
+
+        assert!(validate_step_targets(&to_vec(&["set", "e3", ""])).is_ok());
+        assert!(validate_step_targets(&to_vec(&["type", "hello"])).is_ok());
+        assert!(validate_step_targets(&to_vec(&["type", "e3", "hello"])).is_ok());
+        assert!(validate_step_targets(&to_vec(&["scroll", "e3", "down", "-3"])).is_ok());
+        assert!(validate_step_targets(&to_vec(&["scroll", "down", "-3"])).is_ok());
+        assert!(validate_step_targets(&to_vec(&["key", "-"])).is_ok());
+        assert!(validate_step_targets(&to_vec(&["key", "ctrl+-"])).is_ok());
+        assert!(validate_step_targets(&to_vec(&["down", "shift"])).is_ok());
+        assert!(validate_step_targets(&to_vec(&["draw", "rect 0,0 10,10"])).is_ok());
+    }
+
+    #[test]
+    fn parse_do_tokens_tracks_quotes_and_rejects_empty_scripts() {
         for empty in ["", "   ", ";;;", " ; ; \n ; "] {
-            assert!(parse_do_steps(empty).is_err(), "expected error for {empty:?}");
+            assert!(parse_do_tokens(empty).is_err(), "expected error for {empty:?}");
         }
-        assert_eq!(parse_do_steps("click e1; ;; key enter").unwrap(), vec![vec!["click", "e1"], vec!["key", "enter"]]);
+        let steps = parse_do_tokens("click e1; ;; type '-foo bar'; set e2 ''").unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(
+            steps[0],
+            vec![Token { text: "click".into(), quoted: false }, Token { text: "e1".into(), quoted: false }]
+        );
+        assert_eq!(
+            steps[1],
+            vec![Token { text: "type".into(), quoted: false }, Token { text: "-foo bar".into(), quoted: true }]
+        );
+        assert_eq!(
+            steps[2],
+            vec![
+                Token { text: "set".into(), quoted: false },
+                Token { text: "e2".into(), quoted: false },
+                Token { text: "".into(), quoted: true },
+            ]
+        );
     }
 }
