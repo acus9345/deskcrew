@@ -76,21 +76,9 @@ fn collect(mut pipe: impl Read + Send + 'static) -> Collected {
     Collected { kept, finished }
 }
 
-/// Run a command line through the shell, with a time limit. Output and errors come back together.
-pub fn shell(line: &str, limit: Duration) -> Result<(String, Option<i32>), String> {
-    #[cfg(windows)]
-    let mut command = {
-        let mut command = Command::new("powershell.exe");
-        command.args(["-NoProfile", "-NonInteractive", "-Command", &format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; {line}")]);
-        command
-    };
-    #[cfg(not(windows))]
-    let mut command = {
-        let mut command = Command::new(if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" });
-        command.args(["-c", line]);
-        command
-    };
-    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("could not start the shell: {e}"))?;
+/// Run a command with a time limit. Output and errors come back together.
+fn run_command(mut command: Command, limit: Duration, label: &str) -> Result<(String, Option<i32>), String> {
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("could not start {label}: {e}"))?;
     let reader = collect(child.stdout.take().ok_or("no output")?);
     let errors = collect(child.stderr.take().ok_or("no output")?);
     let started = Instant::now();
@@ -117,6 +105,23 @@ pub fn shell(line: &str, limit: Duration) -> Result<(String, Option<i32>), Strin
         Some(status) => Ok((text, status.code())),
         None => Err(format!("{}stopped after {} ms", cut(text.trim_end()) + if text.trim().is_empty() { "" } else { "\n" }, limit.as_millis())),
     }
+}
+
+/// Run a command line through the shell, with a time limit. Output and errors come back together.
+pub fn shell(line: &str, limit: Duration) -> Result<(String, Option<i32>), String> {
+    #[cfg(windows)]
+    let command = {
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", &format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; {line}")]);
+        command
+    };
+    #[cfg(not(windows))]
+    let command = {
+        let mut command = Command::new(if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" });
+        command.args(["-c", line]);
+        command
+    };
+    run_command(command, limit, "the shell")
 }
 
 fn run(line: &str, ms: Option<u64>) -> Result<String, String> {
@@ -290,19 +295,38 @@ fn page_text(html: &str) -> String {
     lines.join("\n")
 }
 
+#[cfg(any(not(windows), test))]
+fn unix_fetch_command(url: &str) -> Command {
+    let curl = if Path::new("/usr/bin/curl").exists() { "/usr/bin/curl" } else { "curl" };
+    let mut command = Command::new(curl);
+    command.args(["-sSL", "--max-time", &FETCH_SECONDS.to_string(), "--"]).arg(url);
+    command
+}
+
+#[cfg(any(windows, test))]
+fn windows_fetch_command(url: &str) -> Command {
+    let mut command = Command::new("powershell.exe");
+    command.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &format!(
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'; (Invoke-WebRequest -UseBasicParsing -TimeoutSec {FETCH_SECONDS} -Uri $env:DESKCREW_FETCH_URL).Content"
+        ),
+    ]);
+    command.env("DESKCREW_FETCH_URL", url);
+    command
+}
+
 fn fetch(url: &str, raw: bool) -> Result<String, String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("fetch takes an http:// or https:// address".into());
     }
     #[cfg(windows)]
-    let quoted = ps_escape(url);
+    let (command, label) = (windows_fetch_command(url), "powershell.exe");
     #[cfg(not(windows))]
-    let quoted = url.replace('\'', "'\''");
-    #[cfg(windows)]
-    let line = format!("$ProgressPreference = 'SilentlyContinue'; (Invoke-WebRequest -UseBasicParsing -TimeoutSec {FETCH_SECONDS} -Uri '{quoted}').Content");
-    #[cfg(not(windows))]
-    let line = format!("/usr/bin/curl -sSL --max-time {FETCH_SECONDS} '{quoted}'");
-    let (body, code) = shell(&line, Duration::from_secs(FETCH_SECONDS + 5))?;
+    let (command, label) = (unix_fetch_command(url), "curl");
+    let (body, code) = run_command(command, Duration::from_secs(FETCH_SECONDS + 5), label)?;
     if code != Some(0) {
         return Err(format!("could not fetch {url}: {}", crate::lines::clip(body.trim(), 300)));
     }
@@ -410,25 +434,113 @@ fn file(words: &[String], force: bool, from: usize) -> Result<String, String> {
         "copy" | "move" => {
             let (from_path, to) = (path(0)?, path(1)?);
             let to = if to.is_dir() { to.join(from_path.file_name().ok_or("that path has no file name")?) } else { to };
-            if to.exists() && !force {
+            if to.symlink_metadata().is_ok() && !force {
                 return Err(format!("{} already exists: add --force to replace it", to.display()));
             }
             if verb == "copy" {
                 fs::copy(&from_path, &to).map_err(|e| e.to_string())?;
             } else {
-                fs::rename(&from_path, &to).map_err(|e| e.to_string())?;
+                move_entry(&from_path, &to).map_err(|e| e.to_string())?;
             }
             Ok(format!("{} {} to {}", if verb == "copy" { "copied" } else { "moved" }, from_path.display(), to.display()))
         }
         "trash" => {
             let file = path(0)?;
-            if !file.exists() {
+            if file.symlink_metadata().is_err() {
                 return Err(format!("{} does not exist", file.display()));
             }
             trash(&file)?;
             Ok(format!("moved {} to the {}", file.display(), if cfg!(windows) { "Recycle Bin" } else { "Trash" }))
         }
         _ => Err(usage.into()),
+    }
+}
+
+fn copy_entry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(from)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, to)?;
+        }
+        #[cfg(windows)]
+        {
+            if fs::metadata(from).is_ok_and(|m| m.is_dir()) {
+                std::os::windows::fs::symlink_dir(&target, to)?;
+            } else {
+                std::os::windows::fs::symlink_file(&target, to)?;
+            }
+        }
+        Ok(())
+    } else if meta.is_dir() {
+        fs::create_dir(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_entry(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        let _ = fs::set_permissions(to, meta.permissions());
+        Ok(())
+    } else {
+        fs::copy(from, to)?;
+        Ok(())
+    }
+}
+
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+fn temp_sibling(to: &Path) -> PathBuf {
+    let parent = to.parent().unwrap_or(Path::new("."));
+    let pid = std::process::id();
+    for n in 0u64.. {
+        let candidate = parent.join(format!(".deskcrew-move-{pid}-{n}"));
+        if candidate.symlink_metadata().is_err() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn move_across_devices(from: &Path, to: &Path) -> std::io::Result<()> {
+    let tmp = temp_sibling(to);
+    if let Err(err) = copy_entry(from, &tmp) {
+        let _ = remove_entry(&tmp);
+        return Err(err);
+    }
+    let existed = to.symlink_metadata().is_ok();
+    if let Err(err) = fs::rename(&tmp, to) {
+        if existed && remove_entry(to).is_ok() {
+            if let Err(err2) = fs::rename(&tmp, to) {
+                let _ = remove_entry(&tmp);
+                return Err(err2);
+            }
+        } else {
+            let _ = remove_entry(&tmp);
+            return Err(err);
+        }
+    }
+    if let Err(err) = remove_entry(from) {
+        if !existed {
+            let _ = remove_entry(to);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Rename `from` to `to`, falling back to copy + remove when they live on different filesystems.
+fn move_entry(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => move_across_devices(from, to),
+        Err(err) => Err(err),
     }
 }
 
@@ -454,14 +566,16 @@ fn trash(path: &Path) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 fn trash(path: &Path) -> Result<(), String> {
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("no home folder")?;
+    let bin = home.join(".Trash");
+    fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
     let name = path.file_name().ok_or("that path has no name")?;
-    let mut target = home.join(".Trash").join(name);
+    let mut target = bin.join(name);
     let mut n = 1;
-    while target.exists() {
-        target = home.join(".Trash").join(format!("{} {n}", name.to_string_lossy()));
+    while target.symlink_metadata().is_ok() {
+        target = bin.join(format!("{} {n}", name.to_string_lossy()));
         n += 1;
     }
-    fs::rename(path, &target).map_err(|e| e.to_string())
+    move_entry(path, &target).map_err(|e| e.to_string())
 }
 
 /// The registry, through Windows' own reg tool. Writing is limited to the person's own settings.
@@ -469,20 +583,24 @@ fn trash(path: &Path) -> Result<(), String> {
 fn reg(words: &[String]) -> Result<String, String> {
     let usage = "reg get KEY [name] | reg list KEY | reg set HKCU\\KEY name value";
     let (verb, rest) = words.split_first().ok_or(usage)?;
-    let quote = |s: &str| format!("'{}'", ps_escape(s));
-    let line = match (verb.as_str(), rest) {
-        ("get", [key]) | ("list", [key]) => format!("reg.exe query {}", quote(key)),
-        ("get", [key, name]) => format!("reg.exe query {} /v {}", quote(key), quote(name)),
+    let mut command = Command::new("reg.exe");
+    match (verb.as_str(), rest) {
+        ("get", [key]) | ("list", [key]) => {
+            command.args(["query", key]);
+        }
+        ("get", [key, name]) => {
+            command.args(["query", key, "/v", name]);
+        }
         ("set", [key, name, value]) => {
             let upper = key.to_uppercase();
             if !(upper.starts_with("HKCU\\") || upper.starts_with("HKEY_CURRENT_USER\\")) {
                 return Err("reg set only changes the person's own settings, under HKCU".into());
             }
-            format!("reg.exe add {} /v {} /t REG_SZ /d {} /f", quote(key), quote(name), quote(value))
+            command.args(["add", key, "/v", name, "/t", "REG_SZ", "/d", value, "/f"]);
         }
         _ => return Err(usage.into()),
-    };
-    let (text, code) = shell(&line, Duration::from_secs(15))?;
+    }
+    let (text, code) = run_command(command, Duration::from_secs(15), "reg.exe")?;
     let text = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
     match code {
         Some(0) => Ok(cut(if text.is_empty() { "ok" } else { &text })),
@@ -490,27 +608,90 @@ fn reg(words: &[String]) -> Result<String, String> {
     }
 }
 
+/// Percent-encode a path per the freedesktop.org Trash specification (RFC 2396).
+#[cfg(any(target_os = "linux", test))]
+fn trashinfo_percent_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn absolute_trash_path(path: &Path) -> Result<PathBuf, String> {
+    let name = path.file_name().ok_or("that path has no name")?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => fs::canonicalize(p),
+        _ => std::env::current_dir().and_then(fs::canonicalize),
+    };
+    match parent {
+        Ok(dir) => Ok(dir.join(name)),
+        Err(_) => fs::canonicalize(path).map_err(|e| e.to_string()),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn trash_deletion_date() -> String {
+    #[cfg(not(windows))]
+    if let Ok(out) = Command::new("date").arg("+%Y-%m-%dT%H:%M:%S").output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    crate::log::now().trim_end_matches('Z').replace(' ', "T")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn trash_freedesktop(path: &Path, trash_dir: &Path) -> Result<(), String> {
+    let (files, info) = (trash_dir.join("files"), trash_dir.join("info"));
+    fs::create_dir_all(&files).and_then(|_| fs::create_dir_all(&info)).map_err(|e| e.to_string())?;
+    let name = path.file_name().ok_or("that path has no name")?.to_string_lossy().into_owned();
+    let full = absolute_trash_path(path)?;
+    #[cfg(unix)]
+    let encoded = {
+        use std::os::unix::ffi::OsStrExt;
+        trashinfo_percent_encode(full.as_os_str().as_bytes())
+    };
+    #[cfg(not(unix))]
+    let encoded = trashinfo_percent_encode(full.to_string_lossy().as_bytes());
+    let mut kept = name.clone();
+    let mut n = 1;
+    while files.join(&kept).symlink_metadata().is_ok() || info.join(format!("{kept}.trashinfo")).symlink_metadata().is_ok() {
+        kept = format!("{name}.{n}");
+        n += 1;
+    }
+    let dest = files.join(&kept);
+    move_entry(path, &dest).map_err(|e| format!("could not move it to the trash: {e}"))?;
+    let when = trash_deletion_date();
+    let info_path = info.join(format!("{kept}.trashinfo"));
+    let body = format!("[Trash Info]\nPath={encoded}\nDeletionDate={when}\n");
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&info_path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, body.as_bytes()));
+    if let Err(err) = written {
+        let _ = fs::remove_file(&info_path);
+        let _ = move_entry(&dest, path);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
 /// The desktop's own trash, as the freedesktop.org spec lays it out, so a file manager can restore it.
 #[cfg(target_os = "linux")]
 fn trash(path: &Path) -> Result<(), String> {
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("no home folder")?;
-    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local").join("share"));
-    let (files, info) = (data.join("Trash").join("files"), data.join("Trash").join("info"));
-    fs::create_dir_all(&files).and_then(|_| fs::create_dir_all(&info)).map_err(|e| e.to_string())?;
-    let name = path.file_name().ok_or("that path has no name")?.to_string_lossy().into_owned();
-    let mut kept = name.clone();
-    let mut n = 1;
-    while files.join(&kept).exists() || info.join(format!("{kept}.trashinfo")).exists() {
-        kept = format!("{name}.{n}");
-        n += 1;
-    }
-    let full = fs::canonicalize(path).map_err(|e| e.to_string())?;
-    let when = Command::new("date").arg("+%Y-%m-%dT%H:%M:%S").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    fs::write(info.join(format!("{kept}.trashinfo")), format!("[Trash Info]
-Path={}
-DeletionDate={when}
-", full.display())).map_err(|e| e.to_string())?;
-    fs::rename(path, files.join(&kept)).map_err(|e| format!("could not move it to the trash: {e}"))
+    let data = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".local").join("share"));
+    trash_freedesktop(path, &data.join("Trash"))
 }
 
 /// Let Edge, Chrome and Brave keep drawing a window that other windows cover, through their own
@@ -570,22 +751,57 @@ fn reg(_words: &[String]) -> Result<String, String> {
     Err(if cfg!(target_os = "macos") { "a Mac has no registry: read settings with run \"defaults read ...\"" } else { "Linux has no registry: read settings with run \"gsettings get ...\"" }.into())
 }
 
+#[cfg(any(windows, test))]
+fn windows_notify_command(title: &str, message: &str) -> Command {
+    let mut command = Command::new("powershell.exe");
+    command.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+         $x = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+         $t = $x.GetElementsByTagName('text'); \
+         [void]$t.Item(0).AppendChild($x.CreateTextNode($env:DESKCREW_NOTIFY_TITLE)); \
+         [void]$t.Item(1).AppendChild($x.CreateTextNode($env:DESKCREW_NOTIFY_MESSAGE)); \
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show([Windows.UI.Notifications.ToastNotification]::new($x))",
+    ]);
+    command.env("DESKCREW_NOTIFY_TITLE", title);
+    command.env("DESKCREW_NOTIFY_MESSAGE", message);
+    command
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_notify_command(title: &str, message: &str) -> Command {
+    let mut command = Command::new("/usr/bin/osascript");
+    command.args([
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 2 of argv) with title (item 1 of argv)",
+        "-e",
+        "end run",
+        "--",
+        title,
+        message,
+    ]);
+    command
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_notify_command(title: &str, message: &str) -> Command {
+    let mut command = Command::new("notify-send");
+    command.args(["--", title, message]);
+    command
+}
+
 fn notify(title: &str, message: &str) -> Result<String, String> {
     #[cfg(windows)]
-    let quote = ps_escape;
-    #[cfg(windows)]
-    let line = format!(
-        "$x = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
-         $t = $x.GetElementsByTagName('text'); [void]$t.Item(0).AppendChild($x.CreateTextNode('{}')); [void]$t.Item(1).AppendChild($x.CreateTextNode('{}')); \
-         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show([Windows.UI.Notifications.ToastNotification]::new($x))",
-        quote(title),
-        quote(message)
-    );
+    let (command, label) = (windows_notify_command(title, message), "powershell.exe");
     #[cfg(target_os = "macos")]
-    let line = format!("/usr/bin/osascript -e 'display notification \"{}\" with title \"{}\"'", message.replace(['"', '\''], ""), title.replace(['"', '\''], ""));
+    let (command, label) = (macos_notify_command(title, message), "osascript");
     #[cfg(target_os = "linux")]
-    let line = format!("notify-send '{}' '{}'", title.replace('\'', ""), message.replace('\'', ""));
-    let (text, code) = shell(&line, Duration::from_secs(15))?;
+    let (command, label) = (linux_notify_command(title, message), "notify-send");
+    let (text, code) = run_command(command, Duration::from_secs(15), label)?;
     if code == Some(0) { Ok("shown".into()) } else { Err(format!("the notification was refused: {}", crate::lines::clip(text.trim(), 200))) }
 }
 
@@ -602,37 +818,88 @@ fn settings(page: Option<&str>) -> Result<String, String> {
     Ok(format!("opened {link}: it takes the front, so work in it with see and click, then close it"))
 }
 
+#[derive(Default)]
+struct SystemFlags {
+    force: bool,
+    raw: bool,
+    ms: Option<u64>,
+    from: usize,
+    error: Option<String>,
+}
+
+fn parse_args(words: &[String]) -> (SystemFlags, Vec<String>) {
+    let mut flags = SystemFlags::default();
+    let mut plain = Vec::new();
+    let mut at = 0;
+    let mut literal = false;
+    while at < words.len() {
+        let word = words[at].as_str();
+        if literal {
+            plain.push(words[at].clone());
+            at += 1;
+            continue;
+        }
+        match word {
+            "--" if at > 0 => {
+                literal = true;
+                at += 1;
+            }
+            "--force" => {
+                flags.force = true;
+                at += 1;
+            }
+            "--raw" => {
+                flags.raw = true;
+                at += 1;
+            }
+            "--ms" => {
+                match words.get(at + 1).and_then(|n| n.parse::<u64>().ok()) {
+                    Some(n) => flags.ms = Some(n),
+                    None => {
+                        flags.error.get_or_insert_with(|| "--ms needs a non-negative number of milliseconds".into());
+                    }
+                }
+                at += if at + 1 < words.len() { 2 } else { 1 };
+            }
+            "--from" => {
+                match words.get(at + 1).and_then(|n| n.parse::<usize>().ok()) {
+                    Some(n) => flags.from = n,
+                    None => {
+                        flags.error.get_or_insert_with(|| "--from needs a non-negative line number".into());
+                    }
+                }
+                at += if at + 1 < words.len() { 2 } else { 1 };
+            }
+            _ => {
+                plain.push(words[at].clone());
+                at += 1;
+            }
+        }
+    }
+    (flags, plain)
+}
+
+pub fn is_command(words: &[String]) -> bool {
+    let (_, plain) = parse_args(words);
+    plain.first().is_some_and(|verb| COMMANDS.contains(&verb.as_str()))
+}
+
 /// Run one of these commands, or None if the words are for the service.
 pub fn handle(words: &[String]) -> Option<Result<String, String>> {
-    let force = words.iter().any(|w| w == "--force");
-    let raw = words.iter().any(|w| w == "--raw");
-    let number = |flag: &str| words.iter().position(|w| w == flag).and_then(|at| words.get(at + 1)).and_then(|n| n.parse::<u64>().ok());
-    let mut plain = Vec::new();
-    let mut skip = false;
-    for (at, word) in words.iter().enumerate() {
-        if skip {
-            skip = false;
-            continue;
-        }
-        if word == "--ms" || word == "--from" {
-            skip = true;
-            continue;
-        }
-        if word == "--force" || word == "--raw" || (at > 0 && word == "--") {
-            continue;
-        }
-        plain.push(word.clone());
-    }
+    let (flags, plain) = parse_args(words);
     let (verb, rest) = plain.split_first()?;
     if !COMMANDS.contains(&verb.as_str()) {
         return None;
     }
+    if let Some(error) = flags.error {
+        return Some(Err(error));
+    }
     Some(match (verb.as_str(), rest) {
         ("processes", rest) => processes(rest.first().map(String::as_str)),
-        ("kill", [target]) => kill(target, force),
-        ("run", [line]) => run(line, number("--ms")),
-        ("fetch", [url]) => fetch(url, raw),
-        ("file", rest) => file(rest, force, number("--from").unwrap_or(0) as usize),
+        ("kill", [target]) => kill(target, flags.force),
+        ("run", [line]) => run(line, flags.ms),
+        ("fetch", [url]) => fetch(url, flags.raw),
+        ("file", rest) => file(rest, flags.force, flags.from),
         ("reg", rest) => reg(rest),
         ("browsers", rest) => browsers(rest),
         ("notify", [title, message]) => notify(title, message),
@@ -640,20 +907,6 @@ pub fn handle(words: &[String]) -> Option<Result<String, String>> {
         ("settings", rest) => settings(rest.first().map(String::as_str)),
         _ => Err(HELP.to_string()),
     })
-}
-
-/// Text made safe inside a PowerShell single-quoted string: PowerShell ends such a string at the
-/// typographic single quotes too, so each of them is doubled along with the plain one.
-#[cfg(windows)]
-fn ps_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-            out.push(c);
-        }
-        out.push(c);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -691,5 +944,143 @@ mod tests {
     fn other_words_go_to_the_service() {
         assert!(handle(&["click".to_string(), "e1".to_string()]).is_none());
         assert!(handle(&["run".to_string(), "echo hi".to_string()]).is_some());
+    }
+
+    #[test]
+    fn fetch_commands_pass_url_without_shell_interpolation() {
+        let hostile = "http://127.0.0.1:1/';echo PWNED_BY_FETCH;#";
+
+        let unix = unix_fetch_command(hostile);
+        let prog = unix.get_program().to_string_lossy();
+        assert!(prog == "/usr/bin/curl" || prog == "curl", "unexpected program: {prog}");
+        let args: Vec<String> = unix.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, vec!["-sSL", "--max-time", &FETCH_SECONDS.to_string(), "--", hostile]);
+
+        let win = windows_fetch_command(hostile);
+        let win_args: Vec<String> = win.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(win_args.iter().all(|a| !a.contains("PWNED_BY_FETCH")));
+        let envs: Vec<(String, Option<String>)> = win.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+        assert!(envs.contains(&("DESKCREW_FETCH_URL".into(), Some(hostile.into()))));
+    }
+
+    #[test]
+    fn notify_commands_keep_apostrophes_and_guard_leading_dashes() {
+        let title = "-urgent 'don't' \"drop\"";
+        let message = "it's $(not) `injected`";
+
+        let linux = linux_notify_command(title, message);
+        assert_eq!(linux.get_program(), "notify-send");
+        let linux_args: Vec<String> = linux.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(linux_args, vec!["--", title, message]);
+
+        let mac = macos_notify_command(title, message);
+        assert_eq!(mac.get_program(), "/usr/bin/osascript");
+        let mac_args: Vec<String> = mac.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(mac_args.get(mac_args.len() - 3..), Some(&["--".to_string(), title.to_string(), message.to_string()][..]));
+        assert!(mac_args[..mac_args.len() - 3].iter().all(|a| !a.contains(title) && !a.contains(message)));
+
+        let win = windows_notify_command(title, message);
+        let win_args: Vec<String> = win.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(win_args.iter().all(|a| !a.contains(title) && !a.contains(message)));
+        let envs: Vec<(String, Option<String>)> = win.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+        assert!(envs.contains(&("DESKCREW_NOTIFY_TITLE".into(), Some(title.into()))));
+        assert!(envs.contains(&("DESKCREW_NOTIFY_MESSAGE".into(), Some(message.into()))));
+    }
+
+    #[test]
+    fn double_dash_stops_flag_parsing_and_numeric_flags_are_validated() {
+        let dir = std::env::temp_dir().join(format!("deskcrew-flags-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("literal.txt").display().to_string();
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+
+        // `--force` after `--` is written as file content, not parsed as a flag.
+        assert!(handle(&words(&["file", "write", &target, "--", "--force"])).unwrap().is_ok());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "--force");
+        // Without a real `--force` before `--`, overwriting still fails.
+        assert!(handle(&words(&["file", "write", &target, "--", "--force"])).unwrap().unwrap_err().contains("--force"));
+        // With `--force` before `--`, overwriting works and `--raw` after `--` stays literal.
+        assert!(handle(&words(&["file", "write", "--force", &target, "--", "--raw"])).unwrap().is_ok());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "--raw");
+
+        let (flags, plain) = parse_args(&words(&["file", "write", &target, "--", "--ms", "-5", "--from", "abc", "--raw", "--force", "--"]));
+        assert!(!flags.force && !flags.raw && flags.ms.is_none() && flags.from == 0 && flags.error.is_none());
+        assert_eq!(plain, words(&["file", "write", &target, "--ms", "-5", "--from", "abc", "--raw", "--force", "--"]));
+
+        // Invalid --ms and --from are validation errors on system commands.
+        assert!(handle(&words(&["run", "echo hi", "--ms", "-5"])).unwrap().is_err());
+        assert!(handle(&words(&["run", "echo hi", "--ms", "abc"])).unwrap().is_err());
+        assert!(handle(&words(&["run", "echo hi", "--ms"])).unwrap().is_err());
+        assert!(handle(&words(&["file", "read", &target, "--from", "-1"])).unwrap().is_err());
+        assert!(handle(&words(&["file", "read", &target, "--from", "abc"])).unwrap().is_err());
+        assert!(handle(&words(&["file", "read", &target, "--from"])).unwrap().is_err());
+
+        // Non-system commands with invalid --ms still pass through to the service.
+        assert!(handle(&words(&["wait", "Ready", "--ms", "abc"])).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trashinfo_percent_encoding_and_atomic_trash_work() {
+        assert_eq!(
+            trashinfo_percent_encode(b"/tmp/my file 100% #1?a=b\nline2.txt"),
+            "/tmp/my%20file%20100%25%20%231%3Fa%3Db%0Aline2.txt"
+        );
+        assert_eq!(trashinfo_percent_encode("café/a-b_c.d~".as_bytes()), "caf%C3%A9/a-b_c.d~");
+
+        let dir = std::env::temp_dir().join(format!("deskcrew-trash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src_dir = dir.join("src");
+        let trash_dir = dir.join("Trash");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        // Failing to trash a missing file must not leave an orphaned .trashinfo.
+        let missing = src_dir.join("does not exist.txt");
+        assert!(trash_freedesktop(&missing, &trash_dir).is_err());
+        assert_eq!(fs::read_dir(trash_dir.join("info")).unwrap().count(), 0);
+
+        // Trashing a file with spaces and '%' moves it and writes percent-encoded Path=.
+        let special = src_dir.join("hello world 50%.txt");
+        fs::write(&special, "payload").unwrap();
+        trash_freedesktop(&special, &trash_dir).unwrap();
+        assert!(!special.exists());
+        assert_eq!(fs::read_to_string(trash_dir.join("files").join("hello world 50%.txt")).unwrap(), "payload");
+        let info = fs::read_to_string(trash_dir.join("info").join("hello world 50%.txt.trashinfo")).unwrap();
+        assert!(info.starts_with("[Trash Info]\nPath="));
+        assert!(info.contains("hello%20world%2050%25.txt\nDeletionDate="));
+        assert!(!info.contains('\r'));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_device_move_handles_files_and_directories() {
+        let dir = std::env::temp_dir().join(format!("deskcrew-xdev-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tree/sub")).unwrap();
+
+        let file_from = dir.join("a.txt");
+        let file_to = dir.join("b.txt");
+        fs::write(&file_from, "alpha").unwrap();
+        move_across_devices(&file_from, &file_to).unwrap();
+        assert!(!file_from.exists());
+        assert_eq!(fs::read_to_string(&file_to).unwrap(), "alpha");
+
+        // Replacing an existing file works.
+        let file_from2 = dir.join("c.txt");
+        fs::write(&file_from2, "beta").unwrap();
+        move_across_devices(&file_from2, &file_to).unwrap();
+        assert!(!file_from2.exists());
+        assert_eq!(fs::read_to_string(&file_to).unwrap(), "beta");
+
+        // Moving a directory tree recursively works.
+        fs::write(dir.join("tree/sub/leaf.txt"), "leaf").unwrap();
+        let dir_to = dir.join("moved-tree");
+        move_across_devices(&dir.join("tree"), &dir_to).unwrap();
+        assert!(!dir.join("tree").exists());
+        assert_eq!(fs::read_to_string(dir_to.join("sub/leaf.txt")).unwrap(), "leaf");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -68,7 +68,13 @@ fn main() {
         return;
     }
     let mut words = args.clone();
-    let who = client::agent(&mut words);
+    let who = match client::agent(&mut words) {
+        Ok(who) => who,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    };
     match words.first().map(String::as_str) {
         Some("--version" | "-V") => println!("deskcrew {}", env!("CARGO_PKG_VERSION")),
         Some("setup") => std::process::exit(setup::run()),
@@ -99,25 +105,26 @@ fn main() {
 {}", service::HELP, system::HELP, trace::HELP),
         _ => {
             // Processes, files, the shell and the like need no window, so they skip the service.
-            let session = system::COMMANDS.contains(&words[0].as_str()).then(|| trace::session_of(&who, &mut words)).flatten();
-            let started = std::time::Instant::now();
-            if let Some(reply) = system::handle(&words) {
-                let (ok, text) = match &reply {
-                    Ok(text) => (true, text),
-                    Err(text) => (false, text),
-                };
-                log::record(&who, &words, ok, text);
-                if let Some(session) = &session {
-                    session.record(&who, &words, ok, text, started.elapsed(), None, None);
-                }
-                match reply {
-                    Ok(text) => println!("{text}"),
-                    Err(text) => {
-                        println!("{text}");
-                        std::process::exit(1);
+            if let Some(session) = prepare_system(&who, &mut words) {
+                let started = std::time::Instant::now();
+                if let Some(reply) = system::handle(&words) {
+                    let (ok, text) = match &reply {
+                        Ok(text) => (true, text),
+                        Err(text) => (false, text),
+                    };
+                    log::record(&who, &words, ok, text);
+                    if let Some(session) = &session {
+                        session.record(&who, &words, ok, text, started.elapsed(), None, None);
                     }
+                    match reply {
+                        Ok(text) => println!("{text}"),
+                        Err(text) => {
+                            println!("{text}");
+                            std::process::exit(1);
+                        }
+                    }
+                    return;
                 }
-                return;
             }
             #[cfg(target_os = "linux")]
             if let Some(problem) = linux::x::display_problem() {
@@ -126,5 +133,35 @@ fn main() {
             }
             std::process::exit(client::run(args))
         }
+    }
+}
+
+/// Strip `--session` before checking whether the command belongs to `system::handle`, so
+/// `deskcrew --session ID run "echo hi"` skips the desktop service just like `deskcrew run ...`.
+fn prepare_system(who: &str, words: &mut Vec<String>) -> Option<Option<trace::Session>> {
+    let mut candidate = words.clone();
+    let session = trace::session_of(who, &mut candidate);
+    if system::is_command(&candidate) {
+        *words = candidate;
+        Some(session)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_flag_before_system_command_stays_out_of_service() {
+        let mut words: Vec<String> = ["--session", "s-none", "run", "echo hi"].into_iter().map(String::from).collect();
+        assert!(prepare_system("test-agent", &mut words).is_some());
+        assert_eq!(words, vec!["run", "echo hi"]);
+        assert_eq!(system::handle(&words).unwrap().unwrap(), "hi");
+
+        let mut desktop: Vec<String> = ["--session", "s-none", "click", "Save"].into_iter().map(String::from).collect();
+        assert!(prepare_system("test-agent", &mut desktop).is_none());
+        assert_eq!(desktop, vec!["--session", "s-none", "click", "Save"]);
     }
 }

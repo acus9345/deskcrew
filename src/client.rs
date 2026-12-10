@@ -27,25 +27,25 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
 /// Who is asking, so each agent keeps its own cursor. A flag beats the environment.
-pub fn agent(args: &mut Vec<String>) -> String {
+pub fn agent(args: &mut Vec<String>) -> Result<String, String> {
     let env_name = env::var("DESKCREW_AGENT").ok();
     agent_from(args, env_name.as_deref(), || set_by_agent().or_else(launched_by).unwrap_or("your agent").into())
 }
 
-fn agent_from(args: &mut Vec<String>, env_agent: Option<&str>, fallback: impl FnOnce() -> String) -> String {
+fn agent_from(args: &mut Vec<String>, env_agent: Option<&str>, fallback: impl FnOnce() -> String) -> Result<String, String> {
     let limit = args.iter().position(|a| a == "--").unwrap_or(args.len());
     if let Some(at) = args[..limit].iter().position(|a| a == "--agent") {
         if at + 1 < limit {
             let name = args.remove(at + 1);
             args.remove(at);
-            if !name.trim().is_empty() {
-                return name.trim().to_string();
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
             }
-        } else {
-            args.remove(at);
         }
+        return Err("--agent needs a name".into());
     }
-    env_agent.map(str::trim).filter(|n| !n.is_empty()).map_or_else(fallback, str::to_string)
+    Ok(env_agent.map(str::trim).filter(|n| !n.is_empty()).map_or_else(fallback, str::to_string))
 }
 
 /// The agent named by a variable it sets in the environment.
@@ -238,7 +238,13 @@ pub fn ask(who: &str, args: &[String]) -> Result<(bool, String), String> {
 }
 
 pub fn run(mut args: Vec<String>) -> i32 {
-    let who = agent(&mut args);
+    let who = match agent(&mut args) {
+        Ok(who) => who,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
     let session = crate::trace::session_of(&who, &mut args);
     let before = session.as_ref().and_then(|s| s.picture(&who, &args, "before"));
     let started = Instant::now();
@@ -286,24 +292,28 @@ mod tests {
     #[test]
     fn agent_flag_and_env_fallbacks_handle_blank_values() {
         let mut args = vec!["status".into(), "--agent".into(), " Alice ".into()];
-        assert_eq!(agent_from(&mut args, Some("Bob"), || "Fallback".into()), "Alice");
+        assert_eq!(agent_from(&mut args, Some("Bob"), || "Fallback".into()).unwrap(), "Alice");
         assert_eq!(args, vec!["status"]);
 
+        let mut env_blank = vec!["status".into()];
+        assert_eq!(agent_from(&mut env_blank, Some("   "), || "Fallback".into()).unwrap(), "Fallback");
+        assert_eq!(env_blank, vec!["status"]);
+
+        let mut bare = vec!["--agent".into()];
+        assert!(agent_from(&mut bare, Some("Bob"), || "Fallback".into()).is_err());
+
         let mut trailing = vec!["status".into(), "--agent".into()];
-        assert_eq!(agent_from(&mut trailing, Some("   "), || "Fallback".into()), "Fallback");
-        assert_eq!(trailing, vec!["status"]);
+        assert!(agent_from(&mut trailing, Some("   "), || "Fallback".into()).is_err());
 
         let mut before_sep = vec!["click".into(), "e1".into(), "--agent".into(), "--".into(), "literal".into()];
-        assert_eq!(agent_from(&mut before_sep, Some("Bob"), || "Fallback".into()), "Bob");
-        assert_eq!(before_sep, vec!["click", "e1", "--", "literal"]);
+        assert!(agent_from(&mut before_sep, Some("Bob"), || "Fallback".into()).is_err());
 
         let mut after_sep = vec!["type".into(), "e1".into(), "--".into(), "--agent".into(), "foo".into()];
-        assert_eq!(agent_from(&mut after_sep, None, || "Fallback".into()), "Fallback");
+        assert_eq!(agent_from(&mut after_sep, None, || "Fallback".into()).unwrap(), "Fallback");
         assert_eq!(after_sep, vec!["type", "e1", "--", "--agent", "foo"]);
 
         let mut blank_flag = vec!["--agent".into(), "  ".into(), "see".into()];
-        assert_eq!(agent_from(&mut blank_flag, Some("Bob"), || "Fallback".into()), "Bob");
-        assert_eq!(blank_flag, vec!["see"]);
+        assert!(agent_from(&mut blank_flag, Some("Bob"), || "Fallback".into()).is_err());
     }
 
     #[test]
