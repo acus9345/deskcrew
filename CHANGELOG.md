@@ -6,6 +6,13 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.36] - 2026-12-10
+
+- **Security:** `fetch` on Linux and macOS no longer runs a shell, so a URL containing a quote can't run commands. `notify`, `settings`, the registry and `setup` also pass text as arguments instead of through a shell, so quotes are kept and text starting with `-` can't be read as an option.
+- **Privacy:** the log and session traces now hide the text of `file append`, file text that starts with dashes, typed or set text that contains `;` inside quotes, and typed text before flags like `--paste`. Error replies no longer repeat a rejected value that may be a secret.
+- **Stricter input:** an empty target (`click ""`, `wait ""`, `launch ""`), an unknown `is` state, an unknown flag, an empty `do` script, a bad `--ms` or `--from` value, and `--agent` without a name are now errors instead of doing something unexpected. Steps are checked before any of them runs. Text that starts with a dash is typed as written when quoted or placed after `--`.
+- **Fixed:** `file trash` and `file move` work across drives and partitions, and a failed trash no longer leaves a stray entry in the Linux trash. `--` now ends flag parsing in system commands, and `--session` works before a system command. `setup` no longer breaks the last line of a shell profile that doesn't end in a newline.
+
 ## [0.1.35] - 2026-12-09
 
 - **Prebuilt downloads:** each GitHub release now carries ready-to-run binaries for Windows x64, macOS (Apple silicon and Intel) and Linux x64, plus one-line shell and PowerShell installers, so you no longer need Rust to install deskcrew.

@@ -260,7 +260,8 @@ mod tests {
         assert_eq!(hidden(&words(&["set", "e3", "-p", "-w", "Login"])), "set e3 <2 characters> -w Login");
         assert_eq!(hidden(&words(&["clip", "set", "--clip-secret"])), "clip set <13 characters>");
 
-        let pem = hidden(&words(&["file", "write", "/tmp/a.txt", "-----BEGIN PRIVATE KEY----- abc"]));
+        let pem_line = format!("{0}BEGIN PRIVATE KEY{0} abc", "-----");
+        let pem = hidden(&words(&["file", "write", "/tmp/a.txt", &pem_line]));
         assert_eq!(pem, "file write /tmp/a.txt <31 characters>");
         assert!(!pem.contains("PRIVATE KEY"));
 
