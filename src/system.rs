@@ -775,15 +775,10 @@ fn macos_notify_command(title: &str, message: &str) -> Command {
     let mut command = Command::new("/usr/bin/osascript");
     command.args([
         "-e",
-        "on run argv",
-        "-e",
-        "display notification (item 2 of argv) with title (item 1 of argv)",
-        "-e",
-        "end run",
-        "--",
-        title,
-        message,
+        "display notification (system attribute \"DESKCREW_NOTIFY_MESSAGE\") with title (system attribute \"DESKCREW_NOTIFY_TITLE\")",
     ]);
+    command.env("DESKCREW_NOTIFY_TITLE", title);
+    command.env("DESKCREW_NOTIFY_MESSAGE", message);
     command
 }
 
@@ -805,16 +800,43 @@ fn notify(title: &str, message: &str) -> Result<String, String> {
     if code == Some(0) { Ok("shown".into()) } else { Err(format!("the notification was refused: {}", crate::lines::clip(text.trim(), 200))) }
 }
 
+fn clean_settings_page(page: Option<&str>) -> String {
+    let filtered: String = page.unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    filtered.trim_start_matches('-').to_string()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_settings_command(page: Option<&str>) -> (Command, String) {
+    let page = clean_settings_page(page);
+    let mut command = Command::new("gnome-control-center");
+    if !page.is_empty() {
+        command.arg(&page);
+    }
+    let link = if page.is_empty() { "gnome-control-center".to_string() } else { page };
+    (command, link)
+}
+
 /// A page of system settings, by its own name such as `display`, `bluetooth` or `sound`.
 fn settings(page: Option<&str>) -> Result<String, String> {
-    let page: String = page.unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
     #[cfg(windows)]
-    let (program, link) = ("explorer.exe", format!("ms-settings:{page}"));
+    let (mut command, link) = {
+        let page = clean_settings_page(page);
+        let link = format!("ms-settings:{page}");
+        let mut command = Command::new("explorer.exe");
+        command.arg(&link);
+        (command, link)
+    };
     #[cfg(target_os = "macos")]
-    let (program, link) = ("/usr/bin/open", if page.is_empty() { "x-apple.systempreferences:".to_string() } else { format!("x-apple.systempreferences:com.apple.{page}") });
+    let (mut command, link) = {
+        let page = clean_settings_page(page);
+        let link = if page.is_empty() { "x-apple.systempreferences:".to_string() } else { format!("x-apple.systempreferences:com.apple.{page}") };
+        let mut command = Command::new("/usr/bin/open");
+        command.arg(&link);
+        (command, link)
+    };
     #[cfg(target_os = "linux")]
-    let (program, link) = ("gnome-control-center", page.clone());
-    Command::new(program).arg(&link).spawn().map_err(|e| format!("could not open {link}: {e}"))?;
+    let (mut command, link) = linux_settings_command(page);
+    command.spawn().map_err(|e| format!("could not open {link}: {e}"))?;
     Ok(format!("opened {link}: it takes the front, so work in it with see and click, then close it"))
 }
 
@@ -976,8 +998,17 @@ mod tests {
         let mac = macos_notify_command(title, message);
         assert_eq!(mac.get_program(), "/usr/bin/osascript");
         let mac_args: Vec<String> = mac.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(mac_args.get(mac_args.len() - 3..), Some(&["--".to_string(), title.to_string(), message.to_string()][..]));
-        assert!(mac_args[..mac_args.len() - 3].iter().all(|a| !a.contains(title) && !a.contains(message)));
+        assert_eq!(
+            mac_args,
+            vec![
+                "-e",
+                "display notification (system attribute \"DESKCREW_NOTIFY_MESSAGE\") with title (system attribute \"DESKCREW_NOTIFY_TITLE\")",
+            ]
+        );
+        assert!(mac_args.iter().all(|a| !a.contains(title) && !a.contains(message)));
+        let mac_envs: Vec<(String, Option<String>)> = mac.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+        assert!(mac_envs.contains(&("DESKCREW_NOTIFY_TITLE".into(), Some(title.into()))));
+        assert!(mac_envs.contains(&("DESKCREW_NOTIFY_MESSAGE".into(), Some(message.into()))));
 
         let win = windows_notify_command(title, message);
         let win_args: Vec<String> = win.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -985,6 +1016,25 @@ mod tests {
         let envs: Vec<(String, Option<String>)> = win.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
         assert!(envs.contains(&("DESKCREW_NOTIFY_TITLE".into(), Some(title.into()))));
         assert!(envs.contains(&("DESKCREW_NOTIFY_MESSAGE".into(), Some(message.into()))));
+    }
+
+    #[test]
+    fn linux_settings_command_strips_leading_dashes() {
+        assert_eq!(clean_settings_page(Some("universal-access")), "universal-access");
+        assert_eq!(clean_settings_page(Some("--help")), "help");
+        assert_eq!(clean_settings_page(Some(";--verbose")), "verbose");
+        assert_eq!(clean_settings_page(Some("---")), "");
+
+        let (cmd, link) = linux_settings_command(Some("--version"));
+        assert_eq!(cmd.get_program(), "gnome-control-center");
+        assert_eq!(link, "version");
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, vec!["version"]);
+        assert!(args.iter().all(|a| !a.starts_with('-')));
+
+        let (empty_cmd, empty_link) = linux_settings_command(Some("---"));
+        assert_eq!(empty_link, "gnome-control-center");
+        assert_eq!(empty_cmd.get_args().count(), 0);
     }
 
     #[test]

@@ -111,9 +111,20 @@ pub fn hidden(words: &[String]) -> String {
     hidden_words(words, true)
 }
 
+const FLAGS_WITH_VALUES: &[&str] = &[
+    "-w", "--window", "--agent", "--session", "--with", "--button", "--hold", "--ms", "--timeout", "--expect", "--risk", "--region", "--edge", "--from", "--find", "--out",
+];
+
+const BOOL_FLAGS: &[&str] = &[
+    "--real", "--mouse", "--fast", "--force", "-f", "--full", "-a", "--all", "--right", "--double", "--triple", "--middle", "--back", "--forward", "--paste", "--dry", "--marks", "--rulers",
+    "--gone", "--changed", "--screen", "--front", "--cdp", "--smooth", "--fill", "--close", "--raw", "--shots",
+];
+
+const SYSTEM_FLAGS_WITH_VALUES: &[&str] = &["--agent", "--session", "--ms", "--from"];
+const SYSTEM_BOOL_FLAGS: &[&str] = &["--force", "--raw"];
+
 fn hidden_words(words: &[String], expand_do: bool) -> String {
-    let flags_with_values = ["-w", "--window", "--agent", "--session", "--with", "--button", "--hold", "--ms", "--expect", "--risk", "--region", "--edge", "--from", "--find"];
-    // Positions of the words that are not flags or flag values.
+    // Positions of the words that are not known flags or their values.
     let mut plain = Vec::new();
     let mut skip = false;
     let mut literal = false;
@@ -130,20 +141,28 @@ fn hidden_words(words: &[String], expand_do: bool) -> String {
             literal = true;
             continue;
         }
-        if flags_with_values.contains(&word.as_str()) {
+        let is_file = plain.first().is_some_and(|&i| words[i] == "file");
+        let (valued, bools) = if is_file {
+            (SYSTEM_FLAGS_WITH_VALUES, SYSTEM_BOOL_FLAGS)
+        } else {
+            (FLAGS_WITH_VALUES, BOOL_FLAGS)
+        };
+        if valued.contains(&word.as_str()) {
             skip = true;
             continue;
         }
-        if !word.starts_with("--") && !(word.starts_with('-') && word.len() == 2) {
-            plain.push(at);
+        if bools.contains(&word.as_str()) {
+            continue;
         }
+        plain.push(at);
     }
     let command = plain.first().map(|&at| words[at].as_str()).unwrap_or("");
     let secret: Vec<usize> = match command {
-        // The text is the last plain word: type [control] "text", set control "value".
-        "type" | "set" if plain.len() >= 2 => vec![*plain.last().unwrap()],
-        "clip" if plain.get(1).is_some_and(|&at| words[at] == "set") => plain.get(2).copied().into_iter().collect(),
-        "file" if plain.get(1).is_some_and(|&at| matches!(words[at].as_str(), "write" | "append")) => plain.get(3).copied().into_iter().collect(),
+        // The text is the value after any target: type [control] "text", set control "value".
+        "type" | "set" | "fill" if plain.len() >= 3 => plain[2..].to_vec(),
+        "type" | "set" | "fill" if plain.len() == 2 => vec![plain[1]],
+        "clip" if plain.get(1).is_some_and(|&at| words[at] == "set") => plain.get(2..).unwrap_or(&[]).to_vec(),
+        "file" if plain.get(1).is_some_and(|&at| matches!(words[at].as_str(), "write" | "append")) => plain.get(3..).unwrap_or(&[]).to_vec(),
         _ => Vec::new(),
     };
     words
@@ -225,6 +244,33 @@ mod tests {
         let target_paste = hidden(&words(&["do", "type e3 'SECRET' --paste"]));
         assert_eq!(target_paste, "do \"type e3 <6 characters> --paste\"");
         assert!(!target_paste.contains("SECRET"));
+    }
+
+    #[test]
+    fn dash_prefixed_secrets_and_file_content_are_redacted() {
+        let do_dashed = hidden(&words(&["do", "type e3 '--hunter3'"]));
+        assert_eq!(do_dashed, "do \"type e3 <9 characters>\"");
+        assert!(!do_dashed.contains("hunter3"));
+
+        let do_short = hidden(&words(&["do", "type e3 '-x' --paste; set Password '--secret' --real; fill Token '--tok' --ms 500 --expect Done"]));
+        assert_eq!(do_short, "do \"type e3 <2 characters> --paste; set Password <8 characters> --real; fill Token <5 characters> --ms 500 --expect Done\"");
+        assert!(!do_short.contains("-x") && !do_short.contains("--secret") && !do_short.contains("--tok"));
+
+        assert_eq!(hidden(&words(&["type", "e3", "--hunter3"])), "type e3 <9 characters>");
+        assert_eq!(hidden(&words(&["set", "e3", "-p", "-w", "Login"])), "set e3 <2 characters> -w Login");
+        assert_eq!(hidden(&words(&["clip", "set", "--clip-secret"])), "clip set <13 characters>");
+
+        let pem = hidden(&words(&["file", "write", "/tmp/a.txt", "-----BEGIN PRIVATE KEY----- abc"]));
+        assert_eq!(pem, "file write /tmp/a.txt <31 characters>");
+        assert!(!pem.contains("PRIVATE KEY"));
+
+        let dashed_append = hidden(&words(&["file", "append", "/tmp/a.txt", "--more-secret"]));
+        assert_eq!(dashed_append, "file append /tmp/a.txt <13 characters>");
+        assert!(!dashed_append.contains("more-secret"));
+
+        assert_eq!(hidden(&words(&["file", "write", "--force", "/tmp/a.txt", "--more-secret"])), "file write --force /tmp/a.txt <13 characters>");
+        assert_eq!(hidden(&words(&["file", "write", "/tmp/a.txt", "--paste"])), "file write /tmp/a.txt <7 characters>");
+        assert_eq!(hidden(&words(&["file", "write", "/tmp/a.txt", "--", "--force"])), "file write /tmp/a.txt -- <7 characters>");
     }
 
     #[test]
