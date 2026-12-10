@@ -174,25 +174,44 @@ fn install_folder(home: &Path) -> (PathBuf, bool) {
 
 /// The shell that a Mac opens reads ~/.zprofile, and a Linux login shell ~/.profile, so the
 /// folder goes there.
+#[cfg_attr(windows, allow(dead_code))]
+fn with_profile_path(current: &str, folder: &Path) -> String {
+    let entry = format!("export PATH=\"{}:$PATH\"", folder.display());
+    if current.lines().any(|line| line == entry) {
+        return current.to_string();
+    }
+    let mut out = current.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&entry);
+    out.push('\n');
+    out
+}
+
 #[cfg(not(windows))]
 fn add_to_user_path(folder: &Path) -> Result<(), String> {
     let home = env::var_os(HOME).map(PathBuf::from).ok_or("no home folder found")?;
     let profile = home.join(if cfg!(target_os = "macos") { ".zprofile" } else { ".profile" });
-    let line = format!("export PATH=\"{}:$PATH\"\n", folder.display());
     let current = fs::read_to_string(&profile).unwrap_or_default();
-    if current.contains(&line) {
+    let updated = with_profile_path(&current, folder);
+    if updated == current {
         return Ok(());
     }
-    fs::write(&profile, current + &line).map_err(|e| format!("could not add it to your PATH: {e}"))
+    fs::write(&profile, updated).map_err(|e| format!("could not add it to your PATH: {e}"))
 }
 
 #[cfg(windows)]
 fn add_to_user_path(folder: &Path) -> Result<(), String> {
-    let script = format!(
-        "$f = '{}'; $p = [Environment]::GetEnvironmentVariable('Path', 'User'); if (($p -split ';') -notcontains $f) {{ [Environment]::SetEnvironmentVariable('Path', ($p.TrimEnd(';') + ';' + $f), 'User') }}",
-        folder.display()
-    );
-    let done = Command::new("powershell.exe").args(["-NoProfile", "-Command", &script]).status().map_err(|e| e.to_string())?;
+    let done = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "$f = $env:DESKCREW_PATH_DIR; $p = [Environment]::GetEnvironmentVariable('Path', 'User'); if (($p -split ';') -notcontains $f) { $next = if ([string]::IsNullOrEmpty($p)) { $f } else { $p.TrimEnd(';') + ';' + $f }; [Environment]::SetEnvironmentVariable('Path', $next, 'User') }",
+        ])
+        .env("DESKCREW_PATH_DIR", folder)
+        .status()
+        .map_err(|e| e.to_string())?;
     if done.success() { Ok(()) } else { Err("could not add it to your PATH".into()) }
 }
 
@@ -398,5 +417,17 @@ mod tests {
         replace_program(&source, &target).unwrap();
         assert!(!aside.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_path_inserts_leading_newline_when_missing() {
+        let folder = Path::new("/home/ada/.local/bin");
+        let expected_entry = format!("export PATH=\"{}:$PATH\"", folder.display());
+        assert_eq!(with_profile_path("", folder), format!("{expected_entry}\n"));
+        assert_eq!(with_profile_path("export FOO=1\n", folder), format!("export FOO=1\n{expected_entry}\n"));
+        assert_eq!(with_profile_path("export FOO=1", folder), format!("export FOO=1\n{expected_entry}\n"));
+        assert_eq!(with_profile_path(&expected_entry, folder), expected_entry);
+        let already = format!("export FOO=1\n{expected_entry}\n");
+        assert_eq!(with_profile_path(&already, folder), already);
     }
 }

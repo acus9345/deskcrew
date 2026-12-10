@@ -276,9 +276,41 @@ struct Step {
     words: Vec<String>,
 }
 
+fn parse_do(script: &str) -> Result<Vec<Step>, String> {
+    let steps: Vec<Step> = lines::parse_do_tokens(script)?
+        .into_iter()
+        .map(|raw| {
+            let (flags, words) = parse_tokens(&raw);
+            Step { flags, words }
+        })
+        .collect();
+    for step in &steps {
+        if let Some(error) = &step.flags.flag_error {
+            return Err(error.clone());
+        }
+        if step.words.is_empty() {
+            return Err("empty step in do".into());
+        }
+        lines::validate_step_targets(&step.words)?;
+    }
+    Ok(steps)
+}
+
 fn take_text(dst: &mut Option<String>, next: Option<String>, flag: &str, err: &mut Option<String>) {
     match next {
         Some(value) => *dst = Some(value),
+        None => {
+            err.get_or_insert_with(|| format!("{flag} needs a value"));
+        }
+    }
+}
+
+fn take_nonempty_text(dst: &mut Option<String>, next: Option<String>, flag: &str, err: &mut Option<String>) {
+    match next {
+        Some(value) if !value.trim().is_empty() => *dst = Some(value),
+        Some(_) => {
+            err.get_or_insert_with(|| format!("{flag} cannot be empty"));
+        }
         None => {
             err.get_or_insert_with(|| format!("{flag} needs a value"));
         }
@@ -294,22 +326,33 @@ fn take_num<T: std::str::FromStr>(next: Option<String>, flag: &str, hint: &str, 
 }
 
 fn parse(words: &[String]) -> (Flags, Vec<String>) {
+    let tokens: Vec<lines::Token> = words.iter().map(|w| lines::Token { text: w.clone(), quoted: false }).collect();
+    parse_tokens(&tokens)
+}
+
+fn parse_tokens(tokens: &[lines::Token]) -> (Flags, Vec<String>) {
     let mut flags = Flags::default();
     let mut rest = Vec::new();
     let mut at = 0;
-    while at < words.len() {
-        let word = &words[at];
+    while at < tokens.len() {
+        let token = &tokens[at];
+        let word = &token.text;
+        if token.quoted {
+            rest.push(word.clone());
+            at += 1;
+            continue;
+        }
         if word == "--" {
-            rest.extend(words[at + 1..].iter().cloned());
+            rest.extend(tokens[at + 1..].iter().map(|t| t.text.clone()));
             break;
         }
-        let next = words.get(at + 1).cloned();
+        let next = tokens.get(at + 1).map(|t| t.text.clone());
         let mut took = true;
         match word.as_str() {
-            "-w" | "--window" => take_text(&mut flags.window, next, word, &mut flags.flag_error),
+            "-w" | "--window" => take_nonempty_text(&mut flags.window, next, word, &mut flags.flag_error),
             "--find" => take_text(&mut flags.find, next, word, &mut flags.flag_error),
             "--region" => take_text(&mut flags.region, next, word, &mut flags.flag_error),
-            "--expect" => take_text(&mut flags.expect, next, word, &mut flags.flag_error),
+            "--expect" => take_nonempty_text(&mut flags.expect, next, word, &mut flags.flag_error),
             "--with" => take_text(&mut flags.with, next, word, &mut flags.flag_error),
             "--button" => match next.as_deref().and_then(input::Button::named) {
                 Some(button @ (input::Button::Left | input::Button::Right | input::Button::Middle)) => flags.button = Some(Ok(button)),
@@ -359,6 +402,11 @@ fn parse(words: &[String]) -> (Flags, Vec<String>) {
             "--rulers" => flags.rulers = true,
             "--changed" => flags.changed = true,
             "--screen" => flags.screen = true,
+            _ if lines::is_flag_like(word)
+                && !(rest.first().map(String::as_str) == Some("launch") && rest.get(1).is_some_and(|a| !a.trim().is_empty())) =>
+            {
+                flags.flag_error.get_or_insert_with(|| lines::unknown_flag_error(&rest, word));
+            }
             _ => rest.push(word.clone()),
         }
         at += 1;
@@ -515,6 +563,7 @@ impl Service {
             }
             return Ok(tracked);
         };
+        lines::require_window(spec)?;
         if let Some(id) = spec.strip_prefix('w').and_then(|n| n.parse::<u32>().ok()) {
             let tracked = self.by_id(id).ok_or(format!("no window w{id}: run deskcrew windows"))?;
             if apps::find(tracked.window).is_none() {
@@ -621,6 +670,7 @@ impl Service {
     }
 
     fn resolve_for(&self, word: &str, who: &str, tracked: &Tracked, view: &mut View, fits: impl Fn(&Node) -> bool) -> Result<Target, String> {
+        lines::require_target(word)?;
         if let Some((x, y)) = is_point(word) {
             let frames = self.shot_frames(who, tracked).ok_or("x,y are points in a shot: take one first")?;
             let (sx, sy) = frames.to_screen(x, y);
@@ -977,6 +1027,9 @@ impl Service {
 
     /// Pick an entry: from a pop-up button's menu, by typing into a combo box, or in a list.
     fn select(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, word: &str, item: &str) -> Reply {
+        if item.trim().is_empty() {
+            return Err("select item cannot be empty".into());
+        }
         let (id, rect, element) = self.control(word, who, tracked, view)?;
         let (x, y) = centre(rect);
         self.cursor_on(who, flags, tracked, x, y);
@@ -1452,6 +1505,7 @@ impl Service {
     }
 
     fn wait(&self, flags: &Flags, tracked: &Tracked, view: &mut View, text: &str, allow_ms: bool) -> Reply {
+        lines::require_wait_text(text)?;
         if allow_ms && !flags.gone && let Ok(ms) = text.parse::<u64>() {
             let limit = Duration::from_millis(ms.min(WAIT_MOST_MS));
             let started = Instant::now();
@@ -1610,6 +1664,12 @@ impl Service {
 
     /// Run steps against one window, then report the result as a single set of changes.
     fn act(&self, who: &str, flags: &Flags, steps: &[Step]) -> Reply {
+        if steps.is_empty() {
+            return Err("do needs at least one step".into());
+        }
+        for step in steps {
+            lines::validate_step_targets(&step.words)?;
+        }
         if STOP.load(Ordering::Relaxed) {
             return Err(STOPPED.into());
         }
@@ -1959,7 +2019,7 @@ impl Service {
         if STOP.load(Ordering::Relaxed) {
             return Err(STOPPED.into());
         }
-        let app = words.first().ok_or("launch needs an app")?;
+        let app = lines::require_app(words.first().ok_or("launch needs an app")?)?;
         let raw_args = words[1..].join(" ");
         let mut launch_args: Vec<String> = words[1..].to_vec();
         let cdp_port = if flags.cdp {
@@ -2002,15 +2062,14 @@ impl Service {
 
     fn is(&self, who: &str, flags: &Flags, words: &[String]) -> Reply {
         let [word, state] = words else { return Err("is e3 on|off|open|closed|selected|enabled|disabled".into()) };
+        lines::require_target(word)?;
+        let state = lines::parse_state(state)?;
         let tracked = self.pick(who, flags.window.as_deref())?;
         let mut view = tracked.view.lock().unwrap();
         self.read(&tracked, &mut view, false)?;
         let Target::Control(id) = self.resolve(word, who, &tracked, &mut view)? else { return Err("is needs a control".into()) };
         let states = &view.nodes.get(&id).ok_or(format!("e{id} is gone: see"))?.parts.states;
-        let yes = match state.as_str() {
-            "enabled" => !states.contains(&"disabled"),
-            other => states.contains(&other),
-        };
+        let yes = lines::check_state(states, state)?;
         Ok(if yes { "yes" } else { "no" }.into())
     }
 
@@ -2237,13 +2296,7 @@ impl Service {
             }
             "do" => {
                 let script = args.join(" ");
-                let steps: Vec<Step> = lines::split_steps(&script)
-                    .into_iter()
-                    .map(|raw| {
-                        let (flags, words) = parse(&raw);
-                        Step { flags, words }
-                    })
-                    .collect();
+                let steps = parse_do(&script)?;
                 if flags.dry {
                     if let Some((label, target)) = self.cdp_target(who, flags.window.as_deref())? {
                         let cdp_steps: Result<Vec<cdp::ActionStep>, String> = steps
@@ -2302,6 +2355,9 @@ impl Service {
                 self.act(who, &flags, &steps)
             }
             "click" if args.len() > 1 => {
+                for word in args {
+                    lines::require_target(word)?;
+                }
                 let steps = with_expect(args.iter().map(|word| Step { flags: Flags::default(), words: vec!["click".to_string(), word.clone()] }).collect());
                 if !flags.real && let Some((_, target)) = self.cdp_target(who, flags.window.as_deref())? {
                     if STOP.load(Ordering::Relaxed) {
@@ -2634,5 +2690,103 @@ mod tests {
             choose_type_fallback(true, "hello", "hello", "hello!", false, true),
             TypeFallback::InsertSelectedText
         );
+    }
+
+    #[test]
+    fn parse_rejects_unknown_flags_and_empty_window_or_expect() {
+        let (flags, _) = parse(&["click".into(), "e3".into(), "--bogus-flag".into()]);
+        assert!(flags.flag_error.as_deref().is_some_and(|e| e.contains("--bogus-flag")));
+
+        let (flags, _) = parse(&["--bogus-flag".into(), "click".into(), "e3".into()]);
+        assert!(flags.flag_error.as_deref().is_some_and(|e| e.contains("--bogus-flag")));
+
+        let (flags, _) = parse(&["hover".into(), "e3".into(), "-z".into()]);
+        assert!(flags.flag_error.as_deref().is_some_and(|e| e.contains("-z")));
+
+        let (flags, _) = parse(&["launch".into(), "--bogus-flag".into()]);
+        assert!(flags.flag_error.as_deref().is_some_and(|e| e.contains("--bogus-flag")));
+        let (flags, _) = parse(&["launch".into(), "".into(), "--bogus-flag".into()]);
+        assert!(flags.flag_error.as_deref().is_some_and(|e| e.contains("--bogus-flag")));
+        assert!(lines::require_app("").is_err());
+        assert!(lines::require_app("   ").is_err());
+
+        let (flags, rest) = parse(&["launch".into(), "Google Chrome".into(), "--remote-debugging-port=9222".into(), "--cdp".into()]);
+        assert!(flags.flag_error.is_none());
+        assert!(flags.cdp);
+        assert_eq!(rest, vec!["launch", "Google Chrome", "--remote-debugging-port=9222"]);
+
+        let (flags, rest) = parse(&["place".into(), "-1920,0,800,600".into()]);
+        assert!(flags.flag_error.is_none());
+        assert_eq!(rest, vec!["place", "-1920,0,800,600"]);
+
+        let (flags, rest) = parse(&["type".into(), "e3".into(), "--".into(), "-foo".into()]);
+        assert!(flags.flag_error.is_none());
+        assert_eq!(rest, vec!["type", "e3", "-foo"]);
+
+        let (flags, rest) = parse(&["set".into(), "e3".into(), "--".into(), "--x".into()]);
+        assert!(flags.flag_error.is_none());
+        assert_eq!(rest, vec!["set", "e3", "--x"]);
+
+        for text in ["-foo bar", "--- divider", "-- sql comment"] {
+            let (flags, rest) = parse(&["type".into(), text.into()]);
+            assert!(flags.flag_error.is_none(), "unexpected error for {text:?}: {:?}", flags.flag_error);
+            assert_eq!(rest, vec!["type", text]);
+        }
+
+        let (flags, rest) = parse(&["scroll".into(), "e3".into(), "down".into(), "-3".into()]);
+        assert!(flags.flag_error.is_none());
+        assert_eq!(rest, vec!["scroll", "e3", "down", "-3"]);
+        let (flags, rest) = parse(&["key".into(), "ctrl+-".into()]);
+        assert!(flags.flag_error.is_none());
+        assert_eq!(rest, vec!["key", "ctrl+-"]);
+
+        let (flags, _) = parse(&["type".into(), "e3".into(), "-Hunter2pass".into()]);
+        let err = flags.flag_error.as_deref().unwrap();
+        assert!(!err.contains("Hunter2pass"), "{err}");
+        assert!(err.contains("--"), "{err}");
+
+        let (flags, _) = parse(&["set".into(), "Password".into(), "--Secret99".into()]);
+        let err = flags.flag_error.as_deref().unwrap();
+        assert!(!err.contains("Secret99"), "{err}");
+        assert!(err.contains("--"), "{err}");
+
+        let (flags, _) = parse(&["-w".into(), "".into(), "click".into(), "e3".into()]);
+        assert!(flags.flag_error.as_deref().is_some_and(|e| e.contains("-w")));
+        let (flags, _) = parse(&["click".into(), "e3".into(), "--expect".into(), "".into()]);
+        assert!(flags.flag_error.as_deref().is_some_and(|e| e.contains("--expect")));
+    }
+
+    #[test]
+    fn do_step_parsing_rejects_empty_and_unknown_step_flags() {
+        assert!(parse_do("").is_err());
+        assert!(parse_do(";;;").is_err());
+        assert!(parse_do(" ; \n ; ").is_err());
+        assert!(parse_do("--real").is_err());
+        let err = parse_do("click e3; click e4 --bogus-flag").err().unwrap();
+        assert!(err.contains("--bogus-flag") && err.contains("--"), "{err}");
+        let err = parse_do("click e3; click e4 --expect ''").err().unwrap();
+        assert!(err.contains("--expect"), "{err}");
+
+        let quoted = parse_do("type '-foo bar'; type '--- divider'; type '-- sql comment'; type e3 '-Hunter2pass'; set e3 '--real'; set e3 ''").unwrap();
+        assert_eq!(quoted.len(), 6);
+        assert_eq!(quoted[0].words, vec!["type", "-foo bar"]);
+        assert_eq!(quoted[3].words, vec!["type", "e3", "-Hunter2pass"]);
+        assert_eq!(quoted[4].words, vec!["set", "e3", "--real"]);
+        assert!(!quoted[4].flags.real);
+        assert_eq!(quoted[5].words, vec!["set", "e3", ""]);
+
+        let secret_err = parse_do("click e3; type e4 -Hunter2pass").err().unwrap();
+        assert!(!secret_err.contains("Hunter2pass"), "{secret_err}");
+        assert!(secret_err.contains("--"), "{secret_err}");
+
+        assert!(parse_do("click e3; click ''").is_err());
+        assert!(parse_do("click e3; set '' 'Ada'").is_err());
+        assert!(parse_do("click e3; type '' 'hello'").is_err());
+        assert!(parse_do("click e3; wait ''").is_err());
+
+        let steps = parse_do("click e3; wait Ready").unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].words, vec!["click", "e3"]);
+        assert_eq!(steps[1].words, vec!["wait", "Ready"]);
     }
 }

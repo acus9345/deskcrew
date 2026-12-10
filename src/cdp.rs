@@ -2143,6 +2143,7 @@ impl CdpHub {
     }
 
     fn resolve_control(page: &mut PageState, ws_url: &str, word: &str) -> Result<u32, String> {
+        lines::require_target(word)?;
         if let Some(id) = word.strip_prefix('e').and_then(|n| n.parse::<u32>().ok()) {
             if !page.nodes.contains_key(&id) {
                 page.read_dom(ws_url, false)?;
@@ -2359,21 +2360,18 @@ impl CdpHub {
     }
 
     pub fn is_state(&self, target: &TargetInfo, word: &str, wanted: &str) -> Result<String, String> {
+        lines::require_target(word)?;
+        let canonical = lines::parse_state(wanted)?;
         let handle = self.page_handle(&target.ws_url);
         let mut page = handle.lock().unwrap();
         let id = Self::resolve_control(&mut page, &target.ws_url, word)?;
         page.read_dom(&target.ws_url, false)?;
         let node = page.nodes.get(&id).ok_or_else(|| format!("e{id} is gone: see"))?;
         let states = &node.parts.states;
-        let matches = match wanted.to_ascii_lowercase().as_str() {
-            "on" => states.contains(&"on"),
-            "off" => states.contains(&"off"),
-            "open" => states.contains(&"open"),
-            "closed" => states.contains(&"closed"),
-            "selected" => states.contains(&"selected"),
+        let matches = match canonical {
             "enabled" => !node.disabled && !states.contains(&"disabled"),
             "disabled" => node.disabled || states.contains(&"disabled"),
-            other => return Err(format!("unknown state '{other}': use on|off|open|closed|selected|enabled|disabled")),
+            other => states.contains(&other),
         };
         Ok(if matches { "yes" } else { "no" }.into())
     }
@@ -2520,6 +2518,12 @@ impl CdpHub {
     }
 
     pub fn run_steps(&self, who: &str, target: &TargetInfo, outer: &ActionFlags, steps: &[ActionStep], stop: &AtomicBool) -> Result<String, String> {
+        if steps.is_empty() {
+            return Err("do needs at least one step".into());
+        }
+        for step in steps {
+            lines::validate_step_targets(&step.words)?;
+        }
         check_stop(stop)?;
         let handle = self.page_handle(&target.ws_url);
         let mut page = handle.lock().unwrap();
@@ -2841,6 +2845,9 @@ fn self_step(page: &mut PageState, who: &str, ws_url: &str, verb: &str, flags: &
         }
         "select" => {
             let [word, item] = args else { return Err("select e3 \"Item\"".into()) };
+            if item.trim().is_empty() {
+                return Err("select item cannot be empty".into());
+            }
             let id = CdpHub::resolve_control(page, ws_url, word)?;
             if page.nodes[&id].disabled {
                 return Err("that control is disabled".into());
@@ -3046,6 +3053,7 @@ fn self_step(page: &mut PageState, who: &str, ws_url: &str, verb: &str, flags: &
         }
         "wait" | "expect" => {
             let wanted = args.first().ok_or("wait needs text or milliseconds")?;
+            lines::require_wait_text(wanted)?;
             let gone = verb == "wait" && flags.gone;
             if verb == "wait" && !gone
                 && let Ok(ms) = wanted.parse::<u64>()
@@ -3430,6 +3438,22 @@ mod tests {
         assert!(tbl.contains("2 rows, 2 columns") && tbl.contains("Tea\t3"), "{tbl}");
 
         let stop = AtomicBool::new(false);
+        // An empty target in a later step must fail upfront before earlier steps execute.
+        let batch_err = hub
+            .run_steps(
+                "tester",
+                &target,
+                &ActionFlags::default(),
+                &[
+                    ActionStep { flags: ActionFlags::default(), words: vec!["click".into(), "Submit".into()] },
+                    ActionStep { flags: ActionFlags::default(), words: vec!["click".into(), "".into()] },
+                ],
+                &stop,
+            )
+            .unwrap_err();
+        assert!(batch_err.contains("target cannot be empty"), "{batch_err}");
+        assert_eq!(hub.is_state(&target, "e1", "selected").unwrap(), "no");
+
         let click_out = hub
             .run_steps(
                 "tester",
@@ -3442,6 +3466,30 @@ mod tests {
         assert!(click_out.contains("~ e1 button \"Submit\" [selected]"), "{click_out}");
         assert_eq!(hub.is_state(&target, "e1", "selected").unwrap(), "yes");
         assert_eq!(hub.is_state(&target, "e1", "disabled").unwrap(), "no");
+        let bogus_state = hub.is_state(&target, "e1", "bogus").unwrap_err();
+        assert!(bogus_state.contains("on|off|open|closed|selected|enabled|disabled"), "{bogus_state}");
+        assert!(hub.is_state(&target, "", "selected").is_err());
+        assert!(
+            hub.run_steps(
+                "tester",
+                &target,
+                &ActionFlags::default(),
+                &[ActionStep { flags: ActionFlags::default(), words: vec!["click".into(), "".into()] }],
+                &stop,
+            )
+            .is_err()
+        );
+        assert!(
+            hub.run_steps(
+                "tester",
+                &target,
+                &ActionFlags { ms: Some(100), ..ActionFlags::default() },
+                &[ActionStep { flags: ActionFlags::default(), words: vec!["wait".into(), "".into()] }],
+                &stop,
+            )
+            .is_err()
+        );
+        assert!(hub.run_steps("tester", &target, &ActionFlags::default(), &[], &stop).is_err());
 
         // Emergency stop flag aborts run_steps immediately.
         let halted = AtomicBool::new(true);
