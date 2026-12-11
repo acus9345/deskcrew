@@ -17,6 +17,9 @@ use windows_sys::Win32::{
 };
 
 pub const NEEDS_REAL: &str = "no background way to do this here: --real brings the window forward and takes the person's focus, so ask the person first before adding --real";
+/// Returned when Ghost-Target raises the target `HWND_TOPMOST` but an elevated/UIAccess topmost
+/// window still covers the pointer spot and cannot be outranked.
+pub const BLOCKED_BY_TOPMOST: &str = "an elevated always-on-top window covers that spot and cannot be outranked in the background: --real brings the window forward and takes the person's focus, so ask the person first before adding --real";
 /// Part of the reply for keys that would go to the app the person has in front.
 pub const IN_FRONT: &str = "goes to the window in front";
 pub const NEEDS_MOUSE: &str = "this control only answers the real mouse: try click x,y on it, or --mouse to ask the person to borrow their cursor";
@@ -247,10 +250,13 @@ pub enum PenRoute {
     /// Window is in the background, not minimized, and the start/target point(s) are uncovered on
     /// screen: temporarily apply `WS_EX_NOACTIVATE` and inject pen without activating or raising.
     BackgroundNoActivatePen,
-    /// Covered Windows 11 Paint (`MSPaintApp`) on a plain left-button `draw`: render transparent
-    /// RGBA PNG via `tiny-skia` and paste + commit via UIA in the background.
+    /// Covered on-screen Windows 11 Paint (`MSPaintApp`) on a plain left-button `draw`: render
+    /// transparent RGBA PNG via `tiny-skia` and paste + commit via UIA in the background.
     PaintPaste,
-    /// Window is minimized: refuse without stealing focus.
+    /// Covered, off-screen, or minimized target that supports Ghost-Target (`WS_EX_LAYERED`
+    /// alpha=1 + `WS_EX_NOACTIVATE` + DWM transitions off + brief `HWND_TOPMOST` across pen down).
+    GhostPen,
+    /// Window is minimized and cannot use Ghost-Target: refuse without stealing focus.
     Minimized,
     /// No background path is possible: ask the person before using `--real`.
     NeedsReal,
@@ -266,15 +272,22 @@ pub fn choose_pen_route(
     all_uncovered: bool,
     is_paint: bool,
     allow_paint_paste: bool,
+    can_ghost: bool,
 ) -> PenRoute {
-    if minimized {
-        return PenRoute::Minimized;
-    }
-    if is_front && all_uncovered {
+    if !minimized && is_front && points_on_screen && all_uncovered {
         return PenRoute::FrontPen;
     }
-    if !is_front && points_on_screen && starts_uncovered {
+    if !minimized && !is_front && points_on_screen && starts_uncovered {
         return PenRoute::BackgroundNoActivatePen;
+    }
+    if !minimized && points_on_screen && is_paint && allow_paint_paste {
+        return PenRoute::PaintPaste;
+    }
+    if can_ghost {
+        return PenRoute::GhostPen;
+    }
+    if minimized {
+        return PenRoute::Minimized;
     }
     if is_paint && allow_paint_paste {
         return PenRoute::PaintPaste;
@@ -1620,27 +1633,39 @@ mod tests {
     }
 
     #[test]
-    fn choose_pen_route_prefers_background_noactivate_then_paint_paste_then_needs_real() {
-        // Minimized always refuses without stealing focus.
-        assert_eq!(choose_pen_route(true, false, false, false, false, true, true), PenRoute::Minimized);
-        // Already in front and uncovered uses FrontPen.
-        assert_eq!(choose_pen_route(false, true, true, true, true, true, true), PenRoute::FrontPen);
+    fn choose_pen_route_prefers_existing_routes_then_ghost_pen_then_fallbacks() {
+        // Already in front, on screen, and uncovered uses FrontPen.
+        assert_eq!(choose_pen_route(false, true, true, true, true, true, true, true), PenRoute::FrontPen);
+        assert_eq!(choose_pen_route(false, true, true, true, true, false, false, false), PenRoute::FrontPen);
         // Background, on screen, and start points uncovered uses BackgroundNoActivatePen (even if end passes under another window).
-        assert_eq!(choose_pen_route(false, false, true, true, false, true, true), PenRoute::BackgroundNoActivatePen);
-        assert_eq!(choose_pen_route(false, false, true, true, true, false, false), PenRoute::BackgroundNoActivatePen);
-        // Background and covered: Paint draw falls back to PaintPaste; drag or other apps fall back to NeedsReal.
-        assert_eq!(choose_pen_route(false, false, true, false, false, true, true), PenRoute::PaintPaste);
-        assert_eq!(choose_pen_route(false, false, true, false, false, true, false), PenRoute::NeedsReal);
-        assert_eq!(choose_pen_route(false, false, true, false, false, false, true), PenRoute::NeedsReal);
-        // Off-screen points cannot use synthetic pen (win32k clamps to monitor bounds), so Paint uses PaintPaste and others NeedsReal.
-        assert_eq!(choose_pen_route(false, false, false, true, true, true, true), PenRoute::PaintPaste);
-        assert_eq!(choose_pen_route(false, false, false, true, true, false, false), PenRoute::NeedsReal);
+        assert_eq!(choose_pen_route(false, false, true, true, false, true, true, true), PenRoute::BackgroundNoActivatePen);
+        assert_eq!(choose_pen_route(false, false, true, true, true, false, false, true), PenRoute::BackgroundNoActivatePen);
+        // Background, on screen, and covered: Paint draw keeps PaintPaste; Paint drag/click and non-Paint WinUI route to GhostPen.
+        assert_eq!(choose_pen_route(false, false, true, false, false, true, true, true), PenRoute::PaintPaste);
+        assert_eq!(choose_pen_route(false, false, true, false, false, true, false, true), PenRoute::GhostPen);
+        assert_eq!(choose_pen_route(false, false, true, false, false, false, true, true), PenRoute::GhostPen);
+        // Minimized ghostable windows (Paint draw, drag, other WinUI apps) route to GhostPen.
+        assert_eq!(choose_pen_route(true, false, false, false, false, true, true, true), PenRoute::GhostPen);
+        assert_eq!(choose_pen_route(true, false, false, false, false, false, false, true), PenRoute::GhostPen);
+        // Off-screen points on ghostable windows (including Paint draw and non-Paint) route to GhostPen.
+        assert_eq!(choose_pen_route(false, false, false, true, true, true, true, true), PenRoute::GhostPen);
+        assert_eq!(choose_pen_route(false, false, false, false, false, false, false, true), PenRoute::GhostPen);
+        assert_eq!(choose_pen_route(false, true, false, false, false, true, false, true), PenRoute::GhostPen);
+        // Non-ghostable windows (UpdateLayeredWindow, UWP ApplicationFrameWindow) preserve fallbacks.
+        assert_eq!(choose_pen_route(true, false, false, false, false, true, true, false), PenRoute::Minimized);
+        assert_eq!(choose_pen_route(false, false, true, false, false, true, false, false), PenRoute::NeedsReal);
+        assert_eq!(choose_pen_route(false, false, true, false, false, false, true, false), PenRoute::NeedsReal);
+        assert_eq!(choose_pen_route(false, false, false, true, true, true, true, false), PenRoute::PaintPaste);
+        assert_eq!(choose_pen_route(false, false, false, true, true, false, false, false), PenRoute::NeedsReal);
     }
 
     #[test]
-    fn needs_real_message_warns_about_focus_and_asking_person() {
-        assert!(NEEDS_REAL.contains("--real"));
-        assert!(NEEDS_REAL.contains("focus"));
-        assert!(NEEDS_REAL.contains("ask the person"));
+    fn needs_real_and_topmost_messages_warn_about_focus_and_asking_person() {
+        for msg in [NEEDS_REAL, BLOCKED_BY_TOPMOST] {
+            assert!(msg.contains("--real"));
+            assert!(msg.contains("focus"));
+            assert!(msg.contains("ask the person"));
+        }
+        assert!(BLOCKED_BY_TOPMOST.contains("top"));
     }
 }

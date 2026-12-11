@@ -10,7 +10,7 @@ use windows_sys::{
     Win32::{
         Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HWND, LPARAM, POINT, RECT, SetLastError},
         Graphics::{
-            Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute},
             Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient},
         },
         System::Threading::{
@@ -20,12 +20,14 @@ use windows_sys::{
         UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
         UI::WindowsAndMessaging::{
             BringWindowToTop, ChildWindowFromPointEx, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, EnumChildWindows,
-            EnumWindows, GUITHREADINFO, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
-            GA_ROOT, GW_HWNDPREV, GW_OWNER, GetAncestor, GetDlgCtrlID, GetMenu, GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW,
-            GetParent, GetSubMenu, GetWindow, GetWindowLongPtrW, HMENU, MF_BYPOSITION, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-            GetWindowThreadProcessId, IsIconic,
-            IsWindow, IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-            ShowWindow, SwitchToThisWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WindowFromPoint,
+            EnumWindows, GUITHREADINFO, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetLayeredWindowAttributes,
+            GetWindowPlacement, GA_ROOT, GW_HWNDPREV, GW_OWNER, GetAncestor, GetDlgCtrlID, GetMenu, GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW,
+            GetParent, GetSubMenu, GetWindow, GetWindowLongPtrW, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, MF_BYPOSITION, MF_DISABLED, MF_GRAYED, MF_SEPARATOR,
+            GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+            IsWindow, IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
+            SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, SwitchToThisWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+            WPF_SETMINPOSITION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WindowFromPoint,
         },
     },
     core::BOOL,
@@ -1854,6 +1856,796 @@ impl Drop for NoActivate {
     }
 }
 
+const GHOST_UNMINIMIZE_WAIT: Duration = Duration::from_millis(300);
+const GHOST_UNMINIMIZE_SETTLE: Duration = Duration::from_millis(120);
+const GHOST_MOVE_SETTLE: Duration = Duration::from_millis(60);
+const GHOST_SHELL_CLASSES: [&str; 5] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "deskcrew"];
+
+pub fn is_topmost(hwnd: Hwnd) -> bool {
+    hwnd != 0 && (unsafe { GetWindowLongPtrW(raw(hwnd), GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST) != 0
+}
+
+/// True if `hwnd`'s top-level window can safely use Ghost-Target (`WS_EX_LAYERED` alpha=1 +
+/// `WS_EX_NOACTIVATE` + temporary `HWND_TOPMOST`).
+///
+/// Skips shell windows, UWP `ApplicationFrameWindow` hosts (to avoid shell activation), and
+/// windows already using `UpdateLayeredWindow` (`WS_EX_LAYERED` where `GetLayeredWindowAttributes`
+/// fails, because switching them to `SetLayeredWindowAttributes` cannot be safely undone).
+pub fn can_ghost_target(hwnd: Hwnd) -> bool {
+    let root = root_of(hwnd);
+    if root == 0 || !exists(root) {
+        return false;
+    }
+    let name = class(root);
+    if name == "ApplicationFrameWindow" || GHOST_SHELL_CLASSES.contains(&name.as_str()) {
+        return false;
+    }
+    unsafe {
+        SetLastError(0);
+        let ex = GetWindowLongPtrW(raw(root), GWL_EXSTYLE);
+        if ex == 0 && GetLastError() != 0 {
+            return false;
+        }
+        if (ex as u32 & WS_EX_LAYERED) != 0 {
+            let mut key = 0u32;
+            let mut alpha = 0u8;
+            let mut flags = 0u32;
+            if GetLayeredWindowAttributes(raw(root), &mut key, &mut alpha, &mut flags) == 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Saved window state for [`GhostTarget`], persisted to `~/.deskcrew/ghost.txt` before mutating
+/// the window so panics (`panic = "abort"` in release) and process kills can restore everything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GhostSaved {
+    pub hwnd: Hwnd,
+    pub owner_pid: u32,
+    pub orig_exstyle: isize,
+    pub had_layered: bool,
+    pub orig_key: u32,
+    pub orig_alpha: u8,
+    pub orig_layered_flags: u32,
+    pub orig_transitions_disabled: bool,
+    pub prev_hwnd: Hwnd,
+    pub prev_visible_hwnd: Hwnd,
+    pub was_topmost: bool,
+    pub was_minimized: bool,
+    pub moved: bool,
+    pub orig_rect: (i32, i32, i32, i32),
+    pub orig_placement_flags: u32,
+    pub orig_placement_show: u32,
+    pub orig_min_pos: (i32, i32),
+    pub orig_max_pos: (i32, i32),
+    pub orig_normal_rect: (i32, i32, i32, i32),
+}
+
+static GHOST_TARGETS: std::sync::Mutex<Vec<GhostSaved>> = std::sync::Mutex::new(Vec::new());
+
+fn ghost_file() -> std::path::PathBuf {
+    std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join(".deskcrew").join("ghost.txt")
+}
+
+/// Serialize active ghost targets, one space-separated record per line.
+pub fn ghost_lines(held: &[GhostSaved]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for s in held {
+        let _ = writeln!(
+            out,
+            "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            s.hwnd,
+            s.owner_pid,
+            s.orig_exstyle,
+            u8::from(s.had_layered),
+            s.orig_key,
+            s.orig_alpha,
+            s.orig_layered_flags,
+            u8::from(s.orig_transitions_disabled),
+            s.prev_hwnd,
+            s.prev_visible_hwnd,
+            u8::from(s.was_topmost),
+            u8::from(s.was_minimized),
+            u8::from(s.moved),
+            s.orig_rect.0,
+            s.orig_rect.1,
+            s.orig_rect.2,
+            s.orig_rect.3,
+            s.orig_placement_flags,
+            s.orig_placement_show,
+            s.orig_min_pos.0,
+            s.orig_min_pos.1,
+            s.orig_max_pos.0,
+            s.orig_max_pos.1,
+            s.orig_normal_rect.0,
+            s.orig_normal_rect.1,
+            s.orig_normal_rect.2,
+            s.orig_normal_rect.3,
+        );
+    }
+    out
+}
+
+fn parse_bool_digit(word: &str) -> Option<bool> {
+    match word {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+/// Parse persisted ghost target records, ignoring malformed or trailing-garbage lines.
+pub fn parse_ghost(text: &str) -> Vec<GhostSaved> {
+    text.lines()
+        .filter_map(|line| {
+            let mut w = line.split_whitespace();
+            let hwnd = w.next()?.parse::<Hwnd>().ok()?;
+            let owner_pid = w.next()?.parse::<u32>().ok()?;
+            let orig_exstyle = w.next()?.parse::<isize>().ok()?;
+            let had_layered = parse_bool_digit(w.next()?)?;
+            let orig_key = w.next()?.parse::<u32>().ok()?;
+            let orig_alpha = w.next()?.parse::<u8>().ok()?;
+            let orig_layered_flags = w.next()?.parse::<u32>().ok()?;
+            let orig_transitions_disabled = parse_bool_digit(w.next()?)?;
+            let prev_hwnd = w.next()?.parse::<Hwnd>().ok()?;
+            let prev_visible_hwnd = w.next()?.parse::<Hwnd>().ok()?;
+            let was_topmost = parse_bool_digit(w.next()?)?;
+            let was_minimized = parse_bool_digit(w.next()?)?;
+            let moved = parse_bool_digit(w.next()?)?;
+            let orig_rect = (
+                w.next()?.parse::<i32>().ok()?,
+                w.next()?.parse::<i32>().ok()?,
+                w.next()?.parse::<i32>().ok()?,
+                w.next()?.parse::<i32>().ok()?,
+            );
+            let orig_placement_flags = w.next()?.parse::<u32>().ok()?;
+            let orig_placement_show = w.next()?.parse::<u32>().ok()?;
+            let orig_min_pos = (w.next()?.parse::<i32>().ok()?, w.next()?.parse::<i32>().ok()?);
+            let orig_max_pos = (w.next()?.parse::<i32>().ok()?, w.next()?.parse::<i32>().ok()?);
+            let orig_normal_rect = (
+                w.next()?.parse::<i32>().ok()?,
+                w.next()?.parse::<i32>().ok()?,
+                w.next()?.parse::<i32>().ok()?,
+                w.next()?.parse::<i32>().ok()?,
+            );
+            (hwnd > 0 && w.next().is_none()).then_some(GhostSaved {
+                hwnd,
+                owner_pid,
+                orig_exstyle,
+                had_layered,
+                orig_key,
+                orig_alpha,
+                orig_layered_flags,
+                orig_transitions_disabled,
+                prev_hwnd,
+                prev_visible_hwnd,
+                was_topmost,
+                was_minimized,
+                moved,
+                orig_rect,
+                orig_placement_flags,
+                orig_placement_show,
+                orig_min_pos,
+                orig_max_pos,
+                orig_normal_rect,
+            })
+        })
+        .collect()
+}
+
+fn save_ghost_targets(held: &[GhostSaved]) {
+    let file = ghost_file();
+    if held.is_empty() {
+        let _ = std::fs::remove_file(&file);
+    } else {
+        if let Some(folder) = file.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        let _ = std::fs::write(&file, ghost_lines(held));
+    }
+}
+
+/// Compute the restored `GWL_EXSTYLE` value from the current style and saved original style,
+/// modifying only `WS_EX_LAYERED` (and `WS_EX_NOACTIVATE` when `include_noactivate` is true) so
+/// unrelated style changes made by the app are preserved.
+pub fn restored_exstyle(current: isize, orig: isize, include_noactivate: bool) -> isize {
+    let mask = if include_noactivate { WS_EX_LAYERED | WS_EX_NOACTIVATE } else { WS_EX_LAYERED } as isize;
+    (current & !mask) | (orig & mask)
+}
+
+/// Pure geometry helper: compute `(dx, dy)` translation to bring all `points` (and ideally
+/// `win_rect`) onto a monitor so `InjectSyntheticPointerInput` does not clamp or drop off-screen
+/// coordinates. Returns `Some((0, 0))` when every point is already on some monitor, `Some((dx, dy))`
+/// when a translation brings all points on-screen, or `None` when the points cannot fit on screen.
+pub fn compute_on_screen_shift(
+    win_rect: (i32, i32, i32, i32),
+    points: &[(i32, i32)],
+    monitors: &[(i32, i32, i32, i32, bool)],
+    preferred_monitor: Option<(i32, i32, i32, i32)>,
+) -> Option<(i32, i32)> {
+    if points.is_empty() {
+        return Some((0, 0));
+    }
+    let on_any = |x: i64, y: i64| -> bool {
+        monitors
+            .iter()
+            .any(|&(mx, my, mw, mh, _)| mw > 0 && mh > 0 && x >= mx as i64 && y >= my as i64 && x < mx as i64 + mw as i64 && y < my as i64 + mh as i64)
+    };
+    if points.iter().all(|&(px, py)| on_any(px as i64, py as i64)) {
+        return Some((0, 0));
+    }
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (i64::MAX, i64::MIN, i64::MAX, i64::MIN);
+    for &(px, py) in points {
+        let (x, y) = (px as i64, py as i64);
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let span_w = max_x - min_x + 1;
+    let span_h = max_y - min_y + 1;
+
+    let mut candidates: Vec<(i64, i64, i64, i64)> = Vec::new();
+    let mut push_unique = |m: (i32, i32, i32, i32)| {
+        if m.2 > 0 && m.3 > 0 {
+            let cand = (m.0 as i64, m.1 as i64, m.2 as i64, m.3 as i64);
+            if !candidates.contains(&cand) {
+                candidates.push(cand);
+            }
+        }
+    };
+    if let Some(pref) = preferred_monitor {
+        push_unique(pref);
+    }
+    for &(mx, my, mw, mh, primary) in monitors {
+        if primary {
+            push_unique((mx, my, mw, mh));
+        }
+    }
+    for &(mx, my, mw, mh, primary) in monitors {
+        if !primary {
+            push_unique((mx, my, mw, mh));
+        }
+    }
+
+    let (wl, wt, wr, wb) = (win_rect.0 as i64, win_rect.1 as i64, win_rect.2 as i64, win_rect.3 as i64);
+    let (win_w, win_h) = (wr - wl, wb - wt);
+
+    for (mx, my, mw, mh) in candidates {
+        if span_w <= mw && span_h <= mh {
+            // Prefer moving the entire window cleanly onto the monitor when it fits and keeps all
+            // target points inside the monitor.
+            if win_w > 0 && win_h > 0 && win_w <= mw && win_h <= mh {
+                let wdx = if wl < mx {
+                    mx - wl
+                } else if wr > mx + mw {
+                    (mx + mw) - wr
+                } else {
+                    0
+                };
+                let wdy = if wt < my {
+                    my - wt
+                } else if wb > my + mh {
+                    (my + mh) - wb
+                } else {
+                    0
+                };
+                if min_x + wdx >= mx && max_x + wdx < mx + mw && min_y + wdy >= my && max_y + wdy < my + mh {
+                    return Some((i32::try_from(wdx).ok()?, i32::try_from(wdy).ok()?));
+                }
+            }
+            let margin_x = ((mw - span_w) / 2).min(8);
+            let margin_y = ((mh - span_h) / 2).min(8);
+            let dx = if min_x < mx + margin_x {
+                (mx + margin_x) - min_x
+            } else if max_x > mx + mw - 1 - margin_x {
+                (mx + mw - 1 - margin_x) - max_x
+            } else {
+                0
+            };
+            let dy = if min_y < my + margin_y {
+                (my + margin_y) - min_y
+            } else if max_y > my + mh - 1 - margin_y {
+                (my + mh - 1 - margin_y) - max_y
+            } else {
+                0
+            };
+            if points.iter().all(|&(px, py)| on_any(px as i64 + dx, py as i64 + dy)) {
+                return Some((i32::try_from(dx).ok()?, i32::try_from(dy).ok()?));
+            }
+        }
+    }
+
+    // Multi-monitor span fallback: shift into the bounding box of all monitors if every point lands on one.
+    let valid: Vec<_> = monitors.iter().copied().filter(|m| m.2 > 0 && m.3 > 0).collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let vleft = valid.iter().map(|m| m.0 as i64).min()?;
+    let vtop = valid.iter().map(|m| m.1 as i64).min()?;
+    let vright = valid.iter().map(|m| m.0 as i64 + m.2 as i64).max()?;
+    let vbottom = valid.iter().map(|m| m.1 as i64 + m.3 as i64).max()?;
+    let dx = if min_x < vleft {
+        vleft - min_x
+    } else if max_x >= vright {
+        (vright - 1) - max_x
+    } else {
+        0
+    };
+    let dy = if min_y < vtop {
+        vtop - min_y
+    } else if max_y >= vbottom {
+        (vbottom - 1) - max_y
+    } else {
+        0
+    };
+    if points.iter().all(|&(px, py)| on_any(px as i64 + dx, py as i64 + dy)) {
+        Some((i32::try_from(dx).ok()?, i32::try_from(dy).ok()?))
+    } else {
+        None
+    }
+}
+
+fn is_owned_by(hwnd: Hwnd, owner: Hwnd) -> bool {
+    let mut at = unsafe { GetWindow(raw(hwnd), GW_OWNER) } as Hwnd;
+    for _ in 0..8 {
+        if at == 0 {
+            return false;
+        }
+        if at == owner {
+            return true;
+        }
+        let next = unsafe { GetWindow(raw(at), GW_OWNER) } as Hwnd;
+        if next == at {
+            return false;
+        }
+        at = next;
+    }
+    false
+}
+
+fn z_order_anchors(root: Hwnd, was_topmost: bool) -> (Hwnd, Hwnd) {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    let me = unsafe { GetCurrentProcessId() };
+    let mut first_visible = 0;
+    let mut second_visible = 0;
+    let mut at = unsafe { GetWindow(raw(root), GW_HWNDPREV) } as Hwnd;
+    while at != 0 {
+        // Skip deskcrew's own overlays, invisible helper/IME windows (which float with their
+        // owners when we raise `root`), and windows owned by `root` itself.
+        if pid(at) == me || is_owned_by(at, root) || unsafe { IsWindowVisible(raw(at)) } == 0 {
+            at = unsafe { GetWindow(raw(at), GW_HWNDPREV) } as Hwnd;
+            continue;
+        }
+        if is_topmost(at) != was_topmost {
+            break;
+        }
+        if first_visible == 0 {
+            first_visible = at;
+        } else {
+            second_visible = at;
+            break;
+        }
+        at = unsafe { GetWindow(raw(at), GW_HWNDPREV) } as Hwnd;
+    }
+    (first_visible, second_visible)
+}
+
+fn restore_z_order(hwnd: Hwnd, prev_hwnd: Hwnd, prev_visible_hwnd: Hwnd, was_topmost: bool) {
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
+    unsafe {
+        if !was_topmost {
+            SetWindowPos(raw(hwnd), HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        }
+        let anchor = if prev_hwnd != 0 && prev_hwnd != hwnd && exists(prev_hwnd) && is_topmost(prev_hwnd) == was_topmost {
+            prev_hwnd
+        } else if prev_visible_hwnd != 0 && prev_visible_hwnd != hwnd && exists(prev_visible_hwnd) && is_topmost(prev_visible_hwnd) == was_topmost {
+            prev_visible_hwnd
+        } else if !was_topmost && (prev_hwnd != 0 || prev_visible_hwnd != 0) {
+            let fg = root_of(foreground());
+            if fg != 0 && fg != hwnd && !is_topmost(fg) { fg } else { 0 }
+        } else {
+            0
+        };
+        if anchor != 0 {
+            SetWindowPos(raw(hwnd), raw(anchor), 0, 0, 0, 0, flags);
+        }
+    }
+}
+
+fn read_transitions_disabled(hwnd: Hwnd) -> bool {
+    let mut val: i32 = 0;
+    let hr = unsafe { DwmGetWindowAttribute(raw(hwnd), DWMWA_TRANSITIONS_FORCEDISABLED as u32, &mut val as *mut i32 as *mut _, size_of::<i32>() as u32) };
+    hr == 0 && val != 0
+}
+
+fn set_transitions_disabled(hwnd: Hwnd, disabled: bool) {
+    let val: i32 = i32::from(disabled);
+    unsafe { DwmSetWindowAttribute(raw(hwnd), DWMWA_TRANSITIONS_FORCEDISABLED as u32, &val as *const i32 as *const _, size_of::<i32>() as u32) };
+}
+
+fn restore_ghost_saved(saved: &GhostSaved, include_noactivate: bool, flush: bool) {
+    if !exists(saved.hwnd) || pid(saved.hwnd) != saved.owner_pid {
+        return;
+    }
+    unsafe {
+        // Keep transitions off while reversing position/minimize state so there is no animation.
+        set_transitions_disabled(saved.hwnd, true);
+        if saved.was_minimized {
+            if include_noactivate && (saved.orig_exstyle as u32 & WS_EX_NOACTIVATE) == 0 {
+                SetLastError(0);
+                let cur = GetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE);
+                if !(cur == 0 && GetLastError() != 0) && (cur as u32 & WS_EX_NOACTIVATE) != 0 {
+                    SetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE, cur & !(WS_EX_NOACTIVATE as isize));
+                    SetWindowPos(
+                        raw(saved.hwnd),
+                        null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+            }
+            if !saved.was_topmost && is_topmost(saved.hwnd) {
+                SetWindowPos(
+                    raw(saved.hwnd),
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
+                );
+            }
+            if saved.moved || (saved.orig_placement_flags & WPF_RESTORETOMAXIMIZED) != 0 {
+                let mut back: WINDOWPLACEMENT = zeroed();
+                back.length = size_of::<WINDOWPLACEMENT>() as u32;
+                back.ptMinPosition = POINT { x: saved.orig_min_pos.0, y: saved.orig_min_pos.1 };
+                back.ptMaxPosition = POINT { x: saved.orig_max_pos.0, y: saved.orig_max_pos.1 };
+                back.rcNormalPosition = RECT {
+                    left: saved.orig_normal_rect.0,
+                    top: saved.orig_normal_rect.1,
+                    right: saved.orig_normal_rect.2,
+                    bottom: saved.orig_normal_rect.3,
+                };
+                if (saved.orig_placement_flags & WPF_RESTORETOMAXIMIZED) != 0 {
+                    back.flags = WPF_RESTORETOMAXIMIZED | WPF_SETMINPOSITION;
+                    back.showCmd = SW_SHOWMINNOACTIVE as u32;
+                    SetWindowPlacement(raw(saved.hwnd), &back);
+                } else {
+                    // Restore normal rect invisibly first, then minimize with SW_SHOWMINNOACTIVE
+                    // so Windows preserves ptMinPosition (-32000, -32000) and flags=0 identically.
+                    back.flags = 0;
+                    back.showCmd = SW_SHOWNOACTIVATE as u32;
+                    SetWindowPlacement(raw(saved.hwnd), &back);
+                    ShowWindow(raw(saved.hwnd), SW_SHOWMINNOACTIVE);
+                }
+            } else {
+                ShowWindow(raw(saved.hwnd), SW_SHOWMINNOACTIVE);
+            }
+            restore_z_order(saved.hwnd, saved.prev_hwnd, saved.prev_visible_hwnd, saved.was_topmost);
+        } else {
+            restore_z_order(saved.hwnd, saved.prev_hwnd, saved.prev_visible_hwnd, saved.was_topmost);
+            if saved.moved {
+                let (l, t, r, b) = saved.orig_rect;
+                let (w, h) = ((r - l).max(1), (b - t).max(1));
+                SetWindowPos(raw(saved.hwnd), null_mut(), l, t, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                if flush {
+                    let _ = DwmFlush();
+                }
+            }
+        }
+        SetLastError(0);
+        let current = GetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE);
+        if !(current == 0 && GetLastError() != 0) {
+            let restored = restored_exstyle(current, saved.orig_exstyle, include_noactivate);
+            if saved.had_layered {
+                if restored != current {
+                    SetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE, restored);
+                }
+                SetLayeredWindowAttributes(raw(saved.hwnd), saved.orig_key, saved.orig_alpha, saved.orig_layered_flags);
+            } else if restored != current {
+                SetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE, restored);
+            }
+            SetWindowPos(
+                raw(saved.hwnd),
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        set_transitions_disabled(saved.hwnd, saved.orig_transitions_disabled);
+    }
+}
+
+/// For the panic hook: restore every active Ghost-Target window without blocking.
+pub fn release_all_ghost_targets() {
+    if let Ok(mut held) = GHOST_TARGETS.try_lock() {
+        for saved in held.drain(..) {
+            restore_ghost_saved(&saved, true, false);
+        }
+        save_ghost_targets(&[]);
+    }
+}
+
+/// At service start: restore any windows left ghosted by a deskcrew that crashed or was killed.
+pub fn recover_ghost_targets() {
+    let file = ghost_file();
+    if let Ok(text) = std::fs::read_to_string(&file) {
+        for saved in parse_ghost(&text) {
+            restore_ghost_saved(&saved, true, false);
+        }
+    }
+    let _ = std::fs::remove_file(&file);
+}
+
+fn forget_ghost_target(hwnd: Hwnd) -> Option<GhostSaved> {
+    let mut held = GHOST_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    let at = held.iter().position(|s| s.hwnd == hwnd)?;
+    let saved = held.remove(at);
+    save_ghost_targets(&held);
+    Some(saved)
+}
+
+fn mark_ghost_moved(hwnd: Hwnd) {
+    let mut held = GHOST_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = held.iter_mut().find(|s| s.hwnd == hwnd)
+        && !entry.moved
+    {
+        entry.moved = true;
+        save_ghost_targets(&held);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GhostRaiseError {
+    /// An elevated/UIAccess `WS_EX_TOPMOST` window sits above our target at the pointer spot.
+    BlockedByTopmost,
+    /// Raising topmost still left another window covering the spot.
+    NotHit,
+}
+
+/// RAII guard for the "Ghost-Target" synthetic pen route: makes the target invisible (`WS_EX_LAYERED`
+/// alpha=1, which still receives pen hit-testing), prevents activation (`NoActivate`), disables DWM
+/// transitions, un-minimizes / moves on-screen as needed, raises `HWND_TOPMOST` only across pen
+/// `POINTER_DOWN`, and restores every changed attribute on drop (and on panic/restart).
+pub struct GhostTarget {
+    saved: GhostSaved,
+    raised: bool,
+    // Declared after `saved` so `GhostTarget::drop` restores layered/z-order/placement/minimized
+    // while `WS_EX_NOACTIVATE` is still active, and then `_no_activate` clears `WS_EX_NOACTIVATE`.
+    _no_activate: Option<NoActivate>,
+}
+
+impl GhostTarget {
+    pub fn enter(hwnd: Hwnd) -> Result<GhostTarget, String> {
+        let root = root_of(hwnd);
+        if !can_ghost_target(root) {
+            return Err("window cannot use ghost pen route".into());
+        }
+        let owner_pid = pid(root);
+        let (orig_exstyle, had_layered, orig_key, orig_alpha, orig_layered_flags) = unsafe {
+            SetLastError(0);
+            let ex = GetWindowLongPtrW(raw(root), GWL_EXSTYLE);
+            if ex == 0 && GetLastError() != 0 {
+                return Err("could not read window style".into());
+            }
+            let layered = (ex as u32 & WS_EX_LAYERED) != 0;
+            let (mut key, mut alpha, mut flags) = (0u32, 255u8, 0u32);
+            if layered && GetLayeredWindowAttributes(raw(root), &mut key, &mut alpha, &mut flags) == 0 {
+                return Err("window uses UpdateLayeredWindow".into());
+            }
+            (ex, layered, key, alpha, flags)
+        };
+        let was_topmost = (orig_exstyle as u32 & WS_EX_TOPMOST) != 0;
+        let was_minimized = minimized(root);
+        let orig_transitions_disabled = read_transitions_disabled(root);
+        let (prev_hwnd, prev_visible_hwnd) = z_order_anchors(root, was_topmost);
+        let mut rect: RECT = unsafe { zeroed() };
+        if unsafe { GetWindowRect(raw(root), &mut rect) } == 0 {
+            return Err("could not read window rectangle".into());
+        }
+        let mut wp: WINDOWPLACEMENT = unsafe { zeroed() };
+        wp.length = size_of::<WINDOWPLACEMENT>() as u32;
+        if unsafe { GetWindowPlacement(raw(root), &mut wp) } == 0 {
+            return Err("could not read window placement".into());
+        }
+        let saved = GhostSaved {
+            hwnd: root,
+            owner_pid,
+            orig_exstyle,
+            had_layered,
+            orig_key,
+            orig_alpha,
+            orig_layered_flags,
+            orig_transitions_disabled,
+            prev_hwnd,
+            prev_visible_hwnd,
+            was_topmost,
+            was_minimized,
+            moved: false,
+            orig_rect: (rect.left, rect.top, rect.right, rect.bottom),
+            orig_placement_flags: wp.flags,
+            orig_placement_show: wp.showCmd,
+            orig_min_pos: (wp.ptMinPosition.x, wp.ptMinPosition.y),
+            orig_max_pos: (wp.ptMaxPosition.x, wp.ptMaxPosition.y),
+            orig_normal_rect: (wp.rcNormalPosition.left, wp.rcNormalPosition.top, wp.rcNormalPosition.right, wp.rcNormalPosition.bottom),
+        };
+
+        // Persist before mutating anything on the window so crashes/kills always recover it.
+        {
+            let mut held = GHOST_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+            held.retain(|s| s.hwnd != root);
+            held.push(saved.clone());
+            save_ghost_targets(&held);
+        }
+
+        let no_activate = if is_background(root) {
+            match NoActivate::apply(root) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    let _ = forget_ghost_target(root);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+        let ghost = GhostTarget { saved, raised: false, _no_activate: no_activate };
+
+        set_transitions_disabled(root, true);
+        unsafe {
+            SetLastError(0);
+            let cur_ex = GetWindowLongPtrW(raw(root), GWL_EXSTYLE);
+            if cur_ex == 0 && GetLastError() != 0 {
+                return Err("could not read window style".into());
+            }
+            if !ghost.saved.had_layered {
+                SetLastError(0);
+                let prev = SetWindowLongPtrW(raw(root), GWL_EXSTYLE, cur_ex | WS_EX_LAYERED as isize);
+                if prev == 0 && GetLastError() != 0 {
+                    return Err("could not apply WS_EX_LAYERED to window".into());
+                }
+            }
+            if SetLayeredWindowAttributes(raw(root), 0, 1, LWA_ALPHA) == 0 {
+                return Err("could not set layered window alpha".into());
+            }
+            let _ = DwmFlush();
+            if ghost.saved.was_minimized {
+                ShowWindow(raw(root), SW_SHOWNOACTIVATE);
+                let deadline = Instant::now() + GHOST_UNMINIMIZE_WAIT;
+                while minimized(root) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if minimized(root) {
+                    return Err("could not un-minimize window for ghost pen".into());
+                }
+                thread::sleep(GHOST_UNMINIMIZE_SETTLE);
+                let _ = DwmFlush();
+            }
+        }
+        Ok(ghost)
+    }
+
+    /// Ensure every point in `points` lies inside monitor bounds, temporarily shifting the window
+    /// on-screen (`SWP_NOACTIVATE`) if needed. Returns the actual `(dx, dy)` delta applied to the
+    /// window so the caller can translate all stroke/click coordinates by the exact shift.
+    pub fn ensure_on_screen(&mut self, points: &[(i32, i32)]) -> Result<(i32, i32), String> {
+        let monitors = screens();
+        let mut cur: RECT = unsafe { zeroed() };
+        if unsafe { GetWindowRect(raw(self.saved.hwnd), &mut cur) } == 0 {
+            return Err("could not read window rectangle".into());
+        }
+        let preferred = unsafe {
+            let mon = MonitorFromWindow(raw(self.saved.hwnd), MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            (GetMonitorInfoW(mon, &mut info) != 0).then(|| {
+                let r = info.rcMonitor;
+                (r.left, r.top, r.right - r.left, r.bottom - r.top)
+            })
+        };
+        let Some((dx, dy)) = compute_on_screen_shift((cur.left, cur.top, cur.right, cur.bottom), points, &monitors, preferred) else {
+            return Err("stroke points cannot fit on screen".into());
+        };
+        if dx == 0 && dy == 0 {
+            return Ok((0, 0));
+        }
+        self.saved.moved = true;
+        mark_ghost_moved(self.saved.hwnd);
+        let moved = unsafe {
+            SetWindowPos(
+                raw(self.saved.hwnd),
+                null_mut(),
+                cur.left.saturating_add(dx),
+                cur.top.saturating_add(dy),
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        if moved == 0 {
+            return Err("could not move window on-screen for ghost pen".into());
+        }
+        let mut after: RECT = unsafe { zeroed() };
+        if unsafe { GetWindowRect(raw(self.saved.hwnd), &mut after) } == 0 {
+            return Err("could not read moved window rectangle".into());
+        }
+        let actual_dx = after.left - cur.left;
+        let actual_dy = after.top - cur.top;
+        if !points.iter().all(|&(px, py)| on_screen(px + actual_dx, py + actual_dy)) {
+            return Err("window did not move far enough on-screen for pen input".into());
+        }
+        unsafe {
+            let _ = DwmFlush();
+        }
+        thread::sleep(GHOST_MOVE_SETTLE);
+        unsafe {
+            let _ = DwmFlush();
+        }
+        Ok((actual_dx, actual_dy))
+    }
+
+    /// Briefly promote the target to `HWND_TOPMOST` (no activation) and verify `family` receives
+    /// hit-testing at `(x, y)`. Detects elevated/UIAccess topmost windows blocking the spot and
+    /// immediately lowers back on failure.
+    pub fn raise_topmost(&mut self, family: &[Hwnd], x: i32, y: i32) -> Result<(), GhostRaiseError> {
+        // SWP_NOOWNERZORDER | SWP_NOSENDCHANGING prevents owned popups/IME windows from being
+        // dragged into the topmost band and avoids WinUI/MSPaintApp WM_WINDOWPOSCHANGING vetoing
+        // the temporary HWND_TOPMOST promotion when a non-topmost overlay sits above it.
+        let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
+        let ok = unsafe { SetWindowPos(raw(self.saved.hwnd), HWND_TOPMOST, 0, 0, 0, 0, flags) } != 0;
+        if !ok {
+            return Err(GhostRaiseError::NotHit);
+        }
+        self.raised = true;
+        if owns_point(family, x, y) {
+            return Ok(());
+        }
+        let blocked_topmost = unsafe {
+            let hit = WindowFromPoint(POINT { x, y });
+            let hit_root = if hit.is_null() { 0 } else { root_of(hit as Hwnd) };
+            hit_root != 0 && is_topmost(hit_root)
+        };
+        self.lower_back();
+        Err(if blocked_topmost { GhostRaiseError::BlockedByTopmost } else { GhostRaiseError::NotHit })
+    }
+
+    /// Lower the target back out of `HWND_TOPMOST` and into its original Z-order slot.
+    pub fn lower_back(&mut self) {
+        if !self.raised {
+            return;
+        }
+        restore_z_order(self.saved.hwnd, self.saved.prev_hwnd, self.saved.prev_visible_hwnd, self.saved.was_topmost);
+        self.raised = false;
+    }
+}
+
+impl Drop for GhostTarget {
+    fn drop(&mut self) {
+        if self.saved.was_minimized {
+            // Clear WS_EX_NOACTIVATE while WS_EX_LAYERED (alpha=1) and
+            // DWMWA_TRANSITIONS_FORCEDISABLED are still active: Windows parks a
+            // WS_EX_NOACTIVATE window at (0, bottom) instead of (-32000, -32000) on
+            // SW_SHOWMINNOACTIVE, and SW_SHOWMINNOACTIVE never activates anyway.
+            let _ = self._no_activate.take();
+        }
+        if let Some(saved) = forget_ghost_target(self.saved.hwnd) {
+            restore_ghost_saved(&saved, false, true);
+        }
+        self.raised = false;
+    }
+}
+
 /// Windows drawn by their own engine: their controls are not separate windows, and posted
 /// messages do not reach them, Qt's pointer input aside.
 pub fn draws_itself(hwnd: Hwnd) -> bool {
@@ -2864,5 +3656,109 @@ zero
         }
         assert!(!is_shell_switch_class("Windows.UI.Core.CoreWindow"));
         assert!(!is_shell_switch_class("Notepad"));
+    }
+
+    #[test]
+    fn ghost_saved_round_trips_and_skips_malformed_lines() {
+        let records = vec![
+            GhostSaved {
+                hwnd: 0x12345,
+                owner_pid: 4242,
+                orig_exstyle: 0x0004_0100,
+                had_layered: false,
+                orig_key: 0,
+                orig_alpha: 255,
+                orig_layered_flags: 0,
+                orig_transitions_disabled: false,
+                prev_hwnd: 0x54321,
+                prev_visible_hwnd: 0x54320,
+                was_topmost: false,
+                was_minimized: false,
+                moved: true,
+                orig_rect: (-400, 120, 600, 820),
+                orig_placement_flags: 0,
+                orig_placement_show: 1,
+                orig_min_pos: (-1, -1),
+                orig_max_pos: (-1, -1),
+                orig_normal_rect: (-400, 120, 600, 820),
+            },
+            GhostSaved {
+                hwnd: 0x99999,
+                owner_pid: 777,
+                orig_exstyle: (WS_EX_LAYERED | WS_EX_TOPMOST) as isize,
+                had_layered: true,
+                orig_key: 0x00FF_00FF,
+                orig_alpha: 200,
+                orig_layered_flags: LWA_ALPHA,
+                orig_transitions_disabled: true,
+                prev_hwnd: 0,
+                prev_visible_hwnd: 0,
+                was_topmost: true,
+                was_minimized: true,
+                moved: false,
+                orig_rect: (-32000, -32000, -31840, -31972),
+                orig_placement_flags: WPF_RESTORETOMAXIMIZED,
+                orig_placement_show: 2,
+                orig_min_pos: (-32000, -32000),
+                orig_max_pos: (-8, -8),
+                orig_normal_rect: (100, 80, 1100, 780),
+            },
+        ];
+        let text = ghost_lines(&records);
+        assert_eq!(parse_ghost(&text), records);
+
+        let noisy = format!(
+            "bad line\n0 10 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n{text}123 45 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n123 45\n{line} extra\n",
+            line = text.lines().next().unwrap()
+        );
+        assert_eq!(parse_ghost(&noisy), records);
+        assert!(parse_ghost("").is_empty());
+    }
+
+    #[test]
+    fn restored_exstyle_restores_only_targeted_bits() {
+        let extra = 0x0000_0100_isize; // WS_EX_WINDOWEDGE
+        let orig_plain = extra;
+        let mutated = orig_plain | WS_EX_LAYERED as isize | WS_EX_NOACTIVATE as isize | 0x0000_0200;
+        // Normal drop leaves WS_EX_NOACTIVATE to NoActivate::drop, clears WS_EX_LAYERED, preserves unrelated bits.
+        assert_eq!(restored_exstyle(mutated, orig_plain, false), orig_plain | WS_EX_NOACTIVATE as isize | 0x0000_0200);
+        // Crash/panic recovery clears both WS_EX_LAYERED and WS_EX_NOACTIVATE.
+        assert_eq!(restored_exstyle(mutated, orig_plain, true), orig_plain | 0x0000_0200);
+
+        // Pre-existing WS_EX_LAYERED and WS_EX_NOACTIVATE are preserved.
+        let orig_both = extra | WS_EX_LAYERED as isize | WS_EX_NOACTIVATE as isize;
+        assert_eq!(restored_exstyle(mutated, orig_both, false), orig_both | 0x0000_0200);
+        assert_eq!(restored_exstyle(mutated, orig_both, true), orig_both | 0x0000_0200);
+    }
+
+    #[test]
+    fn compute_on_screen_shift_handles_on_screen_off_screen_and_oversized() {
+        let single = [(0, 0, 1920, 1080, true)];
+        // Already on screen: zero shift.
+        assert_eq!(compute_on_screen_shift((100, 100, 900, 700), &[(200, 200), (500, 400)], &single, Some((0, 0, 1920, 1080))), Some((0, 0)));
+
+        // Partially off right edge: brings entire window cleanly onto screen.
+        let shift = compute_on_screen_shift((1500, 100, 2300, 700), &[(1800, 300), (2100, 400)], &single, Some((0, 0, 1920, 1080))).unwrap();
+        assert_eq!(shift, (-380, 0));
+        assert!(1800 + shift.0 >= 0 && 2100 + shift.0 < 1920);
+
+        // Completely off left edge: shifts window right so all points are on screen.
+        let shift_l = compute_on_screen_shift((-1200, 100, -400, 700), &[(-900, 250), (-600, 450)], &single, Some((0, 0, 1920, 1080))).unwrap();
+        assert_eq!(shift_l, (1200, 0));
+        assert!(-900 + shift_l.0 >= 0 && -600 + shift_l.0 < 1920);
+
+        // Window larger than monitor, off-screen points: shifts points bbox inside monitor with margin.
+        let shift_big = compute_on_screen_shift((-500, -500, 2500, 1500), &[(-200, 300), (100, 400)], &single, Some((0, 0, 1920, 1080))).unwrap();
+        assert!(-200 + shift_big.0 >= 0 && 100 + shift_big.0 < 1920);
+        assert_eq!(shift_big.1, 0);
+
+        // Stroke wider than all monitors combined cannot fit on screen.
+        assert_eq!(compute_on_screen_shift((0, 0, 3000, 500), &[(0, 100), (2500, 100)], &single, Some((0, 0, 1920, 1080))), None);
+
+        // Dual monitors: prefers preferred monitor when points fit there.
+        let dual = [(0, 0, 1920, 1080, true), (1920, 0, 1920, 1080, false)];
+        let shift_d = compute_on_screen_shift((3400, 100, 4200, 700), &[(3700, 300), (4000, 400)], &dual, Some((1920, 0, 1920, 1080))).unwrap();
+        assert_eq!(shift_d, (-360, 0));
+        assert!(3700 + shift_d.0 >= 1920 && 4000 + shift_d.0 < 3840);
     }
 }

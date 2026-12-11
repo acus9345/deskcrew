@@ -21,6 +21,10 @@ const PRESSURE: u32 = 512;
 const SPEED: f32 = 4000.0;
 const SETTLE: Duration = Duration::from_millis(30);
 const PRESS: Duration = Duration::from_millis(40);
+/// Brief topmost window for Ghost-Target pen down (~25 ms total while topmost before lowering).
+const GHOST_HOVER_SETTLE: Duration = Duration::from_millis(10);
+const GHOST_DOWN_SETTLE: Duration = Duration::from_millis(15);
+const GHOST_POST_LOWER_PRESS: Duration = Duration::from_millis(15);
 /// Minimum interval between consecutive `InjectSyntheticPointerInput` calls: win32k rejects
 /// sub-millisecond bursts with `ERROR_INVALID_PARAMETER` (87).
 const MIN_PACKET_GAP: Duration = Duration::from_millis(1);
@@ -195,6 +199,96 @@ impl Pen {
         thread::sleep(SETTLE);
         self.lift(last.0, last.1);
         finished
+    }
+
+    /// Touch down for Ghost-Target: waits for a gap in the person's input while the window is
+    /// still lowered, invokes `before_down` to raise the window `HWND_TOPMOST` only across hover +
+    /// `POINTER_DOWN` (~25 ms), and always invokes `after_down` to lower it back immediately once
+    /// win32k captures the stroke.
+    pub fn put_down_ghost(
+        &self,
+        path: &[(f32, f32)],
+        button: Button,
+        before_down: impl FnOnce() -> Result<(), String>,
+        after_down: impl FnOnce(),
+    ) -> Result<(), String> {
+        let Some(first) = path.first() else { return Ok(()) };
+        crate::real::wait_for_quiet();
+        if self.sent.get().is_none() {
+            self.pointer.set(pointer());
+        }
+        let (x, y) = (first.0.round() as i32, first.1.round() as i32);
+        before_down()?;
+        struct LowerGuard<F: FnOnce()>(Option<F>);
+        impl<F: FnOnce()> Drop for LowerGuard<F> {
+            fn drop(&mut self) {
+                if let Some(f) = self.0.take() {
+                    f();
+                }
+            }
+        }
+        let guard = LowerGuard(Some(after_down));
+        if !self.hover(x, y) {
+            return Err("Windows would not take pen input".into());
+        }
+        thread::sleep(GHOST_HOVER_SETTLE);
+        let pressed = self.press(x, y, pen_button(button));
+        thread::sleep(GHOST_DOWN_SETTLE);
+        drop(guard);
+        if !pressed {
+            let _ = self.send(x, y, POINTER_FLAG_UPDATE, 0);
+            return Err("Windows would not take pen input".into());
+        }
+        thread::sleep(GHOST_POST_LOWER_PRESS);
+        Ok(())
+    }
+
+    /// Press (or double-press) for Ghost-Target: waits for idle input while lowered, raises the
+    /// window only across each `POINTER_DOWN`, and lowers it immediately before `POINTER_UP`.
+    pub fn tap_ghost(
+        &self,
+        x: i32,
+        y: i32,
+        right: bool,
+        double: bool,
+        mut before_down: impl FnMut() -> Result<(), String>,
+        mut after_down: impl FnMut(),
+    ) -> Result<bool, String> {
+        crate::real::wait_for_quiet();
+        if self.sent.get().is_none() {
+            self.pointer.set(pointer());
+        }
+        let button = if right { POINTER_FLAG_SECONDBUTTON } else { POINTER_FLAG_FIRSTBUTTON };
+        for click in 0..if double { 2 } else { 1 } {
+            before_down()?;
+            struct LowerGuard<'a, F: FnMut()>(&'a mut F);
+            impl<F: FnMut()> Drop for LowerGuard<'_, F> {
+                fn drop(&mut self) {
+                    (self.0)();
+                }
+            }
+            let pressed = {
+                let _guard = LowerGuard(&mut after_down);
+                if click == 0 {
+                    if !self.hover(x, y) {
+                        return Ok(false);
+                    }
+                    thread::sleep(GHOST_HOVER_SETTLE);
+                }
+                let ok = self.press(x, y, button);
+                thread::sleep(GHOST_DOWN_SETTLE);
+                ok
+            };
+            if !pressed {
+                let _ = self.send(x, y, POINTER_FLAG_UPDATE, 0);
+                return Ok(false);
+            }
+            thread::sleep(GHOST_POST_LOWER_PRESS);
+            let _ = self.send(x, y, POINTER_FLAG_INRANGE | POINTER_FLAG_UP, 0);
+            thread::sleep(PRESS);
+        }
+        let _ = self.send(x, y, POINTER_FLAG_UPDATE, 0);
+        Ok(true)
     }
 }
 

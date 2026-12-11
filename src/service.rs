@@ -136,6 +136,21 @@ fn replace_in_page(root: Hwnd, node: &Node, wanted: &str) -> Option<Reply> {
     landed.then(|| Ok("paste message".to_string()))
 }
 
+fn map_ghost_raise_err(err: win::GhostRaiseError) -> String {
+    match err {
+        win::GhostRaiseError::BlockedByTopmost => act::BLOCKED_BY_TOPMOST.into(),
+        win::GhostRaiseError::NotHit => act::NEEDS_REAL.into(),
+    }
+}
+
+fn is_minimized_ghost_pen_target(hwnd: Hwnd) -> bool {
+    win::minimized(hwnd)
+        && !win::is_chromium(hwnd)
+        && !win::is_wpf(hwnd)
+        && (win::ignores_posted_mouse(hwnd) || win::is_paint(hwnd) || win::is_store(hwnd))
+        && win::can_ghost_target(hwnd)
+}
+
 /// The smallest control under a screen point that can be pressed: a button, check box, tab, list
 /// item or the like. None where the spot holds only a drawing surface.
 fn control_at(view: &View, x: i32, y: i32) -> Option<&Node> {
@@ -1247,12 +1262,118 @@ impl Service {
             }
         }
         win::stop_flashing(tracked.hwnd);
-        drop(_loan_reset);
         let final_root = win::root_of(win::foreground());
-        if win::finish_synthetic_loan(final_root, true) {
+        let adopt = win::finish_synthetic_loan(final_root, true);
+        drop(_loan_reset);
+        if adopt {
             self.adopt_front(final_root);
         }
         Ok(result)
+    }
+
+    /// Inject synthetic pen input into a covered, off-screen, or minimized window via Ghost-Target:
+    /// temporarily sets `WS_EX_LAYERED` (alpha=1), `WS_EX_NOACTIVATE`, and disables DWM transitions,
+    /// un-minimizes / moves on-screen if needed, raises `HWND_TOPMOST` only across `POINTER_DOWN`,
+    /// lowers back immediately, and restores every changed attribute.
+    fn ghost_pen<T>(&self, tracked: &Tracked, work: impl FnOnce(&mut win::GhostTarget) -> Result<T, String>) -> Result<T, String> {
+        if self.quiet.load(Ordering::Relaxed) {
+            return Err("refused: quiet mode is on (synthetic pen borrows the cursor; run 'deskcrew quiet off' to allow)".into());
+        }
+        let _turn = self.real_input.lock().unwrap();
+        let was_front = win::foreground();
+        let was_root = win::root_of(was_front);
+        let target_root = win::root_of(tracked.hwnd);
+        let _lock = win::ForegroundLock::try_take();
+        struct AsideReset<'a>(&'a Overlay);
+        impl Drop for AsideReset<'_> {
+            fn drop(&mut self) {
+                self.0.aside(false);
+            }
+        }
+        self.overlay.aside(true);
+        let _aside = AsideReset(&self.overlay);
+        // Pause keep_focus while Ghost-Target runs so InjectSyntheticPointerInput's synthetic
+        // VK_LBUTTON edge / spurious first-down EVENT_SYSTEM_FOREGROUND never triggers give-back
+        // or latches FOCUS_TRACKER onto tracked.hwnd.
+        struct LoanReset<'a>(&'a Mutex<Home>);
+        impl Drop for LoanReset<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().on_loan = false;
+            }
+        }
+        {
+            let mut home = self.home.lock().unwrap();
+            home.on_loan = true;
+            home.panel = None;
+        }
+        let _loan_reset = LoanReset(&self.home);
+        let mut ghost = win::GhostTarget::enter(tracked.hwnd).map_err(|_| act::NEEDS_REAL.to_string())?;
+        let result = work(&mut ghost);
+        drop(ghost);
+        let now = win::foreground();
+        let now_root = win::root_of(now);
+        let pids = win::app_pids(tracked.hwnd);
+        let same_app = now == tracked.hwnd || pids.contains(&win::pid(now)) || pids.contains(&win::content_pid(now));
+        let switched = win::person_switching();
+        if act::should_restore_background(target_root, was_front, was_root, now_root, same_app, switched) {
+            if !win::bring_forward(was_front) {
+                win::stop_flashing(was_front);
+            }
+            win::lower_behind(tracked.hwnd, was_front);
+            if now != tracked.hwnd && now != 0 {
+                win::lower_behind(now, was_front);
+            }
+        }
+        win::stop_flashing(tracked.hwnd);
+        let final_root = win::root_of(win::foreground());
+        let adopt = win::finish_synthetic_loan(final_root, true);
+        drop(_loan_reset);
+        drop(_aside);
+        if adopt {
+            self.adopt_front(final_root);
+        }
+        result
+    }
+
+    fn run_ghost_strokes(
+        &self,
+        ghost: &mut win::GhostTarget,
+        family: &[Hwnd],
+        strokes: &[Vec<(f32, f32)>],
+        button: MouseButton,
+    ) -> Result<bool, String> {
+        let points: Vec<(i32, i32)> = strokes.iter().flatten().map(|p| (p.0.round() as i32, p.1.round() as i32)).collect();
+        if let Some((bx, by)) = points.iter().find(|&&(px, py)| !family.iter().any(|w| win::inside(*w, px, py))) {
+            return Err(format!("refused: {bx},{by} on screen is not on this window"));
+        }
+        let (dx, dy) = ghost.ensure_on_screen(&points).map_err(|_| act::NEEDS_REAL.to_string())?;
+        let shifted: Vec<Vec<(f32, f32)>> = if dx == 0 && dy == 0 {
+            strokes.to_vec()
+        } else {
+            strokes
+                .iter()
+                .map(|s| s.iter().map(|&(px, py)| (px + dx as f32, py + dy as f32)).collect())
+                .collect()
+        };
+        let pen = Pen::new().ok_or(act::NO_PEN)?;
+        let mut finished = true;
+        for path in &shifted {
+            let Some(first) = path.first() else { continue };
+            let (sx, sy) = (first.0.round() as i32, first.1.round() as i32);
+            let ghost_cell = std::cell::RefCell::new(&mut *ghost);
+            pen.put_down_ghost(
+                path,
+                button,
+                || ghost_cell.borrow_mut().raise_topmost(family, sx, sy).map_err(map_ghost_raise_err),
+                || ghost_cell.borrow_mut().lower_back(),
+            )?;
+            if !pen.draw_on(path, button, &self.stop, |_, _| {}) {
+                finished = false;
+                break;
+            }
+        }
+        drop(pen);
+        Ok(finished)
     }
 
     fn front_inner<T>(&self, tracked: &Tracked, view: &View, points: &[(i32, i32)], loan: Loan, allow_bring_forward: bool, work: impl FnOnce() -> T) -> Result<T, String> {
@@ -1294,10 +1415,47 @@ impl Service {
     fn click(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, word: &str) -> Reply {
         let extra = flags.triple || flags.middle || flags.back || flags.forward;
         let plain = !flags.right && !flags.double && !extra && flags.with.is_none();
+        // Coordinate click on a minimized WinUI/Paint window: un-minimize invisibly via Ghost-Target
+        // before resolving the window-relative shot point.
+        if !flags.real
+            && !flags.mouse
+            && flags.hold.is_none()
+            && flags.with.is_none()
+            && !extra
+            && is_point(word).is_some()
+            && is_minimized_ghost_pen_target(tracked.hwnd)
+        {
+            return self.ghost_pen(tracked, |ghost| {
+                let Target::Point(x, y) = self.resolve(word, who, tracked, view)? else {
+                    return Err(act::NEEDS_REAL.into());
+                };
+                if !act::needs_pen_at(tracked.hwnd, x, y) {
+                    return act::post_click(tracked.hwnd, x, y, flags.right, flags.double);
+                }
+                let mut family = view.surfaces.clone();
+                family.push(tracked.hwnd);
+                let (dx, dy) = ghost.ensure_on_screen(&[(x, y)]).map_err(|_| act::NEEDS_REAL.to_string())?;
+                let (sx, sy) = (x + dx, y + dy);
+                let pen = Pen::new().ok_or(act::NO_PEN)?;
+                let ghost_cell = std::cell::RefCell::new(&mut *ghost);
+                let ok = pen.tap_ghost(
+                    sx,
+                    sy,
+                    flags.right,
+                    flags.double,
+                    || ghost_cell.borrow_mut().raise_topmost(&family, sx, sy).map_err(map_ghost_raise_err),
+                    || ghost_cell.borrow_mut().lower_back(),
+                )?;
+                drop(pen);
+                if ok { Ok("ghost-pen".into()) } else { Err(act::NEEDS_REAL.into()) }
+            });
+        }
         let (node, (x, y)) = match self.resolve(word, who, tracked, view)? {
             Target::Menu(entry) => return run_menu_entry(tracked.hwnd, &entry),
             Target::Point(x, y) => {
-                self.cursor_on(who, flags, (x, y, 0, 0));
+                if !win::minimized(tracked.hwnd) {
+                    self.cursor_on(who, flags, (x, y, 0, 0));
+                }
                 (None, (x, y))
             }
             Target::Control(id) => {
@@ -1305,7 +1463,9 @@ impl Service {
                 if node_disabled(&node) {
                     return Err("that control is disabled".into());
                 }
-                self.cursor_on(who, flags, rect);
+                if !win::minimized(tracked.hwnd) {
+                    self.cursor_on(who, flags, rect);
+                }
                 (Some(node), act::centre(rect))
             }
         };
@@ -1434,9 +1594,8 @@ impl Service {
                 return pressed.map(|route| format!("{route} on '{}' under {word}", found.parts.name));
             }
         }
-        // WinUI 3 / Store / Paint coordinate clicks: when already in front and uncovered, inject
-        // via `front_if_already`; when in the background and uncovered on screen, temporarily
-        // apply `WS_EX_NOACTIVATE` so synthetic pen input clicks without activating or raising.
+        // WinUI 3 / Store / Paint coordinate clicks: front uncovered -> `FrontPen`; background
+        // uncovered -> `BackgroundNoActivatePen`; covered/off-screen -> `GhostPen`.
         if act::needs_pen_at(tracked.hwnd, x, y) && !act::posts_with_capture(tracked.hwnd) && !win::minimized(tracked.hwnd) && win::inside(tracked.hwnd, x, y) {
             if self.quiet.load(Ordering::Relaxed) {
                 return Err("refused: quiet mode is on (synthetic pen borrows the cursor; run 'deskcrew quiet off' to allow)".into());
@@ -1456,9 +1615,26 @@ impl Service {
                 uncovered,
                 false,
                 false,
+                win::can_ghost_target(tracked.hwnd),
             ) {
                 PenRoute::FrontPen => self.front_if_already(tracked, view, &[(x, y)], Loan::Pen, tap)?,
                 PenRoute::BackgroundNoActivatePen => self.background_pen(tracked, view, &[(x, y)], tap)?,
+                PenRoute::GhostPen => self.ghost_pen(tracked, |ghost| {
+                    let (dx, dy) = ghost.ensure_on_screen(&[(x, y)]).map_err(|_| act::NEEDS_REAL.to_string())?;
+                    let (sx, sy) = (x + dx, y + dy);
+                    let pen = Pen::new().ok_or(act::NO_PEN)?;
+                    let ghost_cell = std::cell::RefCell::new(&mut *ghost);
+                    let ok = pen.tap_ghost(
+                        sx,
+                        sy,
+                        flags.right,
+                        flags.double,
+                        || ghost_cell.borrow_mut().raise_topmost(&family, sx, sy).map_err(map_ghost_raise_err),
+                        || ghost_cell.borrow_mut().lower_back(),
+                    )?;
+                    drop(pen);
+                    if ok { Ok("ghost-pen".into()) } else { Err(act::NEEDS_REAL.into()) }
+                }),
                 PenRoute::Minimized => Err(MINIMIZED_POINT.into()),
                 PenRoute::PaintPaste | PenRoute::NeedsReal => Err(act::NEEDS_REAL.into()),
             };
@@ -2404,18 +2580,22 @@ impl Service {
                     .iter()
                     .filter_map(|s| s.first().map(|p| (p.0.round() as i32, p.1.round() as i32)))
                     .collect();
-                let points_on_screen = points.iter().all(|&(px, py)| win::on_screen(px, py) && family.iter().any(|w| win::inside(*w, px, py)));
+                let points_inside = points.iter().all(|&(px, py)| family.iter().any(|w| win::inside(*w, px, py)));
+                let points_on_screen = points_inside && points.iter().all(|&(px, py)| win::on_screen(px, py));
                 let starts_uncovered = !start_points.is_empty() && start_points.iter().all(|&(px, py)| win::owns_point(&family, px, py));
                 let all_uncovered = points.iter().all(|&(px, py)| win::owns_point(&family, px, py));
                 let is_paint = win::is_paint(tracked.hwnd);
+                let is_minimized = win::minimized(tracked.hwnd);
+                let can_ghost = win::can_ghost_target(tracked.hwnd);
                 match act::choose_pen_route(
-                    win::minimized(tracked.hwnd),
+                    is_minimized,
                     win::front_is(tracked.hwnd, &view.surfaces),
                     points_on_screen,
                     starts_uncovered,
                     all_uncovered,
                     is_paint,
                     paint_paste_ok,
+                    can_ghost,
                 ) {
                     PenRoute::FrontPen => {
                         if self.quiet.load(Ordering::Relaxed) {
@@ -2455,6 +2635,29 @@ impl Service {
                         let route = paint::draw_via_paste(tracked.hwnd, &self.uia, &view.pids, &strokes, flags.fill)?;
                         return Ok(route);
                     }
+                    PenRoute::GhostPen => {
+                        if self.quiet.load(Ordering::Relaxed) {
+                            if !is_minimized && is_paint && paint_paste_ok {
+                                let route = paint::draw_via_paste(tracked.hwnd, &self.uia, &view.pids, &strokes, flags.fill)?;
+                                return Ok(route);
+                            }
+                            return Err("refused: quiet mode is on (synthetic pen borrows the cursor; run 'deskcrew quiet off' to allow)".into());
+                        }
+                        if !modifiers.is_empty() || button == MouseButton::Middle {
+                            return Err(PEN_LIMITS.into());
+                        }
+                        if !is_minimized && !points_inside {
+                            if is_paint && paint_paste_ok {
+                                let route = paint::draw_via_paste(tracked.hwnd, &self.uia, &view.pids, &strokes, flags.fill)?;
+                                return Ok(route);
+                            }
+                            if let Some((bx, by)) = points.iter().find(|&&(px, py)| !family.iter().any(|w| win::inside(*w, px, py))) {
+                                return Err(format!("refused: {bx},{by} on screen is not on this window"));
+                            }
+                        }
+                        let done = self.ghost_pen(tracked, |ghost| self.run_ghost_strokes(ghost, &family, &strokes, button))?;
+                        ("ghost-pen", done)
+                    }
                     PenRoute::Minimized => return Err(MINIMIZED_POINT.into()),
                     PenRoute::NeedsReal => return Err(act::NEEDS_REAL.into()),
                 }
@@ -2479,6 +2682,24 @@ impl Service {
     }
 
     fn drag(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, from: &str, to: &str) -> Reply {
+        if !flags.real && !flags.mouse && is_minimized_ghost_pen_target(tracked.hwnd) {
+            let (button, modifiers) = (flags.mouse_button(), flags.modifiers()?);
+            if self.quiet.load(Ordering::Relaxed) {
+                return Err("refused: quiet mode is on (synthetic pen borrows the cursor; run 'deskcrew quiet off' to allow)".into());
+            }
+            if !modifiers.is_empty() || button == MouseButton::Middle {
+                return Err(PEN_LIMITS.into());
+            }
+            let finished = self.ghost_pen(tracked, |ghost| {
+                let start = self.point_of(from, who, tracked, view)?;
+                let end = self.point_of(to, who, tracked, view)?;
+                let mut family = view.surfaces.clone();
+                family.push(tracked.hwnd);
+                let strokes = vec![real::trace(&[start, end], false)];
+                self.run_ghost_strokes(ghost, &family, &strokes, button)
+            })?;
+            return if finished { Ok("ghost-pen".into()) } else { Err(STOPPED.into()) };
+        }
         let start = self.point_of(from, who, tracked, view)?;
         let end = self.point_of(to, who, tracked, view)?;
         self.overlay.move_to(who, start.0, start.1);
@@ -2486,6 +2707,25 @@ impl Service {
     }
 
     fn draw(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, words: &[String]) -> Reply {
+        if !flags.real && !flags.mouse && is_minimized_ghost_pen_target(tracked.hwnd) {
+            let (button, modifiers) = (flags.mouse_button(), flags.modifiers()?);
+            if self.quiet.load(Ordering::Relaxed) {
+                return Err("refused: quiet mode is on (synthetic pen borrows the cursor; run 'deskcrew quiet off' to allow)".into());
+            }
+            if !modifiers.is_empty() || button == MouseButton::Middle {
+                return Err(PEN_LIMITS.into());
+            }
+            let finished = self.ghost_pen(tracked, |ghost| {
+                let strokes = self.plan_draw(who, flags, tracked, view, words)?;
+                if strokes.iter().flatten().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
+                    return Err("refused: stroke coordinates must be finite".into());
+                }
+                let mut family = view.surfaces.clone();
+                family.push(tracked.hwnd);
+                self.run_ghost_strokes(ghost, &family, &strokes, button)
+            })?;
+            return if finished { Ok("ghost-pen".into()) } else { Err(STOPPED.into()) };
+        }
         let strokes = self.plan_draw(who, flags, tracked, view, words)?;
         let first = strokes[0][0];
         self.overlay.move_to(who, first.0 as i32, first.1 as i32);
@@ -2754,7 +2994,14 @@ impl Service {
         }
         let tracked = self.pick(who, flags.window.as_deref())?;
         // A covered browser window is drawn and takes input while an agent works in it.
-        let _drawn = win::keep_drawn(tracked.hwnd, steps.iter().any(|step| step.words.first().is_some_and(|verb| verb == "draw") || step.words.iter().skip(1).any(|word| is_point(word).is_some())));
+        // Minimized WinUI/Paint targets for draw/drag/click use Ghost-Target directly instead of
+        // `show_off_screen` (which moves the window to HWND_BOTTOM and skips alpha=1 / Z-order restore).
+        let wants_pixels = steps.iter().any(|step| step.words.first().is_some_and(|verb| verb == "draw") || step.words.iter().skip(1).any(|word| is_point(word).is_some()));
+        let defer_to_ghost = !flags.real
+            && !flags.mouse
+            && is_minimized_ghost_pen_target(tracked.hwnd)
+            && steps.iter().all(|step| matches!(step.words.first().map(String::as_str), Some("draw" | "drag" | "click")));
+        let _drawn = win::keep_drawn(tracked.hwnd, wants_pixels && !defer_to_ghost);
         let mut guard = tracked.view.lock().unwrap();
         let view = &mut *guard;
         if !view.read_once {
@@ -2811,7 +3058,7 @@ impl Service {
                     // A minimized window has no picture to tell by, and --real would restore it.
                     None if nothing && win::minimized(tracked.hwnd) => out.push("no control changed; the window is minimized, so its picture could not be checked".into()),
                     None if nothing && routes.iter().any(|r| r == "message") => out.push("nothing changed: ask the person before trying --real (which brings the window forward and takes their focus)".into()),
-                    None if nothing && routes.iter().any(|r| r == "pen" || r == "mouse" || r == "keyboard") => out.push("nothing changed: check with shot".into()),
+                    None if nothing && routes.iter().any(|r| r == "pen" || r == "ghost-pen" || r == "mouse" || r == "keyboard") => out.push("nothing changed: check with shot".into()),
                     None => {}
                 }
             }
@@ -3685,11 +3932,13 @@ fn format_status(stopped: bool, names: &[&str], stop_keys_error: Option<u32>) ->
 pub fn run() {
     crate::overlay::make_aware();
     uia::enter_com();
-    // A window left unable to take focus by a deskcrew that crashed or was killed gets it back, and
-    // a panic now gives windows back before the process aborts.
+    // A window left ghosted or unable to take focus by a deskcrew that crashed or was killed gets
+    // its original style/z-order/placement back, and a panic now restores windows before aborting.
+    win::recover_ghost_targets();
     win::recover_no_activate();
     let earlier = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        win::release_all_ghost_targets();
         win::release_all_no_activate();
         earlier(info);
     }));
