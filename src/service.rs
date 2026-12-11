@@ -1418,7 +1418,6 @@ impl Service {
         let pids = win::app_pids(tracked.hwnd);
         let shell_fg_seq = win::shell_fg_seq();
         let initial_switch = was_front_is_shell || win::has_recent_switch_key() || win::recent_shell_fg();
-        let _lock = win::ForegroundLock::try_take();
         struct AsideReset<'a>(&'a Overlay);
         impl Drop for AsideReset<'_> {
             fn drop(&mut self) {
@@ -1488,6 +1487,7 @@ impl Service {
         for path in &shifted {
             let Some(first) = path.first() else { continue };
             let (sx, sy) = (first.0.round() as i32, first.1.round() as i32);
+            ghost.wait_for_safe_raise(sx, sy, |cx, cy| pen.owns_cursor_pos(cx, cy), || self.active_pen_loan_saw_switch());
             {
                 let ghost_cell = std::cell::RefCell::new(&mut *ghost);
                 pen.put_down_ghost(
@@ -1497,14 +1497,16 @@ impl Service {
                     || ghost_cell.borrow_mut().lower_back(),
                 )?;
             }
-            if !pen.draw_on(path, button, &self.stop, |_, _| {
+            win::drain_mouse_button_edges();
+            let drawn = pen.draw_on(path, button, &self.stop, |_, _| {
                 if !ghost.is_user_adopted()
                     && win::root_of(win::foreground()) == target_root
                     && (self.active_pen_loan_saw_switch() || win::has_recent_switch_key() || win::recent_shell_fg())
                 {
                     ghost.adopt_visible();
                 }
-            }) {
+            });
+            if !drawn {
                 finished = false;
                 break;
             }
@@ -1574,6 +1576,7 @@ impl Service {
                 let (dx, dy) = ghost.ensure_on_screen(&[(x, y)]).map_err(|_| act::NEEDS_REAL.to_string())?;
                 let (sx, sy) = (x + dx, y + dy);
                 let pen = Pen::new().ok_or(act::NO_PEN)?;
+                ghost.wait_for_safe_raise(sx, sy, |cx, cy| pen.owns_cursor_pos(cx, cy), || self.active_pen_loan_saw_switch());
                 let ghost_cell = std::cell::RefCell::new(&mut *ghost);
                 let ok = pen.tap_ghost(
                     sx,
@@ -1583,6 +1586,7 @@ impl Service {
                     || ghost_cell.borrow_mut().raise_topmost(&family, sx, sy).map_err(map_ghost_raise_err),
                     || ghost_cell.borrow_mut().lower_back(),
                 )?;
+                win::drain_mouse_button_edges();
                 drop(pen);
                 if ok { Ok("ghost-pen".into()) } else { Err(act::NEEDS_REAL.into()) }
             });
@@ -1769,6 +1773,7 @@ impl Service {
                     let (dx, dy) = ghost.ensure_on_screen(&[(x, y)]).map_err(|_| act::NEEDS_REAL.to_string())?;
                     let (sx, sy) = (x + dx, y + dy);
                     let pen = Pen::new().ok_or(act::NO_PEN)?;
+                    ghost.wait_for_safe_raise(sx, sy, |cx, cy| pen.owns_cursor_pos(cx, cy), || self.active_pen_loan_saw_switch());
                     let ghost_cell = std::cell::RefCell::new(&mut *ghost);
                     let ok = pen.tap_ghost(
                         sx,
@@ -1778,6 +1783,7 @@ impl Service {
                         || ghost_cell.borrow_mut().raise_topmost(&family, sx, sy).map_err(map_ghost_raise_err),
                         || ghost_cell.borrow_mut().lower_back(),
                     )?;
+                    win::drain_mouse_button_edges();
                     drop(pen);
                     if ok { Ok("ghost-pen".into()) } else { Err(act::NEEDS_REAL.into()) }
                 }),
@@ -4081,6 +4087,7 @@ pub fn run() {
     win::recover_no_activate();
     let earlier = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        win::release_all_foreground_locks();
         win::release_all_ghost_targets();
         win::release_all_no_activate();
         earlier(info);

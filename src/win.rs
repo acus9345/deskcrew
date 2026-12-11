@@ -11,7 +11,10 @@ use windows_sys::{
         Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HWND, LPARAM, POINT, RECT, SetLastError},
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute},
-            Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient},
+            Gdi::{
+                CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, GetWindowRgn, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+                MONITORINFO, MonitorFromWindow, ScreenToClient, SetWindowRgn,
+            },
         },
         System::Threading::{
             AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -2025,6 +2028,224 @@ const GHOST_UNMINIMIZE_SETTLE: Duration = Duration::from_millis(120);
 const GHOST_MOVE_SETTLE: Duration = Duration::from_millis(60);
 const GHOST_SHELL_CLASSES: [&str; 5] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "deskcrew"];
 
+/// How long after a real mouse click or pointer activity inside the target rect Ghost-Target waits
+/// before raising a covered window.
+pub const GHOST_CLICK_SETTLE_MS: u64 = 100;
+/// Bounded wait while the person's cursor is active inside the target rect, a mouse button is down,
+/// or a click happened within `GHOST_CLICK_SETTLE_MS`.
+pub const GHOST_RAISE_MAX_WAIT_MS: u64 = 2000;
+/// Extra bounded grace after `GHOST_RAISE_MAX_WAIT_MS` solely to avoid raising on top of a held
+/// mouse button or a cursor sitting directly over the pen touchdown pinhole.
+pub const GHOST_RAISE_PINHOLE_GRACE_MS: u64 = 200;
+/// Half-extent (in pixels) of the temporary `SetWindowRgn` pinhole around the pen touchdown point.
+pub const GHOST_PINHOLE_HALF_PX: i32 = 4;
+/// Radius around the pen touchdown point avoided during post-timeout grace.
+pub const GHOST_PINHOLE_AVOID_PX: i32 = 24;
+
+/// True when `pt` lies inside `(left, top, right, bottom)`.
+pub fn point_in_rect(pt: (i32, i32), rect: (i32, i32, i32, i32)) -> bool {
+    pt.0 >= rect.0 && pt.0 < rect.2 && pt.1 >= rect.1 && pt.1 < rect.3
+}
+
+/// True when `pt` lies within `radius` pixels (Chebyshev distance) of `touchdown`.
+pub fn point_near_touchdown(pt: (i32, i32), touchdown: (i32, i32), radius: i32) -> bool {
+    let r = radius.max(0) as i64;
+    (pt.0 as i64 - touchdown.0 as i64).abs() <= r && (pt.1 as i64 - touchdown.1 as i64).abs() <= r
+}
+
+/// Pure helper computing a tiny window-relative `CreateRectRgn` pinhole `(left, top, right, bottom)`
+/// around `screen_pt` so clicks anywhere else inside the raised alpha=1 target pass straight through
+/// to the person's window below. Returns `None` if `screen_pt` is outside `win_rect`.
+pub fn compute_pinhole_rgn_rect(
+    win_rect: (i32, i32, i32, i32),
+    screen_pt: (i32, i32),
+    dpi_scale: f32,
+    half_px: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let win_w = win_rect.2.saturating_sub(win_rect.0);
+    let win_h = win_rect.3.saturating_sub(win_rect.1);
+    if win_w <= 0 || win_h <= 0 {
+        return None;
+    }
+    let scale = if dpi_scale.is_finite() && dpi_scale > 0.0 { dpi_scale } else { 1.0 };
+    let rx = ((screen_pt.0 as i64 - win_rect.0 as i64) as f32 / scale).round() as i32;
+    let ry = ((screen_pt.1 as i64 - win_rect.1 as i64) as f32 / scale).round() as i32;
+    let rw = ((win_w as f32) / scale).ceil().max(1.0) as i32;
+    let rh = ((win_h as f32) / scale).ceil().max(1.0) as i32;
+    if rx < 0 || ry < 0 || rx >= rw || ry >= rh {
+        return None;
+    }
+    let h = half_px.max(1);
+    let l = (rx - h).max(0);
+    let t = (ry - h).max(0);
+    let r = (rx + h + 1).min(rw);
+    let b = (ry + h + 1).min(rh);
+    (r > l && b > t).then_some((l, t, r, b))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GhostRaiseGateDecision {
+    RaiseNow,
+    Wait,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GhostRaiseObservation {
+    pub elapsed_ms: u64,
+    pub cursor: Option<(i32, i32)>,
+    pub target_rect: (i32, i32, i32, i32),
+    pub touchdown: (i32, i32),
+    pub mouse_button_down: bool,
+    pub mouse_button_edge: bool,
+}
+
+/// Pure bounded state machine deciding when Ghost-Target may raise `HWND_TOPMOST` without
+/// absorbing the person's clicks or drags inside the covered target's rect.
+#[derive(Clone, Copy, Debug)]
+pub struct GhostRaiseGate {
+    max_wait_ms: u64,
+    pinhole_grace_ms: u64,
+    click_settle_ms: u64,
+    pinhole_avoid_px: i32,
+    last_cursor: Option<(i32, i32)>,
+    last_click_ms: Option<u64>,
+    initial_click_age_ms: Option<u64>,
+    last_in_rect_ms: Option<u64>,
+    last_move_ms: Option<u64>,
+    initialized: bool,
+}
+
+impl GhostRaiseGate {
+    pub fn new(initial_click_age_ms: Option<u64>) -> Self {
+        Self::with_bounds(
+            GHOST_RAISE_MAX_WAIT_MS,
+            GHOST_RAISE_PINHOLE_GRACE_MS,
+            GHOST_CLICK_SETTLE_MS,
+            GHOST_PINHOLE_AVOID_PX,
+            initial_click_age_ms,
+        )
+    }
+
+    pub fn with_bounds(
+        max_wait_ms: u64,
+        pinhole_grace_ms: u64,
+        click_settle_ms: u64,
+        pinhole_avoid_px: i32,
+        initial_click_age_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            max_wait_ms,
+            pinhole_grace_ms,
+            click_settle_ms,
+            pinhole_avoid_px,
+            last_cursor: None,
+            last_click_ms: None,
+            initial_click_age_ms: initial_click_age_ms.filter(|&age| age < click_settle_ms),
+            last_in_rect_ms: None,
+            last_move_ms: None,
+            initialized: false,
+        }
+    }
+
+    pub fn step(&mut self, obs: GhostRaiseObservation) -> GhostRaiseGateDecision {
+        let in_rect = obs.cursor.is_some_and(|pt| point_in_rect(pt, obs.target_rect));
+        let near_pinhole = obs.cursor.is_some_and(|pt| point_near_touchdown(pt, obs.touchdown, self.pinhole_avoid_px));
+        if !self.initialized {
+            self.initialized = true;
+            self.last_cursor = obs.cursor;
+            if obs.mouse_button_down || obs.mouse_button_edge {
+                self.last_click_ms = Some(obs.elapsed_ms);
+                self.initial_click_age_ms = None;
+            }
+            if in_rect {
+                self.last_in_rect_ms = Some(obs.elapsed_ms);
+            }
+        } else {
+            let cursor_moved = obs.cursor.is_some() && self.last_cursor.is_some() && obs.cursor != self.last_cursor;
+            self.last_cursor = obs.cursor;
+            if cursor_moved {
+                self.last_move_ms = Some(obs.elapsed_ms);
+            }
+            if obs.mouse_button_down || obs.mouse_button_edge {
+                self.last_click_ms = Some(obs.elapsed_ms);
+                self.initial_click_age_ms = None;
+            }
+            if !in_rect {
+                self.last_in_rect_ms = None;
+            } else if cursor_moved || self.last_in_rect_ms.is_none() {
+                self.last_in_rect_ms = Some(obs.elapsed_ms);
+            }
+        }
+
+        let recent_click = self
+            .last_click_ms
+            .is_some_and(|at| obs.elapsed_ms.saturating_sub(at) < self.click_settle_ms)
+            || self
+                .initial_click_age_ms
+                .is_some_and(|age| age.saturating_add(obs.elapsed_ms) < self.click_settle_ms);
+        let recent_move = self
+            .last_move_ms
+            .is_some_and(|at| obs.elapsed_ms.saturating_sub(at) < self.click_settle_ms);
+        let active_in_rect =
+            in_rect && self.last_in_rect_ms.is_some_and(|at| obs.elapsed_ms.saturating_sub(at) < self.click_settle_ms);
+
+        if obs.elapsed_ms < self.max_wait_ms {
+            if obs.mouse_button_down || recent_click || recent_move || active_in_rect {
+                GhostRaiseGateDecision::Wait
+            } else {
+                GhostRaiseGateDecision::RaiseNow
+            }
+        } else if obs.elapsed_ms < self.max_wait_ms.saturating_add(self.pinhole_grace_ms) {
+            if obs.mouse_button_down || near_pinhole {
+                GhostRaiseGateDecision::Wait
+            } else {
+                GhostRaiseGateDecision::RaiseNow
+            }
+        } else {
+            GhostRaiseGateDecision::RaiseNow
+        }
+    }
+}
+
+fn poll_mouse_buttons_all() -> (bool, bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+    };
+    let mut down = false;
+    let mut edge = false;
+    for vk in [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2] {
+        let state = unsafe { GetAsyncKeyState(vk as i32) } as u16;
+        down |= (state & 0x8000) != 0;
+        edge |= (state & 0x0001) != 0;
+    }
+    (down, edge)
+}
+
+/// Clear `GetAsyncKeyState` mouse button edges produced by deskcrew's own synthetic pen stroke so
+/// the next stroke's pre-raise gate only reacts to real mouse clicks from the person.
+pub fn drain_mouse_button_edges() {
+    let _ = poll_mouse_buttons_all();
+}
+
+fn has_custom_window_region(hwnd: Hwnd) -> bool {
+    unsafe {
+        let probe = CreateRectRgn(0, 0, 1, 1);
+        if probe.is_null() {
+            return true;
+        }
+        let kind = GetWindowRgn(raw(hwnd), probe);
+        DeleteObject(probe);
+        // GetWindowRgn returns ERROR (0) when the window has no custom region.
+        kind != 0
+    }
+}
+
+fn clear_window_region(hwnd: Hwnd, redraw: bool) {
+    unsafe {
+        SetWindowRgn(raw(hwnd), null_mut(), i32::from(redraw));
+    }
+}
+
 pub fn is_topmost(hwnd: Hwnd) -> bool {
     hwnd != 0 && (unsafe { GetWindowLongPtrW(raw(hwnd), GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST) != 0
 }
@@ -2087,6 +2308,7 @@ pub struct GhostSaved {
     pub orig_min_pos: (i32, i32),
     pub orig_max_pos: (i32, i32),
     pub orig_normal_rect: (i32, i32, i32, i32),
+    pub has_rgn: bool,
 }
 
 static GHOST_TARGETS: std::sync::Mutex<Vec<GhostSaved>> = std::sync::Mutex::new(Vec::new());
@@ -2124,7 +2346,7 @@ pub fn ghost_lines(held: &[GhostSaved]) -> String {
     for s in held {
         let _ = writeln!(
             out,
-            "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
             s.hwnd,
             s.owner_pid,
             encode_hex(&s.class_name),
@@ -2154,6 +2376,7 @@ pub fn ghost_lines(held: &[GhostSaved]) -> String {
             s.orig_normal_rect.1,
             s.orig_normal_rect.2,
             s.orig_normal_rect.3,
+            u8::from(s.has_rgn),
         );
     }
     out
@@ -2203,6 +2426,10 @@ pub fn parse_ghost(text: &str) -> Vec<GhostSaved> {
                 w.next()?.parse::<i32>().ok()?,
                 w.next()?.parse::<i32>().ok()?,
             );
+            let has_rgn = match w.next() {
+                None => false,
+                Some(word) => parse_bool_digit(word)?,
+            };
             (hwnd > 0 && !class_name.is_empty() && w.next().is_none()).then_some(GhostSaved {
                 hwnd,
                 owner_pid,
@@ -2225,6 +2452,7 @@ pub fn parse_ghost(text: &str) -> Vec<GhostSaved> {
                 orig_min_pos,
                 orig_max_pos,
                 orig_normal_rect,
+                has_rgn,
             })
         })
         .collect()
@@ -2788,6 +3016,9 @@ fn restore_ghost_saved_opts(
                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
                 );
             }
+            if saved.has_rgn {
+                clear_window_region(saved.hwnd, false);
+            }
             if saved.moved || (saved.orig_placement_flags & WPF_RESTORETOMAXIMIZED) != 0 {
                 let mut back: WINDOWPLACEMENT = zeroed();
                 back.length = size_of::<WINDOWPLACEMENT>() as u32;
@@ -2847,6 +3078,9 @@ fn restore_ghost_saved_opts(
             }
             if plan.restore_z_order {
                 restore_z_order(saved.hwnd, &saved.z_anchors, saved.was_topmost, true, was_parked_bottom);
+            }
+            if saved.has_rgn {
+                clear_window_region(saved.hwnd, true);
             }
         }
         if plan.restore_layered || include_noactivate {
@@ -2919,9 +3153,12 @@ pub struct GhostTarget {
     saved: GhostSaved,
     invisible: bool,
     raised: bool,
+    has_rgn: bool,
     parked_bottom: bool,
     layered_dirty: bool,
     user_adopted: bool,
+    /// Tight `LockSetForegroundWindow(LSFW_LOCK)` guard held only across `raise_topmost`..`lower_back`.
+    down_fg_lock: Option<ForegroundLock>,
     // Declared after `saved` so `GhostTarget::drop` restores layered/z-order/placement/minimized
     // while `WS_EX_NOACTIVATE` is still active, and then `_no_activate` clears `WS_EX_NOACTIVATE`.
     _no_activate: Option<NoActivate>,
@@ -2986,6 +3223,7 @@ impl GhostTarget {
             orig_min_pos: (wp.ptMinPosition.x, wp.ptMinPosition.y),
             orig_max_pos: (wp.ptMaxPosition.x, wp.ptMaxPosition.y),
             orig_normal_rect: (wp.rcNormalPosition.left, wp.rcNormalPosition.top, wp.rcNormalPosition.right, wp.rcNormalPosition.bottom),
+            has_rgn: false,
         };
 
         // Persist before mutating anything on the window so crashes/kills always recover it.
@@ -3012,15 +3250,18 @@ impl GhostTarget {
             saved,
             invisible: false,
             raised: false,
+            has_rgn: false,
             parked_bottom: false,
             layered_dirty: false,
             user_adopted: false,
+            down_fg_lock: None,
             _no_activate: no_activate,
         };
 
         set_transitions_disabled(root, true);
         let unmin_mode = choose_ghost_unminimize_mode(ghost.saved.was_minimized, ghost._no_activate.is_some());
         if unmin_mode != GhostUnminimizeMode::NotMinimized {
+            let _unmin_fg_lock = ForegroundLock::try_take();
             ghost.make_invisible()?;
             ghost.saved.unminimized = true;
             update_ghost_flags(root, true, |e| {
@@ -3180,26 +3421,151 @@ impl GhostTarget {
         Ok((actual_dx, actual_dy))
     }
 
-    /// Briefly make invisible (if not already) and promote the target to `HWND_TOPMOST` (no
-    /// activation), verifying `family` receives hit-testing at `(x, y)`. Detects elevated/UIAccess
-    /// topmost windows blocking the spot and immediately lowers back on failure.
+    /// Wait (bounded) before raising `HWND_TOPMOST` while the person's real cursor is active
+    /// inside this target's rect, a mouse button is down, or a real click happened within
+    /// `GHOST_CLICK_SETTLE_MS`. Ignores cursor positions left behind by deskcrew's own synthetic
+    /// pen (`is_own_cursor`) and immediately adopts the window if the person switches to it while
+    /// waiting.
+    pub fn wait_for_safe_raise(
+        &mut self,
+        touchdown_x: i32,
+        touchdown_y: i32,
+        is_own_cursor: impl Fn(i32, i32) -> bool,
+        mut saw_switch: impl FnMut() -> bool,
+    ) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        if self.user_adopted {
+            return;
+        }
+        let mut wr: RECT = unsafe { zeroed() };
+        if unsafe { GetWindowRect(raw(self.saved.hwnd), &mut wr) } == 0 {
+            return;
+        }
+        let target_rect = (wr.left, wr.top, wr.right, wr.bottom);
+        let initial_click_age_ms = last_tracked_click_age_ms();
+        let mut gate = GhostRaiseGate::new(initial_click_age_ms);
+        let start = Instant::now();
+        loop {
+            if root_of(foreground()) == self.saved.hwnd
+                && (saw_switch() || person_switching() || has_recent_switch_key() || recent_shell_fg())
+            {
+                self.adopt_visible();
+                return;
+            }
+            let mut pt = POINT { x: 0, y: 0 };
+            let cursor = (unsafe { GetCursorPos(&mut pt) } != 0)
+                .then_some((pt.x, pt.y))
+                .filter(|&(x, y)| !is_own_cursor(x, y));
+            let (mouse_button_down, mouse_button_edge) = poll_mouse_buttons_all();
+            if mouse_button_down || mouse_button_edge {
+                let (pointer_root, pointer_is_shell) = pointer_root_and_shell();
+                let now_ms = clock_ms();
+                let mut tracker = FOCUS_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+                tracker.latch_bits(
+                    SwitchKeyBits {
+                        mouse_down: mouse_button_down,
+                        mouse_edge: mouse_button_edge,
+                        switch_key_down: false,
+                        switch_key_edge: false,
+                    },
+                    pointer_root,
+                    pointer_is_shell,
+                    now_ms,
+                );
+            }
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            match gate.step(GhostRaiseObservation {
+                elapsed_ms,
+                cursor,
+                target_rect,
+                touchdown: (touchdown_x, touchdown_y),
+                mouse_button_down,
+                mouse_button_edge,
+            }) {
+                GhostRaiseGateDecision::RaiseNow => return,
+                GhostRaiseGateDecision::Wait => {
+                    if elapsed_ms < GHOST_RAISE_MAX_WAIT_MS {
+                        thread::sleep(Duration::from_millis(4));
+                    } else {
+                        let spin_start = Instant::now();
+                        while spin_start.elapsed() < Duration::from_millis(1) {
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn clear_pinhole_rgn(&mut self, redraw: bool) {
+        if self.has_rgn {
+            clear_window_region(self.saved.hwnd, redraw);
+            self.has_rgn = false;
+            self.saved.has_rgn = false;
+            update_ghost_flags(self.saved.hwnd, false, |e| {
+                let changed = e.has_rgn;
+                e.has_rgn = false;
+                changed
+            });
+        }
+    }
+
+    /// Briefly make invisible (if not already), restrict hit-testing to a tiny `SetWindowRgn`
+    /// pinhole around `(x, y)` (when the window has no custom region), lock foreground tightly,
+    /// and promote the target to `HWND_TOPMOST` (no activation), verifying `family` receives
+    /// hit-testing at `(x, y)`. Detects elevated/UIAccess topmost windows blocking the spot and
+    /// immediately lowers back on failure.
     pub fn raise_topmost(&mut self, family: &[Hwnd], x: i32, y: i32) -> Result<(), GhostRaiseError> {
         if self.user_adopted && owns_point(family, x, y) {
             return Ok(());
         }
         self.make_invisible().map_err(|_| GhostRaiseError::NotHit)?;
+        let pinhole = if !self.has_rgn && !has_custom_window_region(self.saved.hwnd) {
+            let mut wr: RECT = unsafe { zeroed() };
+            if unsafe { GetWindowRect(raw(self.saved.hwnd), &mut wr) } != 0 {
+                compute_pinhole_rgn_rect((wr.left, wr.top, wr.right, wr.bottom), (x, y), app_scale(self.saved.hwnd), GHOST_PINHOLE_HALF_PX)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.saved.raised = true;
+        if pinhole.is_some() {
+            self.saved.has_rgn = true;
+        }
         update_ghost_flags(self.saved.hwnd, true, |e| {
-            let changed = !e.raised;
+            let changed = !e.raised || (pinhole.is_some() && !e.has_rgn);
             e.raised = true;
+            if pinhole.is_some() {
+                e.has_rgn = true;
+            }
             changed
         });
+        if let Some((rl, rt, rr, rb)) = pinhole {
+            unsafe {
+                let rgn = CreateRectRgn(rl, rt, rr, rb);
+                if !rgn.is_null() {
+                    if SetWindowRgn(raw(self.saved.hwnd), rgn, 0) != 0 {
+                        self.has_rgn = true;
+                        // Commit the pinhole region to DWM while still lowered so promoting to
+                        // HWND_TOPMOST never exposes an unclipped frame to DWM/InputSite hit-testing.
+                        let _ = DwmFlush();
+                    } else {
+                        DeleteObject(rgn);
+                    }
+                }
+            }
+        }
+        self.down_fg_lock = ForegroundLock::try_take();
         // SWP_NOOWNERZORDER | SWP_NOSENDCHANGING prevents owned popups/IME windows from being
         // dragged into the topmost band and avoids WinUI/MSPaintApp WM_WINDOWPOSCHANGING vetoing
         // the temporary HWND_TOPMOST promotion when a non-topmost overlay sits above it.
         let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
         let ok = unsafe { SetWindowPos(raw(self.saved.hwnd), HWND_TOPMOST, 0, 0, 0, 0, flags) } != 0;
         if !ok {
+            self.down_fg_lock = None;
+            self.clear_pinhole_rgn(false);
             if !self.saved.unminimized && !self.saved.moved {
                 self.restore_visible();
             }
@@ -3208,7 +3574,20 @@ impl GhostTarget {
         self.raised = true;
         self.parked_bottom = false;
         if owns_point(family, x, y) {
+            // Commit the temporary HWND_TOPMOST Z-order and pinhole region to DWM's hit-test tree
+            // before injecting synthetic POINTER_DOWN so WinUI/DWM targets never miss the touchdown
+            // and leak a click onto the person's window underneath.
+            unsafe { let _ = DwmFlush(); };
             return Ok(());
+        }
+        // If the pinhole region missed due to an unusual DPI/client mapping, fall back to full
+        // window hit-testing before declaring the point blocked.
+        if self.has_rgn {
+            self.clear_pinhole_rgn(false);
+            if owns_point(family, x, y) {
+                unsafe { let _ = DwmFlush(); };
+                return Ok(());
+            }
         }
         let blocked_topmost = unsafe {
             let hit = WindowFromPoint(POINT { x, y });
@@ -3240,11 +3619,13 @@ impl GhostTarget {
     /// visible right away rather than staying alpha=1 until the stroke finishes.
     pub fn adopt_visible(&mut self) {
         self.user_adopted = true;
+        self.down_fg_lock = None;
         let _ = self._no_activate.take();
         if !self.saved.was_topmost && is_topmost(self.saved.hwnd) {
             let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
             unsafe { SetWindowPos(raw(self.saved.hwnd), HWND_NOTOPMOST, 0, 0, 0, 0, flags) };
         }
+        self.clear_pinhole_rgn(true);
         if self.raised {
             self.raised = false;
             update_ghost_flags(self.saved.hwnd, false, |e| {
@@ -3261,6 +3642,8 @@ impl GhostTarget {
     /// and immediately restore their original alpha / `WS_EX_LAYERED` before `draw_on` runs.
     pub fn lower_back(&mut self) {
         if !self.raised {
+            self.down_fg_lock = None;
+            self.clear_pinhole_rgn(false);
             return;
         }
         if root_of(foreground()) == self.saved.hwnd
@@ -3271,6 +3654,12 @@ impl GhostTarget {
         }
         if self.saved.unminimized || self.saved.moved {
             lower_to_bottom(self.saved.hwnd);
+            if self.has_rgn {
+                // Commit the lowered Z-order to DWM before clearing the pinhole back to full size.
+                unsafe { let _ = DwmFlush(); };
+            }
+            self.clear_pinhole_rgn(false);
+            self.down_fg_lock = None;
             self.raised = false;
             self.parked_bottom = true;
             update_ghost_flags(self.saved.hwnd, false, |e| {
@@ -3281,6 +3670,13 @@ impl GhostTarget {
             return;
         }
         restore_z_order(self.saved.hwnd, &self.saved.z_anchors, self.saved.was_topmost, true, false);
+        if self.has_rgn {
+            // Commit the lowered Z-order to DWM before restoring the full window region so DWM
+            // hit-testing never sees the full window still at HWND_TOPMOST.
+            unsafe { let _ = DwmFlush(); };
+        }
+        self.clear_pinhole_rgn(true);
+        self.down_fg_lock = None;
         self.raised = false;
         update_ghost_flags(self.saved.hwnd, false, |e| {
             let changed = e.raised;
@@ -3293,6 +3689,8 @@ impl GhostTarget {
 
 impl Drop for GhostTarget {
     fn drop(&mut self) {
+        self.down_fg_lock = None;
+        self.clear_pinhole_rgn(false);
         let z_touched = self.raised || self.saved.unminimized || self.saved.moved;
         let was_parked_bottom = self.parked_bottom;
         let restore_layered = self.layered_dirty;
@@ -3415,12 +3813,23 @@ static LOCKS: std::sync::Mutex<(usize, bool)> = std::sync::Mutex::new((0, false)
 
 impl Drop for ForegroundLock {
     fn drop(&mut self) {
-        let mut held = LOCKS.lock().unwrap();
-        held.0 -= 1;
+        let mut held = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        held.0 = held.0.saturating_sub(1);
         if held.0 == 0 && held.1 {
             unsafe { LockSetForegroundWindow(LSFW_UNLOCK) };
             held.1 = false;
         }
+    }
+}
+
+/// For the panic hook: unlock `LockSetForegroundWindow` if deskcrew currently holds it. Never blocks.
+pub fn release_all_foreground_locks() {
+    if let Ok(mut held) = LOCKS.try_lock() {
+        if held.1 {
+            unsafe { LockSetForegroundWindow(LSFW_UNLOCK) };
+            held.1 = false;
+        }
+        held.0 = 0;
     }
 }
 
@@ -3736,6 +4145,13 @@ static FOCUS_TRACKER: std::sync::Mutex<FocusTracker> = std::sync::Mutex::new(Foc
     pending_mouse_edge: false,
     pending_switch_edge: false,
 });
+
+/// Age in milliseconds of the most recent real mouse click observed by `FOCUS_TRACKER`, if any.
+fn last_tracked_click_age_ms() -> Option<u64> {
+    let now_ms = clock_ms();
+    let tracker = FOCUS_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    tracker.last_mouse_click_on.map(|(_, _, at)| now_ms.saturating_sub(at))
+}
 
 /// Reset transient switch edges (for example after synthetic `SendInput` returns or before parking).
 pub fn prime_focus_tracker(front_root: Hwnd, preserve_recent_input: bool) {
@@ -4734,6 +5150,7 @@ mod tests {
                 orig_min_pos: (-1, -1),
                 orig_max_pos: (-1, -1),
                 orig_normal_rect: (-400, 120, 600, 820),
+                has_rgn: true,
             },
             GhostSaved {
                 hwnd: 0x99999,
@@ -4757,6 +5174,7 @@ mod tests {
                 orig_min_pos: (-32000, -32000),
                 orig_max_pos: (-8, -8),
                 orig_normal_rect: (100, 80, 1100, 780),
+                has_rgn: false,
             },
         ];
         let text = ghost_lines(&records);
@@ -4948,5 +5366,142 @@ mod tests {
         let shift_d = compute_on_screen_shift((3400, 100, 4200, 700), &[(3700, 300), (4000, 400)], &dual, Some((1920, 0, 1920, 1080))).unwrap();
         assert_eq!(shift_d, (-360, 0));
         assert!(3700 + shift_d.0 >= 1920 && 4000 + shift_d.0 < 3840);
+    }
+
+    #[test]
+    fn point_rect_and_pinhole_geometry_handle_boundaries_dpi_and_overflow() {
+        let rect = (150, 120, 1206, 870);
+        assert!(point_in_rect((150, 120), rect));
+        assert!(point_in_rect((1205, 869), rect));
+        assert!(!point_in_rect((149, 120), rect));
+        assert!(!point_in_rect((1206, 120), rect));
+        assert!(!point_in_rect((150, 870), rect));
+        assert!(point_in_rect((-100, -50), (-200, -100, 0, 0)));
+
+        assert!(point_near_touchdown((300, 400), (300, 400), 24));
+        assert!(point_near_touchdown((324, 376), (300, 400), 24));
+        assert!(!point_near_touchdown((325, 400), (300, 400), 24));
+        assert!(!point_near_touchdown((i32::MAX, i32::MIN), (i32::MIN, i32::MAX), 24));
+
+        // Normal 1.0x DPI pinhole: 9x9 centered at (300 - 150, 400 - 120) = (150, 280).
+        assert_eq!(compute_pinhole_rgn_rect(rect, (300, 400), 1.0, 4), Some((146, 276, 155, 285)));
+        // Clamped cleanly at top-left and bottom-right edges.
+        assert_eq!(compute_pinhole_rgn_rect(rect, (150, 120), 1.0, 4), Some((0, 0, 5, 5)));
+        assert_eq!(compute_pinhole_rgn_rect(rect, (1205, 869), 1.0, 4), Some((1051, 745, 1056, 750)));
+        // High-DPI app scaling (2.0x) scales window-relative coordinates down cleanly.
+        assert_eq!(compute_pinhole_rgn_rect((100, 100, 500, 500), (300, 300), 2.0, 4), Some((96, 96, 105, 105)));
+        // Invalid scale falls back to 1.0; out-of-rect point or degenerate rect returns None.
+        assert_eq!(compute_pinhole_rgn_rect(rect, (300, 400), f32::NAN, 4), Some((146, 276, 155, 285)));
+        assert_eq!(compute_pinhole_rgn_rect(rect, (149, 400), 1.0, 4), None);
+        assert_eq!(compute_pinhole_rgn_rect(rect, (1206, 400), 1.0, 4), None);
+        assert_eq!(compute_pinhole_rgn_rect((100, 100, 100, 500), (100, 200), 1.0, 4), None);
+    }
+
+    fn raise_obs(
+        elapsed_ms: u64,
+        cursor: Option<(i32, i32)>,
+        mouse_button_down: bool,
+        mouse_button_edge: bool,
+    ) -> GhostRaiseObservation {
+        GhostRaiseObservation {
+            elapsed_ms,
+            cursor,
+            target_rect: (150, 120, 1206, 870),
+            touchdown: (300, 400),
+            mouse_button_down,
+            mouse_button_edge,
+        }
+    }
+
+    #[test]
+    fn ghost_raise_gate_raises_immediately_when_idle_outside_rect() {
+        let mut gate = GhostRaiseGate::new(None);
+        assert_eq!(gate.step(raise_obs(0, Some((50, 50)), false, false)), GhostRaiseGateDecision::RaiseNow);
+        // Old click (>= 100 ms) also allows immediate raise.
+        let mut old_click = GhostRaiseGate::new(Some(GHOST_CLICK_SETTLE_MS));
+        assert_eq!(old_click.step(raise_obs(0, Some((50, 50)), false, false)), GhostRaiseGateDecision::RaiseNow);
+        // None cursor (e.g. own synthetic pen cursor filtered out) with no clicks raises immediately.
+        let mut own_pen = GhostRaiseGate::new(None);
+        assert_eq!(own_pen.step(raise_obs(0, None, false, false)), GhostRaiseGateDecision::RaiseNow);
+    }
+
+    #[test]
+    fn ghost_raise_gate_waits_for_recent_click_and_button_down() {
+        // Pre-existing click 40 ms ago waits until 60 ms more elapse (total 100 ms).
+        let mut gate = GhostRaiseGate::new(Some(40));
+        assert_eq!(gate.step(raise_obs(0, Some((50, 50)), false, false)), GhostRaiseGateDecision::Wait);
+        assert_eq!(gate.step(raise_obs(59, Some((50, 50)), false, false)), GhostRaiseGateDecision::Wait);
+        assert_eq!(gate.step(raise_obs(60, Some((50, 50)), false, false)), GhostRaiseGateDecision::RaiseNow);
+
+        // Fresh click edge resets the 100 ms settle window; held button keeps waiting while down.
+        let mut click_gate = GhostRaiseGate::new(None);
+        assert_eq!(click_gate.step(raise_obs(0, Some((50, 50)), true, true)), GhostRaiseGateDecision::Wait);
+        assert_eq!(click_gate.step(raise_obs(50, Some((50, 50)), true, false)), GhostRaiseGateDecision::Wait);
+        assert_eq!(click_gate.step(raise_obs(149, Some((50, 50)), false, false)), GhostRaiseGateDecision::Wait);
+        assert_eq!(click_gate.step(raise_obs(150, Some((50, 50)), false, false)), GhostRaiseGateDecision::RaiseNow);
+    }
+
+    #[test]
+    fn ghost_raise_gate_waits_for_cursor_inside_rect_to_leave_or_settle() {
+        // Cursor starts inside rect and moves out to click another window -> settles 100 ms after move before raising.
+        let mut leave = GhostRaiseGate::new(None);
+        assert_eq!(leave.step(raise_obs(0, Some((500, 420)), false, false)), GhostRaiseGateDecision::Wait);
+        assert_eq!(leave.step(raise_obs(20, Some((80, 80)), false, false)), GhostRaiseGateDecision::Wait);
+        assert_eq!(leave.step(raise_obs(119, Some((80, 80)), false, false)), GhostRaiseGateDecision::Wait);
+        assert_eq!(leave.step(raise_obs(120, Some((80, 80)), false, false)), GhostRaiseGateDecision::RaiseNow);
+
+        // Stationary cursor inside rect settles after 100 ms instead of blocking for 2 s.
+        let mut stationary = GhostRaiseGate::new(None);
+        assert_eq!(stationary.step(raise_obs(0, Some((500, 420)), false, false)), GhostRaiseGateDecision::Wait);
+        assert_eq!(stationary.step(raise_obs(99, Some((500, 420)), false, false)), GhostRaiseGateDecision::Wait);
+        assert_eq!(stationary.step(raise_obs(100, Some((500, 420)), false, false)), GhostRaiseGateDecision::RaiseNow);
+
+        // Moving cursor inside rect keeps extending settle until it stops or hits max_wait_ms.
+        let mut moving = GhostRaiseGate::new(None);
+        for step in 0..40 {
+            let t = step * 50;
+            assert_eq!(moving.step(raise_obs(t, Some((500 + step as i32, 420)), false, false)), GhostRaiseGateDecision::Wait);
+        }
+        assert_eq!(moving.step(raise_obs(GHOST_RAISE_MAX_WAIT_MS, Some((540, 420)), false, false)), GhostRaiseGateDecision::RaiseNow);
+    }
+
+    #[test]
+    fn ghost_raise_gate_bounds_50hz_click_storm_and_applies_pinhole_grace() {
+        // Continuous 50 Hz clicking away from touchdown waits up to 2000 ms, then raises on the first button-up sample.
+        let mut storm = GhostRaiseGate::new(None);
+        for i in 0..100 {
+            let t = i * 20;
+            assert_eq!(storm.step(raise_obs(t, Some((500, 420)), false, true)), GhostRaiseGateDecision::Wait);
+        }
+        assert_eq!(storm.step(raise_obs(2000, Some((500, 420)), true, true)), GhostRaiseGateDecision::Wait);
+        assert_eq!(storm.step(raise_obs(2005, Some((500, 420)), false, false)), GhostRaiseGateDecision::RaiseNow);
+
+        // During the 200 ms post-timeout grace, a cursor sitting on top of the touchdown pinhole waits until it moves off or grace expires.
+        let mut pinhole = GhostRaiseGate::new(None);
+        assert_eq!(pinhole.step(raise_obs(0, Some((302, 398)), false, true)), GhostRaiseGateDecision::Wait);
+        assert_eq!(pinhole.step(raise_obs(2000, Some((302, 398)), false, false)), GhostRaiseGateDecision::Wait);
+        assert_eq!(pinhole.step(raise_obs(2199, Some((302, 398)), false, false)), GhostRaiseGateDecision::Wait);
+        assert_eq!(pinhole.step(raise_obs(2200, Some((302, 398)), false, false)), GhostRaiseGateDecision::RaiseNow);
+
+        // Moving off the pinhole during grace lets it raise right away.
+        let mut move_off = GhostRaiseGate::new(None);
+        assert_eq!(move_off.step(raise_obs(0, Some((300, 400)), false, true)), GhostRaiseGateDecision::Wait);
+        assert_eq!(move_off.step(raise_obs(2000, Some((300, 400)), false, false)), GhostRaiseGateDecision::Wait);
+        assert_eq!(move_off.step(raise_obs(2015, Some((450, 480)), false, false)), GhostRaiseGateDecision::RaiseNow);
+    }
+
+    #[test]
+    fn parse_ghost_accepts_legacy_29_field_and_new_30_field_records() {
+        let hex = encode_hex("MSPaintApp");
+        let legacy = format!("111 222 {hex} 2097408 0 0 255 0 0 333,444 0 1 1 0 1 10 20 800 600 0 2 0 0 -1 -1 10 20 800 600\n");
+        let with_rgn = format!("111 222 {hex} 2097408 0 0 255 0 0 333,444 0 1 1 0 1 10 20 800 600 0 2 0 0 -1 -1 10 20 800 600 1\n");
+        let bad_rgn = format!("111 222 {hex} 2097408 0 0 255 0 0 333,444 0 1 1 0 1 10 20 800 600 0 2 0 0 -1 -1 10 20 800 600 2\n");
+        let p_legacy = parse_ghost(&legacy);
+        assert_eq!(p_legacy.len(), 1);
+        assert!(!p_legacy[0].has_rgn);
+        let p_rgn = parse_ghost(&with_rgn);
+        assert_eq!(p_rgn.len(), 1);
+        assert!(p_rgn[0].has_rgn);
+        assert!(parse_ghost(&bad_rgn).is_empty());
     }
 }

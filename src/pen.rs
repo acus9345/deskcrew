@@ -21,12 +21,19 @@ const PRESSURE: u32 = 512;
 const SPEED: f32 = 4000.0;
 const SETTLE: Duration = Duration::from_millis(30);
 const PRESS: Duration = Duration::from_millis(40);
-/// Brief topmost window for Ghost-Target pen down (~10 ms actual wall-clock while topmost before
-/// lowering, using `precise_wait` to avoid Windows' 15.6 ms `thread::sleep` quantum inflating the
-/// window to ~31–47 ms and absorbing rapid clicks).
-const GHOST_HOVER_SETTLE: Duration = Duration::from_millis(4);
+/// Brief topmost settle for Ghost-Target pen down (after `raise_topmost`'s `DwmFlush`, ~8 ms of
+/// pointer settle while topmost behind a 9x9 `SetWindowRgn` pinhole before lowering, using
+/// `precise_wait` to avoid Windows' 15.6 ms `thread::sleep` quantum). If win32k's input thread is
+/// momentarily busy and has not yet moved the pointer to the touchdown spot after
+/// `GHOST_DOWN_SETTLE`, wait up to `GHOST_DOWN_MAX_SETTLE` so `POINTER_DOWN` cannot land on the
+/// person's window after lowering.
+const GHOST_HOVER_SETTLE: Duration = Duration::from_millis(2);
 const GHOST_DOWN_SETTLE: Duration = Duration::from_millis(6);
+const GHOST_DOWN_MAX_SETTLE: Duration = Duration::from_millis(8);
 const GHOST_POST_LOWER_PRESS: Duration = Duration::from_millis(20);
+/// Recheck delay after `SetCursorPos` in `Pen::drop` to catch a late-arriving synthetic `POINTER_UP`
+/// cursor update from win32k without fighting real cursor motion by the person.
+const CURSOR_RECHECK: Duration = Duration::from_millis(15);
 /// Minimum interval between consecutive `InjectSyntheticPointerInput` calls: win32k rejects
 /// sub-millisecond bursts with `ERROR_INVALID_PARAMETER` (87).
 const MIN_PACKET_GAP: Duration = Duration::from_millis(1);
@@ -52,6 +59,22 @@ fn near(a: POINT, b: POINT) -> bool {
 
 fn should_restore_cursor(now: POINT, sent: Option<POINT>, prev_sent: Option<POINT>, observed: Option<POINT>) -> bool {
     sent.is_some_and(|p| near(now, p)) || prev_sent.is_some_and(|p| near(now, p)) || observed.is_some_and(|p| near(now, p))
+}
+
+/// Wait at least `min_wait` after `POINTER_DOWN`, then if win32k has not yet applied the synthetic
+/// pointer coordinates to the cursor (e.g. while another window's click/activation is draining),
+/// wait briefly up to `max_wait` so `lower_back` does not expose the person's window underneath an
+/// in-flight `POINTER_DOWN`.
+fn wait_for_pen_down_arrival(x: i32, y: i32, min_wait: Duration, max_wait: Duration) {
+    let start = Instant::now();
+    precise_wait(min_wait);
+    let target = POINT { x, y };
+    while start.elapsed() < max_wait {
+        if pointer().is_some_and(|p| near(p, target)) {
+            break;
+        }
+        std::hint::spin_loop();
+    }
 }
 
 fn pointer() -> Option<POINT> {
@@ -210,10 +233,17 @@ impl Pen {
         finished
     }
 
-    /// Touch down for Ghost-Target: waits for a gap in the person's input while the window is
-    /// still lowered, invokes `before_down` to raise the window `HWND_TOPMOST` only across hover +
-    /// `POINTER_DOWN` (~25 ms), and always invokes `after_down` to lower it back immediately once
-    /// win32k captures the stroke.
+    /// True if `(x, y)` matches where this pen itself last moved the OS cursor (rather than the
+    /// person moving the mouse).
+    pub fn owns_cursor_pos(&self, x: i32, y: i32) -> bool {
+        self.sent.get().is_some()
+            && should_restore_cursor(POINT { x, y }, self.sent.get(), self.prev_sent.get(), self.observed.get())
+    }
+
+    /// Touch down for Ghost-Target: caller gates raise timing via `GhostTarget::wait_for_safe_raise`,
+    /// then `put_down_ghost` invokes `before_down` to raise the window `HWND_TOPMOST` only across
+    /// hover + `POINTER_DOWN` (~5 ms) and always invokes `after_down` to lower it back immediately
+    /// once win32k captures the stroke.
     pub fn put_down_ghost(
         &self,
         path: &[(f32, f32)],
@@ -222,7 +252,6 @@ impl Pen {
         after_down: impl FnOnce(),
     ) -> Result<(), String> {
         let Some(first) = path.first() else { return Ok(()) };
-        crate::real::wait_for_quiet();
         if self.sent.get().is_none() {
             self.pointer.set(pointer());
         }
@@ -242,7 +271,9 @@ impl Pen {
         }
         precise_wait(GHOST_HOVER_SETTLE);
         let pressed = self.press(x, y, pen_button(button));
-        precise_wait(GHOST_DOWN_SETTLE);
+        if pressed {
+            wait_for_pen_down_arrival(x, y, GHOST_DOWN_SETTLE, GHOST_DOWN_MAX_SETTLE);
+        }
         drop(guard);
         if !pressed {
             let _ = self.send(x, y, POINTER_FLAG_UPDATE, 0);
@@ -252,8 +283,9 @@ impl Pen {
         Ok(())
     }
 
-    /// Press (or double-press) for Ghost-Target: waits for idle input while lowered, raises the
-    /// window only across each `POINTER_DOWN`, and lowers it immediately before `POINTER_UP`.
+    /// Press (or double-press) for Ghost-Target: caller gates raise timing via
+    /// `GhostTarget::wait_for_safe_raise`, then `tap_ghost` raises the window only across each
+    /// `POINTER_DOWN` (~5 ms) and lowers it immediately before `POINTER_UP`.
     pub fn tap_ghost(
         &self,
         x: i32,
@@ -263,7 +295,6 @@ impl Pen {
         mut before_down: impl FnMut() -> Result<(), String>,
         mut after_down: impl FnMut(),
     ) -> Result<bool, String> {
-        crate::real::wait_for_quiet();
         if self.sent.get().is_none() {
             self.pointer.set(pointer());
         }
@@ -285,7 +316,9 @@ impl Pen {
                     precise_wait(GHOST_HOVER_SETTLE);
                 }
                 let ok = self.press(x, y, button);
-                precise_wait(GHOST_DOWN_SETTLE);
+                if ok {
+                    wait_for_pen_down_arrival(x, y, GHOST_DOWN_SETTLE, GHOST_DOWN_MAX_SETTLE);
+                }
                 ok
             };
             if !pressed {
@@ -315,10 +348,19 @@ impl Drop for Pen {
         {
             // Let any in-flight synthetic pointer event drain so it cannot move the cursor after SetCursorPos.
             thread::sleep(SETTLE);
-            if let Some(now) = pointer()
-                && should_restore_cursor(now, self.sent.get(), self.prev_sent.get(), self.observed.get())
-            {
-                unsafe { SetCursorPos(orig.x, orig.y) };
+            if let Some(now) = pointer() {
+                if should_restore_cursor(now, self.sent.get(), self.prev_sent.get(), self.observed.get()) {
+                    unsafe { SetCursorPos(orig.x, orig.y) };
+                } else if !near(now, orig) {
+                    return;
+                }
+                thread::sleep(CURSOR_RECHECK);
+                if let Some(later) = pointer()
+                    && !near(later, orig)
+                    && should_restore_cursor(later, self.sent.get(), self.prev_sent.get(), self.observed.get())
+                {
+                    unsafe { SetCursorPos(orig.x, orig.y) };
+                }
             }
         }
     }
