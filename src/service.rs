@@ -658,6 +658,7 @@ struct PenLoan {
     was_root: Hwnd,
     target_root: Hwnd,
     target_pids: Vec<u32>,
+    shell_fg_seq: u64,
     saw_switch: bool,
 }
 
@@ -665,7 +666,12 @@ struct PenLoanGuard<'a>(&'a Mutex<Home>);
 
 impl PenLoanGuard<'_> {
     fn saw_switch(&self) -> bool {
-        self.0.lock().unwrap().pen_loan.as_ref().is_some_and(|l| l.saw_switch)
+        self.0
+            .lock()
+            .unwrap()
+            .pen_loan
+            .as_ref()
+            .is_some_and(|l| l.saw_switch || win::shell_fg_since(l.shell_fg_seq))
     }
 }
 
@@ -1093,7 +1099,7 @@ impl Service {
                         && (fg_root == loan.target_root
                             || loan.target_pids.contains(&win::pid(fg))
                             || loan.target_pids.contains(&win::content_pid(fg)));
-                    let fg_is_shell = win::is_shell_switch_window(fg);
+                    let fg_is_shell = win::is_shell_switch_window(fg) || win::shell_fg_since(loan.shell_fg_seq);
                     let (switch_key_down, switch_key_edge) = win::poll_pen_loan_switch_keys();
                     if win::pen_loan_saw_switch(
                         loan.was_root,
@@ -1287,12 +1293,13 @@ impl Service {
         let was_front_is_shell = win::is_shell_switch_window(was_front);
         let target_root = win::root_of(tracked.hwnd);
         let pids = win::app_pids(tracked.hwnd);
-        let initial_switch = was_front_is_shell || win::has_recent_switch_key();
+        let shell_fg_seq = win::shell_fg_seq();
+        let initial_switch = was_front_is_shell || win::has_recent_switch_key() || win::recent_shell_fg();
         let _lock = win::ForegroundLock::try_take();
         let no_activate = win::NoActivate::apply(tracked.hwnd).map_err(|_| act::NEEDS_REAL.to_string())?;
         // Pause focus restore while synthetic pen input runs, but keep watching Alt/Win keys,
         // shell switchers, and foreground changes so a mid-stroke person switch always wins.
-        let pen_loan = self.enter_pen_loan(was_root, target_root, pids.clone(), initial_switch);
+        let pen_loan = self.enter_pen_loan(was_root, target_root, pids.clone(), shell_fg_seq, initial_switch);
         let result = work();
         drop(no_activate);
         self.finish_background_pen_focus(tracked, &pids, was_front, was_root, was_front_is_shell, target_root, pen_loan.saw_switch());
@@ -1300,17 +1307,39 @@ impl Service {
         Ok(result)
     }
 
-    fn enter_pen_loan(&self, was_root: Hwnd, target_root: Hwnd, target_pids: Vec<u32>, initial_switch: bool) -> PenLoanGuard<'_> {
+    fn enter_pen_loan(
+        &self,
+        was_root: Hwnd,
+        target_root: Hwnd,
+        target_pids: Vec<u32>,
+        shell_fg_seq: u64,
+        initial_switch: bool,
+    ) -> PenLoanGuard<'_> {
         {
             let mut home = self.home.lock().unwrap();
             home.on_loan = true;
             home.panel = None;
-            home.pen_loan = Some(PenLoan { was_root, target_root, target_pids, saw_switch: initial_switch });
+            home.pen_loan = Some(PenLoan {
+                was_root,
+                target_root,
+                target_pids,
+                shell_fg_seq,
+                saw_switch: initial_switch,
+            });
         }
         if let Some(keeper) = self.keeper.get() {
             keeper.unpark();
         }
         PenLoanGuard(&self.home)
+    }
+
+    fn active_pen_loan_saw_switch(&self) -> bool {
+        self.home
+            .lock()
+            .unwrap()
+            .pen_loan
+            .as_ref()
+            .is_some_and(|l| l.saw_switch || win::shell_fg_since(l.shell_fg_seq))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1366,6 +1395,8 @@ impl Service {
                 let final_root = win::root_of(win::foreground());
                 if win::finish_synthetic_loan(final_root, true) {
                     self.adopt_front(final_root);
+                } else if person_switched {
+                    win::note_switch_activity();
                 }
             }
         }
@@ -1385,7 +1416,8 @@ impl Service {
         let was_front_is_shell = win::is_shell_switch_window(was_front);
         let target_root = win::root_of(tracked.hwnd);
         let pids = win::app_pids(tracked.hwnd);
-        let initial_switch = was_front_is_shell || win::has_recent_switch_key();
+        let shell_fg_seq = win::shell_fg_seq();
+        let initial_switch = was_front_is_shell || win::has_recent_switch_key() || win::recent_shell_fg();
         let _lock = win::ForegroundLock::try_take();
         struct AsideReset<'a>(&'a Overlay);
         impl Drop for AsideReset<'_> {
@@ -1397,7 +1429,7 @@ impl Service {
         let _aside = AsideReset(&self.overlay);
         // Pause focus restore while Ghost-Target runs, while still monitoring Alt/Win keys,
         // shell switchers, and foreground changes so a mid-stroke person switch always wins.
-        let pen_loan = self.enter_pen_loan(was_root, target_root, pids.clone(), initial_switch);
+        let pen_loan = self.enter_pen_loan(was_root, target_root, pids.clone(), shell_fg_seq, initial_switch);
         let mut ghost = win::GhostTarget::enter(tracked.hwnd).map_err(|_| act::NEEDS_REAL.to_string())?;
         let result = work(&mut ghost);
         let (switch_key_down, switch_key_edge) = win::poll_pen_loan_switch_keys();
@@ -1406,7 +1438,8 @@ impl Service {
         let fg_before_same = fg_before_drop == tracked.hwnd
             || pids.contains(&win::pid(fg_before_drop))
             || pids.contains(&win::content_pid(fg_before_drop));
-        let switched_before_drop = pen_loan.saw_switch()
+        let switched_before_drop = ghost.is_user_adopted()
+            || pen_loan.saw_switch()
             || win::pen_loan_saw_switch(
                 was_root,
                 target_root,
@@ -1451,17 +1484,27 @@ impl Service {
         };
         let pen = Pen::new().ok_or(act::NO_PEN)?;
         let mut finished = true;
+        let target_root = ghost.hwnd();
         for path in &shifted {
             let Some(first) = path.first() else { continue };
             let (sx, sy) = (first.0.round() as i32, first.1.round() as i32);
-            let ghost_cell = std::cell::RefCell::new(&mut *ghost);
-            pen.put_down_ghost(
-                path,
-                button,
-                || ghost_cell.borrow_mut().raise_topmost(family, sx, sy).map_err(map_ghost_raise_err),
-                || ghost_cell.borrow_mut().lower_back(),
-            )?;
-            if !pen.draw_on(path, button, &self.stop, |_, _| {}) {
+            {
+                let ghost_cell = std::cell::RefCell::new(&mut *ghost);
+                pen.put_down_ghost(
+                    path,
+                    button,
+                    || ghost_cell.borrow_mut().raise_topmost(family, sx, sy).map_err(map_ghost_raise_err),
+                    || ghost_cell.borrow_mut().lower_back(),
+                )?;
+            }
+            if !pen.draw_on(path, button, &self.stop, |_, _| {
+                if !ghost.is_user_adopted()
+                    && win::root_of(win::foreground()) == target_root
+                    && (self.active_pen_loan_saw_switch() || win::has_recent_switch_key() || win::recent_shell_fg())
+                {
+                    ghost.adopt_visible();
+                }
+            }) {
                 finished = false;
                 break;
             }

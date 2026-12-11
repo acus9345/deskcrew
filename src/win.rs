@@ -20,14 +20,14 @@ use windows_sys::{
         UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
         UI::WindowsAndMessaging::{
             BringWindowToTop, ChildWindowFromPointEx, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, EnumChildWindows,
-            EnumWindows, GUITHREADINFO, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetLayeredWindowAttributes,
+            EnumWindows, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetLayeredWindowAttributes,
             GetWindowPlacement, GA_ROOT, GW_HWNDPREV, GW_OWNER, GetAncestor, GetDlgCtrlID, GetMenu, GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW,
             GetParent, GetSubMenu, GetWindow, GetWindowLongPtrW, HMENU, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, LWA_ALPHA, MF_BYPOSITION, MF_DISABLED, MF_GRAYED, MF_SEPARATOR,
             GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
             IsWindow, IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
-            SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
             SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, SwitchToThisWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
-            WPF_SETMINPOSITION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WindowFromPoint,
+            WPF_SETMINPOSITION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_VISIBLE, WindowFromPoint,
         },
     },
     core::BOOL,
@@ -1852,31 +1852,67 @@ pub fn recovery_matches_window(saved_pid: u32, saved_class: &str, actual_exists:
     actual_exists && actual_pid == saved_pid && !saved_class.is_empty() && actual_class == saved_class
 }
 
-/// Windows that have `WS_EX_NOACTIVATE` from deskcrew right now, with their process ids and class names.
-static NO_ACTIVATE: std::sync::Mutex<Vec<(Hwnd, u32, String)>> = std::sync::Mutex::new(Vec::new());
+/// Pure computation of the extended window style to apply in [`NoActivate::apply`].
+///
+/// Returns `None` if `WS_EX_NOACTIVATE` is already set. Otherwise returns `Some((new_ex, added_appwindow))`,
+/// pairing `WS_EX_APPWINDOW` with `WS_EX_NOACTIVATE` in the same `SetWindowLongPtrW` call for normal
+/// unowned non-tool windows that lack `WS_EX_APPWINDOW` (e.g. Paint, Snipping Tool, Notepad) so the
+/// Windows shell never drops or reorders their taskbar button or removes them from Alt+Tab.
+pub fn compute_no_activate_exstyle(ex: isize, has_owner: bool) -> Option<(isize, bool)> {
+    let bits = ex as u32;
+    if (bits & WS_EX_NOACTIVATE) != 0 {
+        return None;
+    }
+    let add_appwindow = (bits & WS_EX_APPWINDOW) == 0 && (bits & WS_EX_TOOLWINDOW) == 0 && !has_owner;
+    let added_mask = WS_EX_NOACTIVATE | if add_appwindow { WS_EX_APPWINDOW } else { 0 };
+    Some((ex | added_mask as isize, add_appwindow))
+}
+
+/// Pure computation of the extended window style to restore when releasing [`NoActivate`].
+/// Clears `WS_EX_NOACTIVATE` and (when `added_appwindow` is true) `WS_EX_APPWINDOW` atomically so
+/// `WS_EX_NOACTIVATE` is never left set without `WS_EX_APPWINDOW` and the original exstyle is restored.
+pub fn restore_no_activate_exstyle(current: isize, added_appwindow: bool) -> Option<isize> {
+    let clear_mask = WS_EX_NOACTIVATE | if added_appwindow { WS_EX_APPWINDOW } else { 0 };
+    if (current as u32 & clear_mask) == 0 {
+        return None;
+    }
+    Some(current & !(clear_mask as isize))
+}
+
+/// Windows that have `WS_EX_NOACTIVATE` from deskcrew right now, with their process ids, class names,
+/// and whether deskcrew also paired `WS_EX_APPWINDOW` to preserve their taskbar/Alt+Tab entry.
+static NO_ACTIVATE: std::sync::Mutex<Vec<(Hwnd, u32, String, bool)>> = std::sync::Mutex::new(Vec::new());
 
 fn no_activate_file() -> std::path::PathBuf {
     std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join(".deskcrew").join("noactivate.txt")
 }
 
-/// One `hwnd pid class_hex` line per window that has the bit from deskcrew.
-fn no_activate_lines(held: &[(Hwnd, u32, String)]) -> String {
-    held.iter().map(|(hwnd, pid, cls)| format!("{hwnd} {pid} {}\n", encode_hex(cls))).collect()
+/// One `hwnd pid class_hex added_appwindow` line per window that has the bit from deskcrew.
+fn no_activate_lines(held: &[(Hwnd, u32, String, bool)]) -> String {
+    held.iter()
+        .map(|(hwnd, pid, cls, added_appwindow)| format!("{hwnd} {pid} {} {}\n", encode_hex(cls), u8::from(*added_appwindow)))
+        .collect()
 }
 
-fn parse_no_activate(text: &str) -> Vec<(Hwnd, u32, String)> {
+fn parse_no_activate(text: &str) -> Vec<(Hwnd, u32, String, bool)> {
     text.lines()
         .filter_map(|line| {
             let mut words = line.split_whitespace();
             let hwnd = words.next()?.parse::<Hwnd>().ok()?;
             let pid = words.next()?.parse::<u32>().ok()?;
             let cls = decode_hex(words.next()?)?;
-            (hwnd > 0 && !cls.is_empty() && words.next().is_none()).then_some((hwnd, pid, cls))
+            let added_appwindow = match words.next() {
+                None => false,
+                Some("0") => false,
+                Some("1") => true,
+                Some(_) => return None,
+            };
+            (hwnd > 0 && !cls.is_empty() && words.next().is_none()).then_some((hwnd, pid, cls, added_appwindow))
         })
         .collect()
 }
 
-fn save_no_activate(held: &[(Hwnd, u32, String)]) {
+fn save_no_activate(held: &[(Hwnd, u32, String, bool)]) {
     let file = no_activate_file();
     if held.is_empty() {
         let _ = std::fs::remove_file(&file);
@@ -1885,18 +1921,22 @@ fn save_no_activate(held: &[(Hwnd, u32, String)]) {
     }
 }
 
-/// Take `WS_EX_NOACTIVATE` off a window, if it still belongs to the same process and window class.
-fn clear_no_activate(hwnd: Hwnd, owner: u32, expected_class: &str) {
+/// Take `WS_EX_NOACTIVATE` (and any paired `WS_EX_APPWINDOW`) off a window, if it still belongs to
+/// the same process and window class.
+fn clear_no_activate(hwnd: Hwnd, owner: u32, expected_class: &str, added_appwindow: bool) {
     if !recovery_matches_window(owner, expected_class, exists(hwnd), pid(hwnd), &class(hwnd)) {
         return;
     }
     unsafe {
         SetLastError(0);
         let current = GetWindowLongPtrW(raw(hwnd), GWL_EXSTYLE);
-        if (current == 0 && GetLastError() != 0) || (current as u32 & WS_EX_NOACTIVATE) == 0 {
+        if current == 0 && GetLastError() != 0 {
             return;
         }
-        SetWindowLongPtrW(raw(hwnd), GWL_EXSTYLE, current & !(WS_EX_NOACTIVATE as isize));
+        let Some(restored) = restore_no_activate_exstyle(current, added_appwindow) else {
+            return;
+        };
+        SetWindowLongPtrW(raw(hwnd), GWL_EXSTYLE, restored);
         SetWindowPos(raw(hwnd), null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 }
@@ -1904,8 +1944,8 @@ fn clear_no_activate(hwnd: Hwnd, owner: u32, expected_class: &str) {
 /// For the panic hook: give back every window that has the bit from deskcrew. Never blocks.
 pub fn release_all_no_activate() {
     if let Ok(mut held) = NO_ACTIVATE.try_lock() {
-        for (hwnd, owner, cls) in held.drain(..) {
-            clear_no_activate(hwnd, owner, &cls);
+        for (hwnd, owner, cls, added_appwindow) in held.drain(..) {
+            clear_no_activate(hwnd, owner, &cls, added_appwindow);
         }
         save_no_activate(&[]);
     }
@@ -1915,8 +1955,8 @@ pub fn release_all_no_activate() {
 pub fn recover_no_activate() {
     let file = no_activate_file();
     if let Ok(text) = std::fs::read_to_string(&file) {
-        for (hwnd, owner, cls) in parse_no_activate(&text) {
-            clear_no_activate(hwnd, owner, &cls);
+        for (hwnd, owner, cls, added_appwindow) in parse_no_activate(&text) {
+            clear_no_activate(hwnd, owner, &cls, added_appwindow);
         }
     }
     let _ = std::fs::remove_file(&file);
@@ -1939,17 +1979,18 @@ impl NoActivate {
             if ex == 0 && GetLastError() != 0 {
                 return Err("could not read window style".into());
             }
-            if (ex as u32 & WS_EX_NOACTIVATE) != 0 {
+            let has_owner = !GetWindow(raw(root), GW_OWNER).is_null();
+            let Some((new_ex, added_appwindow)) = compute_no_activate_exstyle(ex, has_owner) else {
                 return Ok(NoActivate { hwnd: root, applied: false });
-            }
-            // Listed before the bit is set, so a crash between the two still gets it cleared.
+            };
+            // Listed before the bits are set, so a crash between the two still gets them cleared.
             {
                 let mut held = NO_ACTIVATE.lock().unwrap_or_else(|e| e.into_inner());
-                held.push((root, owner, class_name));
+                held.push((root, owner, class_name, added_appwindow));
                 save_no_activate(&held);
             }
             SetLastError(0);
-            let prev = SetWindowLongPtrW(raw(root), GWL_EXSTYLE, ex | WS_EX_NOACTIVATE as isize);
+            let prev = SetWindowLongPtrW(raw(root), GWL_EXSTYLE, new_ex);
             if prev == 0 && GetLastError() != 0 {
                 forget_no_activate(root);
                 return Err("could not apply WS_EX_NOACTIVATE to window".into());
@@ -1960,12 +2001,12 @@ impl NoActivate {
     }
 }
 
-fn forget_no_activate(hwnd: Hwnd) -> Option<(u32, String)> {
+fn forget_no_activate(hwnd: Hwnd) -> Option<(u32, String, bool)> {
     let mut held = NO_ACTIVATE.lock().unwrap_or_else(|e| e.into_inner());
-    let at = held.iter().position(|(h, _, _)| *h == hwnd)?;
-    let (_, owner, cls) = held.remove(at);
+    let at = held.iter().position(|(h, _, _, _)| *h == hwnd)?;
+    let (_, owner, cls, added_appwindow) = held.remove(at);
     save_no_activate(&held);
-    Some((owner, cls))
+    Some((owner, cls, added_appwindow))
 }
 
 impl Drop for NoActivate {
@@ -1973,8 +2014,8 @@ impl Drop for NoActivate {
         if !self.applied {
             return;
         }
-        if let Some((owner, cls)) = forget_no_activate(self.hwnd) {
-            clear_no_activate(self.hwnd, owner, &cls);
+        if let Some((owner, cls, added_appwindow)) = forget_no_activate(self.hwnd) {
+            clear_no_activate(self.hwnd, owner, &cls, added_appwindow);
         }
     }
 }
@@ -2199,10 +2240,10 @@ fn save_ghost_targets(held: &[GhostSaved]) {
 }
 
 /// Compute the restored `GWL_EXSTYLE` value from the current style and saved original style,
-/// modifying only `WS_EX_LAYERED` (and `WS_EX_NOACTIVATE` when `include_noactivate` is true) so
-/// unrelated style changes made by the app are preserved.
+/// modifying only `WS_EX_LAYERED` (and `WS_EX_NOACTIVATE | WS_EX_APPWINDOW` when
+/// `include_noactivate` is true) so unrelated style changes made by the app are preserved.
 pub fn restored_exstyle(current: isize, orig: isize, include_noactivate: bool) -> isize {
-    let mask = if include_noactivate { WS_EX_LAYERED | WS_EX_NOACTIVATE } else { WS_EX_LAYERED } as isize;
+    let mask = if include_noactivate { WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_APPWINDOW } else { WS_EX_LAYERED } as isize;
     (current & !mask) | (orig & mask)
 }
 
@@ -2557,11 +2598,12 @@ fn restore_layered_style(saved: &GhostSaved, include_noactivate: bool) {
 }
 
 /// Pure decision for how `GhostTarget::enter` un-minimizes an iconic window without triggering
-/// win32k's visible-iconic activation path when `GUITHREADINFO.hwndActive == root`.
+/// win32k's visible-iconic activation path when `GUITHREADINFO.hwndActive == root`, and without
+/// calling `SWP_HIDEWINDOW` (which would drop and reorder the taskbar button).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GhostUnminimizeMode {
     NotMinimized,
-    HideThenShowNoActivate,
+    ClearVisibleStyleThenShowNoActivate,
     ShowNoActivateOnly,
 }
 
@@ -2569,9 +2611,83 @@ pub fn choose_ghost_unminimize_mode(was_minimized: bool, has_no_activate: bool) 
     if !was_minimized {
         GhostUnminimizeMode::NotMinimized
     } else if has_no_activate {
-        GhostUnminimizeMode::HideThenShowNoActivate
+        GhostUnminimizeMode::ClearVisibleStyleThenShowNoActivate
     } else {
         GhostUnminimizeMode::ShowNoActivateOnly
+    }
+}
+
+/// Clear `WS_VISIBLE` directly in `GWL_STYLE` without calling `SetWindowPos(SWP_HIDEWINDOW)`.
+/// Unlike `SWP_HIDEWINDOW`, this does not fire `HSHELL_WINDOWDESTROYED` or drop/reorder the
+/// window's taskbar button, yet causes the immediately following `ShowWindow(SW_SHOWNOACTIVATE)`
+/// to take win32k's hidden-to-visible restore path instead of the visible-iconic path that steals
+/// foreground when `GUITHREADINFO.hwndActive == root`.
+unsafe fn clear_ws_visible_style(hwnd: Hwnd) {
+    unsafe {
+        SetLastError(0);
+        let style = GetWindowLongPtrW(raw(hwnd), GWL_STYLE);
+        if !(style == 0 && GetLastError() != 0) && (style as u32 & WS_VISIBLE) != 0 {
+            SetWindowLongPtrW(raw(hwnd), GWL_STYLE, style & !(WS_VISIBLE as isize));
+        }
+    }
+}
+
+/// Pure decision for which window `ITaskbarList::ActivateTab` should highlight on the taskbar
+/// after `clear_ws_visible_style` + `ShowWindow(SW_SHOWNOACTIVATE)`.
+///
+/// When a minimized target holds `GUITHREADINFO.hwndActive == target_root`, that hidden-to-visible
+/// restore emits a spurious `HSHELL_WINDOWACTIVATED(target_root)` to Explorer even though
+/// `GetForegroundWindow()` never leaves the person's window. Without resyncing Explorer's active
+/// tab back to the real foreground window, a subsequent mid-stroke click on `target_root`'s taskbar
+/// button makes Explorer think `target_root` is already active and minimize it instead of bringing
+/// it forward.
+///
+/// Returns `None` when the person is inside a shell switcher or has already switched to
+/// `target_root`, `Some(0)` when the desktop or no real window is foreground (clearing the active
+/// taskbar highlight), and `Some(current_fg_root)` otherwise.
+pub fn choose_taskbar_active_tab(
+    target_root: Hwnd,
+    current_fg_root: Hwnd,
+    fg_is_shell: bool,
+    fg_is_desktop: bool,
+) -> Option<Hwnd> {
+    if fg_is_shell || (target_root != 0 && current_fg_root == target_root) {
+        return None;
+    }
+    if fg_is_desktop || current_fg_root == 0 {
+        return Some(0);
+    }
+    Some(current_fg_root)
+}
+
+fn activate_taskbar_tab(hwnd: Hwnd) {
+    use windows::Win32::Foundation::HWND as WinHWND;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = hr.is_ok();
+        if let Ok(list) = CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+            && list.HrInit().is_ok()
+        {
+            let _ = list.ActivateTab(WinHWND(hwnd as *mut _));
+        }
+        if need_uninit {
+            CoUninitialize();
+        }
+    }
+}
+
+/// Resync Explorer's active taskbar tab to the real foreground window after an invisible
+/// `clear_ws_visible_style` + `ShowWindow(SW_SHOWNOACTIVATE)` restore. Does not activate or change
+/// `GetForegroundWindow()`.
+fn sync_taskbar_active_tab(target_root: Hwnd) {
+    let fg = foreground();
+    let fg_root = root_of(fg);
+    let fg_is_shell = is_shell_switch_window(fg);
+    let fg_is_desktop = fg_root != 0 && matches!(class(fg_root).as_str(), "Progman" | "WorkerW");
+    if let Some(tab) = choose_taskbar_active_tab(target_root, fg_root, fg_is_shell, fg_is_desktop) {
+        activate_taskbar_tab(tab);
     }
 }
 
@@ -2641,20 +2757,24 @@ fn restore_ghost_saved_opts(
         // Keep transitions off while reversing position/minimize state so there is no animation.
         set_transitions_disabled(saved.hwnd, true);
         if plan.re_minimize {
-            if include_noactivate && (saved.orig_exstyle as u32 & WS_EX_NOACTIVATE) == 0 {
+            if include_noactivate {
                 SetLastError(0);
                 let cur = GetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE);
-                if !(cur == 0 && GetLastError() != 0) && (cur as u32 & WS_EX_NOACTIVATE) != 0 {
-                    SetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE, cur & !(WS_EX_NOACTIVATE as isize));
-                    SetWindowPos(
-                        raw(saved.hwnd),
-                        null_mut(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    );
+                if !(cur == 0 && GetLastError() != 0) {
+                    let mask = (WS_EX_NOACTIVATE | WS_EX_APPWINDOW) as isize;
+                    let restored = (cur & !mask) | (saved.orig_exstyle & mask);
+                    if restored != cur {
+                        SetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE, restored);
+                        SetWindowPos(
+                            raw(saved.hwnd),
+                            null_mut(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
+                    }
                 }
             }
             if !saved.was_topmost && is_topmost(saved.hwnd) {
@@ -2685,22 +2805,19 @@ fn restore_ghost_saved_opts(
                     SetWindowPlacement(raw(saved.hwnd), &back);
                 } else {
                     // Restore normal rect invisibly first, then minimize with SW_SHOWMINNOACTIVE
-                    // so Windows preserves ptMinPosition (-32000, -32000) and flags=0 identically.
-                    if minimized(saved.hwnd) {
-                        SetWindowPos(
-                            raw(saved.hwnd),
-                            null_mut(),
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-                        );
+                    // so Windows preserves ptMinPosition (-32000, -32000) and flags=0 identically
+                    // without sending SWP_HIDEWINDOW (which would drop/reorder the taskbar button).
+                    let cleared_vis = minimized(saved.hwnd);
+                    if cleared_vis {
+                        clear_ws_visible_style(saved.hwnd);
                     }
                     back.flags = 0;
                     back.showCmd = SW_SHOWNOACTIVATE as u32;
                     SetWindowPlacement(raw(saved.hwnd), &back);
                     ShowWindow(raw(saved.hwnd), SW_SHOWMINNOACTIVE);
+                    if cleared_vis {
+                        sync_taskbar_active_tab(saved.hwnd);
+                    }
                 }
             } else {
                 ShowWindow(raw(saved.hwnd), SW_SHOWMINNOACTIVE);
@@ -2912,19 +3029,9 @@ impl GhostTarget {
                 changed
             });
             unsafe {
-                if unmin_mode == GhostUnminimizeMode::HideThenShowNoActivate {
-                    // Hide while WS_EX_NOACTIVATE + alpha=1 are set so ShowWindow(SW_SHOWNOACTIVATE)
-                    // takes win32k's hidden-to-visible restore path instead of the visible-iconic
-                    // path that steals foreground when GUITHREADINFO.hwndActive == root.
-                    SetWindowPos(
-                        raw(root),
-                        null_mut(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-                    );
+                let clear_vis = unmin_mode == GhostUnminimizeMode::ClearVisibleStyleThenShowNoActivate;
+                if clear_vis {
+                    clear_ws_visible_style(root);
                 }
                 ShowWindow(raw(root), SW_SHOWNOACTIVATE);
                 // Lower immediately so the un-minimized ghost never sits at the top swallowing clicks.
@@ -2934,11 +3041,23 @@ impl GhostTarget {
                     thread::sleep(Duration::from_millis(10));
                 }
                 if minimized(root) {
+                    if clear_vis {
+                        sync_taskbar_active_tab(root);
+                    }
                     return Err("could not un-minimize window for ghost pen".into());
                 }
                 lower_to_bottom(root);
+                if clear_vis {
+                    // Resync Explorer's active taskbar tab immediately and again after settle so
+                    // any async HSHELL_WINDOWACTIVATED from clear_ws_visible_style + ShowWindow
+                    // cannot leave Explorer thinking the target is active and minimizing on click.
+                    sync_taskbar_active_tab(root);
+                }
                 ghost.parked_bottom = true;
                 thread::sleep(GHOST_UNMINIMIZE_SETTLE);
+                if clear_vis {
+                    sync_taskbar_active_tab(root);
+                }
                 let _ = DwmFlush();
             }
         }
@@ -3065,6 +3184,9 @@ impl GhostTarget {
     /// activation), verifying `family` receives hit-testing at `(x, y)`. Detects elevated/UIAccess
     /// topmost windows blocking the spot and immediately lowers back on failure.
     pub fn raise_topmost(&mut self, family: &[Hwnd], x: i32, y: i32) -> Result<(), GhostRaiseError> {
+        if self.user_adopted && owns_point(family, x, y) {
+            return Ok(());
+        }
         self.make_invisible().map_err(|_| GhostRaiseError::NotHit)?;
         self.saved.raised = true;
         update_ghost_flags(self.saved.hwnd, true, |e| {
@@ -3097,11 +3219,41 @@ impl GhostTarget {
         Err(if blocked_topmost { GhostRaiseError::BlockedByTopmost } else { GhostRaiseError::NotHit })
     }
 
+    pub fn hwnd(&self) -> Hwnd {
+        self.saved.hwnd
+    }
+
+    pub fn is_user_adopted(&self) -> bool {
+        self.user_adopted
+    }
+
     /// Mark that the person intentionally switched foreground to this target mid-stroke, so
     /// [`GhostTarget::drop`] restores opacity/styles and demotes temporary topmost without
     /// re-minimizing, moving off-screen, or pushing it behind other windows.
     pub fn mark_user_adopted(&mut self) {
         self.user_adopted = true;
+    }
+
+    /// Immediately adopt the target after the person switches to it mid-stroke (via taskbar click
+    /// or Alt+Tab): clear `WS_EX_NOACTIVATE` (and any paired `WS_EX_APPWINDOW`), demote temporary
+    /// topmost if active, and restore opacity immediately so a minimized/moved target becomes
+    /// visible right away rather than staying alpha=1 until the stroke finishes.
+    pub fn adopt_visible(&mut self) {
+        self.user_adopted = true;
+        let _ = self._no_activate.take();
+        if !self.saved.was_topmost && is_topmost(self.saved.hwnd) {
+            let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
+            unsafe { SetWindowPos(raw(self.saved.hwnd), HWND_NOTOPMOST, 0, 0, 0, 0, flags) };
+        }
+        if self.raised {
+            self.raised = false;
+            update_ghost_flags(self.saved.hwnd, false, |e| {
+                let changed = e.raised;
+                e.raised = false;
+                changed
+            });
+        }
+        self.restore_visible();
     }
 
     /// Lower the target back out of `HWND_TOPMOST`: un-minimized or moved windows park back at
@@ -3111,19 +3263,10 @@ impl GhostTarget {
         if !self.raised {
             return;
         }
-        if root_of(foreground()) == self.saved.hwnd && (self.user_adopted || person_switching() || has_recent_switch_key()) {
-            self.user_adopted = true;
-            if !self.saved.was_topmost && is_topmost(self.saved.hwnd) {
-                let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
-                unsafe { SetWindowPos(raw(self.saved.hwnd), HWND_NOTOPMOST, 0, 0, 0, 0, flags) };
-            }
-            self.raised = false;
-            update_ghost_flags(self.saved.hwnd, false, |e| {
-                let changed = e.raised;
-                e.raised = false;
-                changed
-            });
-            self.restore_visible();
+        if root_of(foreground()) == self.saved.hwnd
+            && (self.user_adopted || person_switching() || has_recent_switch_key() || recent_shell_fg())
+        {
+            self.adopt_visible();
             return;
         }
         if self.saved.unminimized || self.saved.moved {
@@ -3994,15 +4137,54 @@ fn worked_in(hwnd: Hwnd) -> bool {
     WORKED.lock().unwrap().iter().any(|(pid, at)| *pid == app && at.elapsed() < FLASHES_WATCHED_FOR)
 }
 
+/// Monotonic count of `EVENT_SYSTEM_FOREGROUND` transitions onto Windows shell switching surfaces
+/// (taskbar, taskbar thumbnails, Alt+Tab switcher, `ForegroundStaging`), recorded by
+/// [`watch_flashes`] so even sub-millisecond taskbar clicks are never missed by polling.
+static SHELL_FG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `clock_ms() + 1` of the most recent shell-switch foreground event, or `0` if none seen yet.
+static LAST_SHELL_FG_MS_PLUS1: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pure decision: true if a shell switching surface became foreground since `start_seq` or within
+/// `SWITCH_GRACE_MS` of `now_ms`.
+pub fn shell_switch_observed(start_seq: u64, current_seq: u64, last_shell_ms: Option<u64>, now_ms: u64) -> bool {
+    current_seq != start_seq || last_shell_ms.is_some_and(|at| now_ms.saturating_sub(at) <= SWITCH_GRACE_MS)
+}
+
+pub fn shell_fg_seq() -> u64 {
+    SHELL_FG_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn last_shell_fg_ms() -> Option<u64> {
+    let raw = LAST_SHELL_FG_MS_PLUS1.load(std::sync::atomic::Ordering::Acquire);
+    raw.checked_sub(1)
+}
+
+/// True if a shell switching surface (taskbar/Alt+Tab) fired `EVENT_SYSTEM_FOREGROUND` within
+/// `SWITCH_GRACE_MS`.
+pub fn recent_shell_fg() -> bool {
+    let seq = shell_fg_seq();
+    shell_switch_observed(seq, seq, last_shell_fg_ms(), clock_ms())
+}
+
+/// True if a shell switching surface fired `EVENT_SYSTEM_FOREGROUND` after `start_seq` was captured
+/// (or within `SWITCH_GRACE_MS`).
+pub fn shell_fg_since(start_seq: u64) -> bool {
+    shell_switch_observed(start_seq, shell_fg_seq(), last_shell_fg_ms(), clock_ms())
+}
+
 /// Windows flashes an app's taskbar button when the app tries to come forward and is not allowed
 /// to. Apps do that after an agent's input, though the person never asked for them, so those
-/// flashes are put out as soon as the shell reports them.
+/// flashes are put out as soon as the shell reports them. Also hooks `EVENT_SYSTEM_FOREGROUND`
+/// on the same message loop to catch brief taskbar/Alt+Tab shell switches without polling gaps.
 pub fn watch_flashes() {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW,
         TranslateMessage, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
+    const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+    const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
     static SHELL_MESSAGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     const HSHELL_FLASH: usize = 0x8006;
     unsafe extern "system" fn heard(hwnd: HWND, message: u32, w: usize, l: LPARAM) -> isize {
@@ -4020,6 +4202,20 @@ pub fn watch_flashes() {
         }
         unsafe { DefWindowProcW(hwnd, message, w, l) }
     }
+    unsafe extern "system" fn on_foreground_event(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        hwnd: HWND,
+        _id_object: i32,
+        _id_child: i32,
+        _thread_id: u32,
+        _time_ms: u32,
+    ) {
+        if !hwnd.is_null() && is_shell_switch_window(hwnd as Hwnd) {
+            LAST_SHELL_FG_MS_PLUS1.store(clock_ms().saturating_add(1), std::sync::atomic::Ordering::Release);
+            SHELL_FG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
     thread::spawn(|| unsafe {
         let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
         let module = GetModuleHandleW(null_mut());
@@ -4030,11 +4226,22 @@ pub fn watch_flashes() {
         kind.lpszClassName = class.as_ptr();
         RegisterClassW(&kind);
         let window = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), module, null_mut());
-        if window.is_null() {
-            return;
-        }
-        SHELL_MESSAGE.store(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()), std::sync::atomic::Ordering::Relaxed);
-        if RegisterShellHookWindow(window) == 0 {
+        let shell_ok = if !window.is_null() {
+            SHELL_MESSAGE.store(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()), std::sync::atomic::Ordering::Relaxed);
+            RegisterShellHookWindow(window) != 0
+        } else {
+            false
+        };
+        let fg_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(on_foreground_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        if !shell_ok && fg_hook.is_null() {
             return;
         }
         let mut message: MSG = zeroed();
@@ -4109,17 +4316,73 @@ mod tests {
     }
 
     #[test]
+    fn no_activate_exstyle_pairs_and_restores_appwindow_only_when_appropriate() {
+        // Paint / Snipping Tool (0x00200100) and Notepad (0x00000110): unowned non-tool without WS_EX_APPWINDOW.
+        for orig in [0x0020_0100_isize, 0x0000_0110_isize] {
+            let (applied, added_appwindow) = compute_no_activate_exstyle(orig, false).unwrap();
+            assert!(added_appwindow);
+            assert_eq!(applied, orig | WS_EX_NOACTIVATE as isize | WS_EX_APPWINDOW as isize);
+            assert_eq!(restore_no_activate_exstyle(applied, added_appwindow), Some(orig));
+            // Unrelated style bits set meanwhile by the app are preserved on restore.
+            let with_extra = applied | 0x0000_0200;
+            assert_eq!(restore_no_activate_exstyle(with_extra, added_appwindow), Some(orig | 0x0000_0200));
+        }
+
+        // Window already having WS_EX_APPWINDOW keeps it on restore.
+        let has_app = 0x0004_0100_isize;
+        let (applied_app, added_app) = compute_no_activate_exstyle(has_app, false).unwrap();
+        assert!(!added_app);
+        assert_eq!(applied_app, has_app | WS_EX_NOACTIVATE as isize);
+        assert_eq!(restore_no_activate_exstyle(applied_app, added_app), Some(has_app));
+
+        // Tool window or owned dialog must NOT get a spurious taskbar button via WS_EX_APPWINDOW.
+        let tool = 0x0000_0100_isize | WS_EX_TOOLWINDOW as isize;
+        let (applied_tool, added_tool) = compute_no_activate_exstyle(tool, false).unwrap();
+        assert!(!added_tool);
+        assert_eq!(applied_tool, tool | WS_EX_NOACTIVATE as isize);
+        assert_eq!(restore_no_activate_exstyle(applied_tool, added_tool), Some(tool));
+
+        let (applied_owned, added_owned) = compute_no_activate_exstyle(0x0000_0100, true).unwrap();
+        assert!(!added_owned);
+        assert_eq!(applied_owned, 0x0000_0100 | WS_EX_NOACTIVATE as isize);
+        assert_eq!(restore_no_activate_exstyle(applied_owned, added_owned), Some(0x0000_0100));
+
+        // Already having WS_EX_NOACTIVATE is a no-op.
+        assert_eq!(compute_no_activate_exstyle(0x0020_0100 | WS_EX_NOACTIVATE as isize, false), None);
+        // Restore with none of the targeted bits set is a no-op.
+        assert_eq!(restore_no_activate_exstyle(0x0020_0100, true), None);
+        assert_eq!(restore_no_activate_exstyle(0x0004_0100, false), None);
+    }
+
+    #[test]
     fn no_activate_list_round_trips_and_skips_bad_lines() {
         let held = vec![
-            (1234, 56, "MSPaintApp".to_string()),
-            (98765, 4321, "Intermediate D3D Window".to_string()),
+            (1234, 56, "MSPaintApp".to_string(), true),
+            (98765, 4321, "Intermediate D3D Window".to_string(), false),
         ];
         assert_eq!(parse_no_activate(&no_activate_lines(&held)), held);
         let valid_hex = encode_hex("Notepad");
         let noisy = format!(
-            "12 34 {valid_hex}\nzero\n0 5 {valid_hex}\n7 8\n12 34 nothex\n12 34 abc\n8 9 {valid_hex} 10\n -1 2 {valid_hex}\n"
+            "12 34 {valid_hex}\n\
+             15 36 {valid_hex} 1\n\
+             16 37 {valid_hex} 0\n\
+             zero\n\
+             0 5 {valid_hex} 1\n\
+             7 8\n\
+             12 34 nothex 1\n\
+             12 34 abc 0\n\
+             8 9 {valid_hex} 2\n\
+             8 9 {valid_hex} 1 extra\n\
+             -1 2 {valid_hex} 1\n"
         );
-        assert_eq!(parse_no_activate(&noisy), vec![(12, 34, "Notepad".to_string())]);
+        assert_eq!(
+            parse_no_activate(&noisy),
+            vec![
+                (12, 34, "Notepad".to_string(), false),
+                (15, 36, "Notepad".to_string(), true),
+                (16, 37, "Notepad".to_string(), false),
+            ]
+        );
         assert!(parse_no_activate("").is_empty());
     }
 
@@ -4319,11 +4582,36 @@ mod tests {
     }
 
     #[test]
-    fn ghost_unminimize_mode_hides_before_show_when_no_activate_is_held() {
+    fn shell_switch_observed_detects_seq_advance_and_grace_window() {
+        assert!(!shell_switch_observed(5, 5, None, 1000));
+        // Sequence counter advancing always proves a shell switch occurred, even past grace window.
+        assert!(shell_switch_observed(5, 6, None, 1000));
+        assert!(shell_switch_observed(5, 6, Some(10), 5000));
+        // Same sequence counter still honors recent shell switch within SWITCH_GRACE_MS (including t=0).
+        assert!(shell_switch_observed(5, 5, Some(0), 0));
+        assert!(shell_switch_observed(5, 5, Some(1000), 1000 + SWITCH_GRACE_MS));
+        assert!(!shell_switch_observed(5, 5, Some(1000), 1000 + SWITCH_GRACE_MS + 1));
+    }
+
+    #[test]
+    fn ghost_unminimize_mode_clears_visible_style_when_no_activate_is_held() {
         assert_eq!(choose_ghost_unminimize_mode(false, true), GhostUnminimizeMode::NotMinimized);
         assert_eq!(choose_ghost_unminimize_mode(false, false), GhostUnminimizeMode::NotMinimized);
-        assert_eq!(choose_ghost_unminimize_mode(true, true), GhostUnminimizeMode::HideThenShowNoActivate);
+        assert_eq!(choose_ghost_unminimize_mode(true, true), GhostUnminimizeMode::ClearVisibleStyleThenShowNoActivate);
         assert_eq!(choose_ghost_unminimize_mode(true, false), GhostUnminimizeMode::ShowNoActivateOnly);
+    }
+
+    #[test]
+    fn taskbar_active_tab_choice_restores_person_or_clears_desktop_without_fighting_switches() {
+        // Person's real window is foreground: resync Explorer's active tab to person's window.
+        assert_eq!(choose_taskbar_active_tab(200, 100, false, false), Some(100));
+        // Desktop or null foreground: clear active tab highlight (0 => NULL).
+        assert_eq!(choose_taskbar_active_tab(200, 0, false, false), Some(0));
+        assert_eq!(choose_taskbar_active_tab(200, 300, false, true), Some(0));
+        // Person already switched to target or is inside a shell switcher: never override.
+        assert_eq!(choose_taskbar_active_tab(200, 200, false, false), None);
+        assert_eq!(choose_taskbar_active_tab(200, 400, true, false), None);
+        assert_eq!(choose_taskbar_active_tab(200, 0, true, false), None);
     }
 
     #[test]
@@ -4616,16 +4904,19 @@ mod tests {
     fn restored_exstyle_restores_only_targeted_bits() {
         let extra = 0x0000_0100_isize; // WS_EX_WINDOWEDGE
         let orig_plain = extra;
-        let mutated = orig_plain | WS_EX_LAYERED as isize | WS_EX_NOACTIVATE as isize | 0x0000_0200;
-        // Normal drop leaves WS_EX_NOACTIVATE to NoActivate::drop, clears WS_EX_LAYERED, preserves unrelated bits.
-        assert_eq!(restored_exstyle(mutated, orig_plain, false), orig_plain | WS_EX_NOACTIVATE as isize | 0x0000_0200);
-        // Crash/panic recovery clears both WS_EX_LAYERED and WS_EX_NOACTIVATE.
+        let mutated = orig_plain | WS_EX_LAYERED as isize | WS_EX_NOACTIVATE as isize | WS_EX_APPWINDOW as isize | 0x0000_0200;
+        // Normal drop leaves WS_EX_NOACTIVATE | WS_EX_APPWINDOW to NoActivate::drop, clears WS_EX_LAYERED, preserves unrelated bits.
+        assert_eq!(
+            restored_exstyle(mutated, orig_plain, false),
+            orig_plain | WS_EX_NOACTIVATE as isize | WS_EX_APPWINDOW as isize | 0x0000_0200
+        );
+        // Crash/panic recovery clears WS_EX_LAYERED, WS_EX_NOACTIVATE, and paired WS_EX_APPWINDOW.
         assert_eq!(restored_exstyle(mutated, orig_plain, true), orig_plain | 0x0000_0200);
 
-        // Pre-existing WS_EX_LAYERED and WS_EX_NOACTIVATE are preserved.
-        let orig_both = extra | WS_EX_LAYERED as isize | WS_EX_NOACTIVATE as isize;
-        assert_eq!(restored_exstyle(mutated, orig_both, false), orig_both | 0x0000_0200);
-        assert_eq!(restored_exstyle(mutated, orig_both, true), orig_both | 0x0000_0200);
+        // Pre-existing WS_EX_LAYERED, WS_EX_NOACTIVATE, and WS_EX_APPWINDOW are preserved.
+        let orig_all = extra | WS_EX_LAYERED as isize | WS_EX_NOACTIVATE as isize | WS_EX_APPWINDOW as isize;
+        assert_eq!(restored_exstyle(mutated, orig_all, false), orig_all | 0x0000_0200);
+        assert_eq!(restored_exstyle(mutated, orig_all, true), orig_all | 0x0000_0200);
     }
 
     #[test]
