@@ -58,6 +58,25 @@ impl PaintCanvas {
         }
         Ok((w.clamp(1, MAX_PNG_EDGE), h.clamp(1, MAX_PNG_EDGE)))
     }
+
+    /// True when every point in `strokes` maps inside the renderable PNG canvas bounds `[0, w] x [0, h]`.
+    pub fn strokes_fit(&self, strokes: &[Vec<(f32, f32)>]) -> bool {
+        let Ok((w, h)) = self.png_dimensions() else {
+            return false;
+        };
+        let (max_x, max_y) = (w as f32, h as f32);
+        let mut any = false;
+        for path in strokes {
+            for &(sx, sy) in path {
+                any = true;
+                let (px, py) = self.screen_to_png(sx, sy);
+                if !px.is_finite() || !py.is_finite() || px < 0.0 || py < 0.0 || px > max_x || py > max_y {
+                    return false;
+                }
+            }
+        }
+        any
+    }
 }
 
 /// Parse Paint's status bar canvas size text, such as `"1536 × 960px"` or `"800 x 600px"`.
@@ -257,6 +276,19 @@ fn find_commit_tool(nodes: &[Node]) -> Option<&Node> {
     nodes
         .iter()
         .find(|n| n.parts.role == "radio" && n.parts.name.eq_ignore_ascii_case("Brushes"))
+}
+
+/// True when Paint's UIA canvas control (`#image`) is readable and every point of `strokes`
+/// fits inside its renderable canvas area (so off-screen Paint `draw` can stay on `PaintPaste`
+/// without moving or modifying the window).
+pub fn strokes_fit_canvas(root: Hwnd, uia: &Uia, strokes: &[Vec<(f32, f32)>]) -> bool {
+    let mut nodes = Vec::new();
+    let mut hidden = 0;
+    let mut quiet = Vec::new();
+    if uia.read(root, true, &mut nodes, &mut hidden, &mut quiet).is_err() {
+        return false;
+    }
+    read_paint_state(root, uia, &nodes).is_ok_and(|(canvas, _, _)| canvas.strokes_fit(strokes))
 }
 
 /// Draw `strokes` into a covered Windows 11 Paint window completely in the background via UIA +
@@ -472,6 +504,31 @@ mod tests {
         // A 2-point segment whose endpoints are both outside the canvas but crosses through it must succeed.
         let crossing = vec![vec![(50.0, 150.0), (250.0, 150.0)]];
         assert!(render_strokes_png(&canvas, &crossing, [0, 0, 0, 255], 4.0, false).is_ok());
+    }
+
+    #[test]
+    fn paint_canvas_strokes_fit_checks_bounds_and_zoom() {
+        let offscreen = PaintCanvas {
+            img_rect: (2600, 300, 800, 500),
+            canvas_size: Some((800, 500)),
+            zoom: 100.0,
+        };
+        assert!(offscreen.strokes_fit(&[vec![(2650.0, 350.0), (3350.0, 750.0)]]));
+        assert!(offscreen.strokes_fit(&[vec![(2600.0, 300.0), (3400.0, 800.0)]]));
+        assert!(!offscreen.strokes_fit(&[vec![(2599.0, 350.0), (2900.0, 500.0)]]));
+        assert!(!offscreen.strokes_fit(&[vec![(2650.0, 350.0), (3401.0, 500.0)]]));
+        assert!(!offscreen.strokes_fit(&[vec![(2650.0, 350.0), (2900.0, 801.0)]]));
+        assert!(!offscreen.strokes_fit(&[]));
+        assert!(!offscreen.strokes_fit(&[vec![(f32::NAN, 350.0)]]));
+
+        // At 200% zoom, 800px viewport maps to 400 canvas px; canvas_size clamps further if smaller.
+        let zoomed = PaintCanvas {
+            img_rect: (2600, 300, 800, 500),
+            canvas_size: Some((300, 200)),
+            zoom: 200.0,
+        };
+        assert!(zoomed.strokes_fit(&[vec![(2600.0, 300.0), (3200.0, 700.0)]])); // (0,0)..(300,200)
+        assert!(!zoomed.strokes_fit(&[vec![(2600.0, 300.0), (3202.0, 700.0)]])); // x=301 > 300
     }
 
     #[test]

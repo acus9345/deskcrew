@@ -22,7 +22,7 @@ use windows_sys::{
             BringWindowToTop, ChildWindowFromPointEx, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, EnumChildWindows,
             EnumWindows, GUITHREADINFO, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetLayeredWindowAttributes,
             GetWindowPlacement, GA_ROOT, GW_HWNDPREV, GW_OWNER, GetAncestor, GetDlgCtrlID, GetMenu, GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW,
-            GetParent, GetSubMenu, GetWindow, GetWindowLongPtrW, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, MF_BYPOSITION, MF_DISABLED, MF_GRAYED, MF_SEPARATOR,
+            GetParent, GetSubMenu, GetWindow, GetWindowLongPtrW, HMENU, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, LWA_ALPHA, MF_BYPOSITION, MF_DISABLED, MF_GRAYED, MF_SEPARATOR,
             GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
             IsWindow, IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
             SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
@@ -1240,6 +1240,57 @@ pub fn fully_covered(hwnd: Hwnd) -> bool {
     !(0..ACROSS).any(|i| (0..ACROSS).any(|j| owns_point(&[hwnd], at(left, width, i), at(top, height, j))))
 }
 
+/// Sample screen points across the intersection of `win_rect` `(left, top, width, height)` with
+/// every monitor `(mx, my, mw, mh, primary)`. Empty when the window has no on-screen area at all.
+pub fn on_screen_sample_points(win_rect: (i32, i32, i32, i32), monitors: &[(i32, i32, i32, i32, bool)]) -> Vec<(i32, i32)> {
+    const ACROSS: i32 = 10;
+    let (wl, wt, ww, wh) = win_rect;
+    if ww < 1 || wh < 1 {
+        return Vec::new();
+    }
+    let (wr, wb) = (wl.saturating_add(ww), wt.saturating_add(wh));
+    let mut pts = Vec::new();
+    for &(mx, my, mw, mh, _) in monitors {
+        if mw < 1 || mh < 1 {
+            continue;
+        }
+        let il = wl.max(mx);
+        let it = wt.max(my);
+        let ir = wr.min(mx.saturating_add(mw));
+        let ib = wb.min(my.saturating_add(mh));
+        let iw = ir - il;
+        let ih = ib - it;
+        if iw < 1 || ih < 1 {
+            continue;
+        }
+        let inset_x = 4.min((iw - 1) / 2);
+        let inset_y = 4.min((ih - 1) / 2);
+        let span_x = (iw - 1 - 2 * inset_x).max(0);
+        let span_y = (ih - 1 - 2 * inset_y).max(0);
+        let steps_x = if span_x == 0 { 1 } else { ACROSS.min(span_x + 1) };
+        let steps_y = if span_y == 0 { 1 } else { ACROSS.min(span_y + 1) };
+        for i in 0..steps_x {
+            let px = il + inset_x + if steps_x > 1 { span_x * i / (steps_x - 1) } else { 0 };
+            for j in 0..steps_y {
+                let py = it + inset_y + if steps_y > 1 { span_y * j / (steps_y - 1) } else { 0 };
+                pts.push((px, py));
+            }
+        }
+    }
+    pts
+}
+
+/// True when no part of `hwnd` has visible pixels on any monitor (minimized, completely off-screen,
+/// or every on-screen portion is covered by other windows).
+pub fn is_fully_hidden(hwnd: Hwnd, family: &[Hwnd]) -> bool {
+    if minimized(hwnd) {
+        return true;
+    }
+    let monitors = screens();
+    let pts = on_screen_sample_points(rect(hwnd), &monitors);
+    !pts.into_iter().any(|(px, py)| owns_point(family, px, py))
+}
+
 /// True if a real click at this point would reach one of these windows, or a popup one of them
 /// owns, and nothing else.
 pub fn owns_point(family: &[Hwnd], x: i32, y: i32) -> bool {
@@ -1731,44 +1782,97 @@ pub struct NoActivate {
     applied: bool,
 }
 
-/// Windows that have `WS_EX_NOACTIVATE` from deskcrew right now, with their process ids.
-static NO_ACTIVATE: std::sync::Mutex<Vec<(Hwnd, u32)>> = std::sync::Mutex::new(Vec::new());
+static ATOMIC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomically write `content` to `file` via a unique sibling temp file and rename.
+fn write_file_atomic(file: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let pid = std::process::id();
+    let seq = ATOMIC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut temp_name = file.as_os_str().to_os_string();
+    temp_name.push(format!(".{pid}.{seq}.tmp"));
+    let temp = std::path::PathBuf::from(temp_name);
+    {
+        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        if let Err(err) = out.write_all(content.as_bytes()) {
+            drop(out);
+            let _ = std::fs::remove_file(&temp);
+            return Err(err);
+        }
+    }
+    if let Err(err) = std::fs::rename(&temp, file) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn encode_hex(text: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(text.len() * 2);
+    for b in text.as_bytes() {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn decode_hex(hex: &str) -> Option<String> {
+    if hex.is_empty() || (hex.len() & 1) != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for chunk in hex.as_bytes().as_chunks::<2>().0 {
+        let hi = (chunk[0] as char).to_digit(16)? as u8;
+        let lo = (chunk[1] as char).to_digit(16)? as u8;
+        bytes.push((hi << 4) | lo);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Pure identity check before applying persisted recovery state to a window handle.
+pub fn recovery_matches_window(saved_pid: u32, saved_class: &str, actual_exists: bool, actual_pid: u32, actual_class: &str) -> bool {
+    actual_exists && actual_pid == saved_pid && !saved_class.is_empty() && actual_class == saved_class
+}
+
+/// Windows that have `WS_EX_NOACTIVATE` from deskcrew right now, with their process ids and class names.
+static NO_ACTIVATE: std::sync::Mutex<Vec<(Hwnd, u32, String)>> = std::sync::Mutex::new(Vec::new());
 
 fn no_activate_file() -> std::path::PathBuf {
     std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join(".deskcrew").join("noactivate.txt")
 }
 
-/// One `hwnd pid` line per window that has the bit from deskcrew.
-fn no_activate_lines(held: &[(Hwnd, u32)]) -> String {
-    held.iter().map(|(hwnd, pid)| format!("{hwnd} {pid}\n")).collect()
+/// One `hwnd pid class_hex` line per window that has the bit from deskcrew.
+fn no_activate_lines(held: &[(Hwnd, u32, String)]) -> String {
+    held.iter().map(|(hwnd, pid, cls)| format!("{hwnd} {pid} {}\n", encode_hex(cls))).collect()
 }
 
-fn parse_no_activate(text: &str) -> Vec<(Hwnd, u32)> {
+fn parse_no_activate(text: &str) -> Vec<(Hwnd, u32, String)> {
     text.lines()
         .filter_map(|line| {
             let mut words = line.split_whitespace();
             let hwnd = words.next()?.parse::<Hwnd>().ok()?;
             let pid = words.next()?.parse::<u32>().ok()?;
-            (hwnd > 0 && words.next().is_none()).then_some((hwnd, pid))
+            let cls = decode_hex(words.next()?)?;
+            (hwnd > 0 && !cls.is_empty() && words.next().is_none()).then_some((hwnd, pid, cls))
         })
         .collect()
 }
 
-fn save_no_activate(held: &[(Hwnd, u32)]) {
+fn save_no_activate(held: &[(Hwnd, u32, String)]) {
     let file = no_activate_file();
     if held.is_empty() {
         let _ = std::fs::remove_file(&file);
     } else {
-        if let Some(folder) = file.parent() {
-            let _ = std::fs::create_dir_all(folder);
-        }
-        let _ = std::fs::write(&file, no_activate_lines(held));
+        let _ = write_file_atomic(&file, &no_activate_lines(held));
     }
 }
 
-/// Take `WS_EX_NOACTIVATE` off a window, if it still belongs to the same process.
-fn clear_no_activate(hwnd: Hwnd, owner: u32) {
-    if !exists(hwnd) || pid(hwnd) != owner {
+/// Take `WS_EX_NOACTIVATE` off a window, if it still belongs to the same process and window class.
+fn clear_no_activate(hwnd: Hwnd, owner: u32, expected_class: &str) {
+    if !recovery_matches_window(owner, expected_class, exists(hwnd), pid(hwnd), &class(hwnd)) {
         return;
     }
     unsafe {
@@ -1785,8 +1889,8 @@ fn clear_no_activate(hwnd: Hwnd, owner: u32) {
 /// For the panic hook: give back every window that has the bit from deskcrew. Never blocks.
 pub fn release_all_no_activate() {
     if let Ok(mut held) = NO_ACTIVATE.try_lock() {
-        for (hwnd, owner) in held.drain(..) {
-            clear_no_activate(hwnd, owner);
+        for (hwnd, owner, cls) in held.drain(..) {
+            clear_no_activate(hwnd, owner, &cls);
         }
         save_no_activate(&[]);
     }
@@ -1796,8 +1900,8 @@ pub fn release_all_no_activate() {
 pub fn recover_no_activate() {
     let file = no_activate_file();
     if let Ok(text) = std::fs::read_to_string(&file) {
-        for (hwnd, owner) in parse_no_activate(&text) {
-            clear_no_activate(hwnd, owner);
+        for (hwnd, owner, cls) in parse_no_activate(&text) {
+            clear_no_activate(hwnd, owner, &cls);
         }
     }
     let _ = std::fs::remove_file(&file);
@@ -1810,6 +1914,10 @@ impl NoActivate {
             return Err("window is not in the background".into());
         }
         let owner = pid(root);
+        let class_name = class(root);
+        if class_name.is_empty() {
+            return Err("could not read window class".into());
+        }
         unsafe {
             SetLastError(0);
             let ex = GetWindowLongPtrW(raw(root), GWL_EXSTYLE);
@@ -1822,7 +1930,7 @@ impl NoActivate {
             // Listed before the bit is set, so a crash between the two still gets it cleared.
             {
                 let mut held = NO_ACTIVATE.lock().unwrap_or_else(|e| e.into_inner());
-                held.push((root, owner));
+                held.push((root, owner, class_name));
                 save_no_activate(&held);
             }
             SetLastError(0);
@@ -1837,12 +1945,12 @@ impl NoActivate {
     }
 }
 
-fn forget_no_activate(hwnd: Hwnd) -> Option<u32> {
+fn forget_no_activate(hwnd: Hwnd) -> Option<(u32, String)> {
     let mut held = NO_ACTIVATE.lock().unwrap_or_else(|e| e.into_inner());
-    let at = held.iter().position(|(h, _)| *h == hwnd)?;
-    let (_, owner) = held.remove(at);
+    let at = held.iter().position(|(h, _, _)| *h == hwnd)?;
+    let (_, owner, cls) = held.remove(at);
     save_no_activate(&held);
-    Some(owner)
+    Some((owner, cls))
 }
 
 impl Drop for NoActivate {
@@ -1850,8 +1958,8 @@ impl Drop for NoActivate {
         if !self.applied {
             return;
         }
-        if let Some(owner) = forget_no_activate(self.hwnd) {
-            clear_no_activate(self.hwnd, owner);
+        if let Some((owner, cls)) = forget_no_activate(self.hwnd) {
+            clear_no_activate(self.hwnd, owner, &cls);
         }
     }
 }
@@ -1877,7 +1985,7 @@ pub fn can_ghost_target(hwnd: Hwnd) -> bool {
         return false;
     }
     let name = class(root);
-    if name == "ApplicationFrameWindow" || GHOST_SHELL_CLASSES.contains(&name.as_str()) {
+    if name.is_empty() || name == "ApplicationFrameWindow" || GHOST_SHELL_CLASSES.contains(&name.as_str()) {
         return false;
     }
     unsafe {
@@ -1898,23 +2006,25 @@ pub fn can_ghost_target(hwnd: Hwnd) -> bool {
     true
 }
 
-/// Saved window state for [`GhostTarget`], persisted to `~/.deskcrew/ghost.txt` before mutating
-/// the window so panics (`panic = "abort"` in release) and process kills can restore everything.
+/// Saved window state for [`GhostTarget`], persisted atomically to `~/.deskcrew/ghost.txt` before
+/// mutating the window so panics (`panic = "abort"` in release) and process kills can restore everything.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GhostSaved {
     pub hwnd: Hwnd,
     pub owner_pid: u32,
+    pub class_name: String,
     pub orig_exstyle: isize,
     pub had_layered: bool,
     pub orig_key: u32,
     pub orig_alpha: u8,
     pub orig_layered_flags: u32,
     pub orig_transitions_disabled: bool,
-    pub prev_hwnd: Hwnd,
-    pub prev_visible_hwnd: Hwnd,
+    pub z_anchors: Vec<Hwnd>,
     pub was_topmost: bool,
     pub was_minimized: bool,
+    pub unminimized: bool,
     pub moved: bool,
+    pub raised: bool,
     pub orig_rect: (i32, i32, i32, i32),
     pub orig_placement_flags: u32,
     pub orig_placement_show: u32,
@@ -1929,6 +2039,28 @@ fn ghost_file() -> std::path::PathBuf {
     std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join(".deskcrew").join("ghost.txt")
 }
 
+fn format_anchors(anchors: &[Hwnd]) -> String {
+    if anchors.is_empty() {
+        return "-".into();
+    }
+    anchors.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+}
+
+fn parse_anchors(word: &str) -> Option<Vec<Hwnd>> {
+    if word == "-" {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in word.split(',') {
+        let hwnd = part.parse::<Hwnd>().ok()?;
+        if hwnd <= 0 {
+            return None;
+        }
+        out.push(hwnd);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Serialize active ghost targets, one space-separated record per line.
 pub fn ghost_lines(held: &[GhostSaved]) -> String {
     use std::fmt::Write;
@@ -1936,20 +2068,22 @@ pub fn ghost_lines(held: &[GhostSaved]) -> String {
     for s in held {
         let _ = writeln!(
             out,
-            "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
             s.hwnd,
             s.owner_pid,
+            encode_hex(&s.class_name),
             s.orig_exstyle,
             u8::from(s.had_layered),
             s.orig_key,
             s.orig_alpha,
             s.orig_layered_flags,
             u8::from(s.orig_transitions_disabled),
-            s.prev_hwnd,
-            s.prev_visible_hwnd,
+            format_anchors(&s.z_anchors),
             u8::from(s.was_topmost),
             u8::from(s.was_minimized),
+            u8::from(s.unminimized),
             u8::from(s.moved),
+            u8::from(s.raised),
             s.orig_rect.0,
             s.orig_rect.1,
             s.orig_rect.2,
@@ -1984,17 +2118,19 @@ pub fn parse_ghost(text: &str) -> Vec<GhostSaved> {
             let mut w = line.split_whitespace();
             let hwnd = w.next()?.parse::<Hwnd>().ok()?;
             let owner_pid = w.next()?.parse::<u32>().ok()?;
+            let class_name = decode_hex(w.next()?)?;
             let orig_exstyle = w.next()?.parse::<isize>().ok()?;
             let had_layered = parse_bool_digit(w.next()?)?;
             let orig_key = w.next()?.parse::<u32>().ok()?;
             let orig_alpha = w.next()?.parse::<u8>().ok()?;
             let orig_layered_flags = w.next()?.parse::<u32>().ok()?;
             let orig_transitions_disabled = parse_bool_digit(w.next()?)?;
-            let prev_hwnd = w.next()?.parse::<Hwnd>().ok()?;
-            let prev_visible_hwnd = w.next()?.parse::<Hwnd>().ok()?;
+            let z_anchors = parse_anchors(w.next()?)?;
             let was_topmost = parse_bool_digit(w.next()?)?;
             let was_minimized = parse_bool_digit(w.next()?)?;
+            let unminimized = parse_bool_digit(w.next()?)?;
             let moved = parse_bool_digit(w.next()?)?;
+            let raised = parse_bool_digit(w.next()?)?;
             let orig_rect = (
                 w.next()?.parse::<i32>().ok()?,
                 w.next()?.parse::<i32>().ok()?,
@@ -2011,20 +2147,22 @@ pub fn parse_ghost(text: &str) -> Vec<GhostSaved> {
                 w.next()?.parse::<i32>().ok()?,
                 w.next()?.parse::<i32>().ok()?,
             );
-            (hwnd > 0 && w.next().is_none()).then_some(GhostSaved {
+            (hwnd > 0 && !class_name.is_empty() && w.next().is_none()).then_some(GhostSaved {
                 hwnd,
                 owner_pid,
+                class_name,
                 orig_exstyle,
                 had_layered,
                 orig_key,
                 orig_alpha,
                 orig_layered_flags,
                 orig_transitions_disabled,
-                prev_hwnd,
-                prev_visible_hwnd,
+                z_anchors,
                 was_topmost,
                 was_minimized,
+                unminimized,
                 moved,
+                raised,
                 orig_rect,
                 orig_placement_flags,
                 orig_placement_show,
@@ -2041,10 +2179,7 @@ fn save_ghost_targets(held: &[GhostSaved]) {
     if held.is_empty() {
         let _ = std::fs::remove_file(&file);
     } else {
-        if let Some(folder) = file.parent() {
-            let _ = std::fs::create_dir_all(folder);
-        }
-        let _ = std::fs::write(&file, ghost_lines(held));
+        let _ = write_file_atomic(&file, &ghost_lines(held));
     }
 }
 
@@ -2207,51 +2342,153 @@ fn is_owned_by(hwnd: Hwnd, owner: Hwnd) -> bool {
     false
 }
 
-fn z_order_anchors(root: Hwnd, was_topmost: bool) -> (Hwnd, Hwnd) {
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-    let me = unsafe { GetCurrentProcessId() };
-    let mut first_visible = 0;
-    let mut second_visible = 0;
-    let mut at = unsafe { GetWindow(raw(root), GW_HWNDPREV) } as Hwnd;
-    while at != 0 {
-        // Skip deskcrew's own overlays, invisible helper/IME windows (which float with their
-        // owners when we raise `root`), and windows owned by `root` itself.
-        if pid(at) == me || is_owned_by(at, root) || unsafe { IsWindowVisible(raw(at)) } == 0 {
-            at = unsafe { GetWindow(raw(at), GW_HWNDPREV) } as Hwnd;
+/// Snapshot of a window encountered while walking `GW_HWNDPREV` above a target window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZOrderSibling {
+    pub hwnd: Hwnd,
+    pub pid: u32,
+    pub owned_by_root: bool,
+    pub visible: bool,
+    pub topmost: bool,
+}
+
+const MAX_Z_ORDER_ANCHORS: usize = 64;
+
+/// Pure selection of Z-order anchor candidates above a target window, given `GW_HWNDPREV` order
+/// (nearest-above first). Skips deskcrew's own overlays, invisible helper/IME windows, and windows
+/// owned by the target; stops upon crossing the topmost/non-topmost band boundary.
+pub fn select_z_order_anchors(siblings_above: &[ZOrderSibling], own_pid: u32, was_topmost: bool) -> Vec<Hwnd> {
+    let mut anchors = Vec::new();
+    for s in siblings_above {
+        if s.hwnd == 0 || s.pid == own_pid || s.owned_by_root || !s.visible {
             continue;
         }
-        if is_topmost(at) != was_topmost {
+        if s.topmost != was_topmost {
             break;
         }
-        if first_visible == 0 {
-            first_visible = at;
-        } else {
-            second_visible = at;
+        anchors.push(s.hwnd);
+        if anchors.len() >= MAX_Z_ORDER_ANCHORS {
             break;
+        }
+    }
+    anchors
+}
+
+/// Pure decision for restoring `hwnd`'s Z-order after Ghost-Target raised, un-minimized, or moved it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZOrderAction {
+    /// Leave Z-order untouched.
+    Leave,
+    /// Demote out of topmost (`HWND_NOTOPMOST`) only (or return to `HWND_TOP` of non-topmost when
+    /// it was originally at the top of its band and temporarily parked at `HWND_BOTTOM`).
+    TopOfNonTopmost { demote_first: bool },
+    /// Promote back into the topmost band (`HWND_TOPMOST`).
+    TopOfTopmost,
+    /// Place directly behind `anchor`, optionally demoting or promoting band first.
+    Behind { anchor: Hwnd, demote_first: bool, promote_first: bool },
+}
+
+/// Pure anchor-choice function for [`restore_z_order`].
+///
+/// Prefers the nearest surviving valid window from `saved_anchors` (ordered nearest-above first).
+/// Never falls back to the current foreground window and never forces `HWND_BOTTOM` when saved
+/// anchors are gone: if all saved anchors are gone, fixes only the topmost band if needed, else
+/// leaves the window where it is.
+pub fn choose_z_order_restore(
+    hwnd: Hwnd,
+    was_topmost: bool,
+    currently_topmost: bool,
+    z_touched: bool,
+    was_parked_bottom: bool,
+    saved_anchors: &[Hwnd],
+    mut anchor_valid: impl FnMut(Hwnd) -> bool,
+) -> ZOrderAction {
+    if !z_touched {
+        return ZOrderAction::Leave;
+    }
+    let demote_first = !was_topmost && currently_topmost;
+    let promote_first = was_topmost && !currently_topmost;
+    if let Some(&anchor) = saved_anchors.iter().find(|&&cand| cand != 0 && cand != hwnd && anchor_valid(cand)) {
+        return ZOrderAction::Behind { anchor, demote_first, promote_first };
+    }
+    if demote_first {
+        ZOrderAction::TopOfNonTopmost { demote_first: true }
+    } else if promote_first {
+        ZOrderAction::TopOfTopmost
+    } else if saved_anchors.is_empty() && was_parked_bottom && !was_topmost {
+        ZOrderAction::TopOfNonTopmost { demote_first: false }
+    } else {
+        ZOrderAction::Leave
+    }
+}
+
+fn z_order_anchors(root: Hwnd, was_topmost: bool) -> Vec<Hwnd> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    let me = unsafe { GetCurrentProcessId() };
+    let mut siblings = Vec::new();
+    let mut at = unsafe { GetWindow(raw(root), GW_HWNDPREV) } as Hwnd;
+    let mut kept = 0usize;
+    for _ in 0..512 {
+        if at == 0 {
+            break;
+        }
+        let s = ZOrderSibling {
+            hwnd: at,
+            pid: pid(at),
+            owned_by_root: is_owned_by(at, root),
+            visible: unsafe { IsWindowVisible(raw(at)) != 0 },
+            topmost: is_topmost(at),
+        };
+        let relevant = s.pid != me && !s.owned_by_root && s.visible;
+        siblings.push(s);
+        if relevant {
+            if s.topmost != was_topmost {
+                break;
+            }
+            kept += 1;
+            if kept >= MAX_Z_ORDER_ANCHORS {
+                break;
+            }
         }
         at = unsafe { GetWindow(raw(at), GW_HWNDPREV) } as Hwnd;
     }
-    (first_visible, second_visible)
+    select_z_order_anchors(&siblings, me, was_topmost)
 }
 
-fn restore_z_order(hwnd: Hwnd, prev_hwnd: Hwnd, prev_visible_hwnd: Hwnd, was_topmost: bool) {
+fn lower_to_bottom(hwnd: Hwnd) {
     let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
     unsafe {
-        if !was_topmost {
+        if is_topmost(hwnd) {
             SetWindowPos(raw(hwnd), HWND_NOTOPMOST, 0, 0, 0, 0, flags);
         }
-        let anchor = if prev_hwnd != 0 && prev_hwnd != hwnd && exists(prev_hwnd) && is_topmost(prev_hwnd) == was_topmost {
-            prev_hwnd
-        } else if prev_visible_hwnd != 0 && prev_visible_hwnd != hwnd && exists(prev_visible_hwnd) && is_topmost(prev_visible_hwnd) == was_topmost {
-            prev_visible_hwnd
-        } else if !was_topmost && (prev_hwnd != 0 || prev_visible_hwnd != 0) {
-            let fg = root_of(foreground());
-            if fg != 0 && fg != hwnd && !is_topmost(fg) { fg } else { 0 }
-        } else {
-            0
-        };
-        if anchor != 0 {
-            SetWindowPos(raw(hwnd), raw(anchor), 0, 0, 0, 0, flags);
+        SetWindowPos(raw(hwnd), HWND_BOTTOM, 0, 0, 0, 0, flags);
+    }
+}
+
+fn restore_z_order(hwnd: Hwnd, saved_anchors: &[Hwnd], was_topmost: bool, z_touched: bool, was_parked_bottom: bool) {
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
+    let currently_topmost = is_topmost(hwnd);
+    let action = choose_z_order_restore(hwnd, was_topmost, currently_topmost, z_touched, was_parked_bottom, saved_anchors, |cand| {
+        exists(cand) && unsafe { IsWindowVisible(raw(cand)) != 0 } && is_topmost(cand) == was_topmost
+    });
+    unsafe {
+        match action {
+            ZOrderAction::Leave => {}
+            ZOrderAction::TopOfNonTopmost { demote_first } => {
+                let target = if demote_first { HWND_NOTOPMOST } else { HWND_TOP };
+                SetWindowPos(raw(hwnd), target, 0, 0, 0, 0, flags);
+            }
+            ZOrderAction::TopOfTopmost => {
+                SetWindowPos(raw(hwnd), HWND_TOPMOST, 0, 0, 0, 0, flags);
+            }
+            ZOrderAction::Behind { anchor, demote_first, promote_first } => {
+                if demote_first {
+                    SetWindowPos(raw(hwnd), HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+                } else if promote_first {
+                    SetWindowPos(raw(hwnd), HWND_TOPMOST, 0, 0, 0, 0, flags);
+                }
+                SetWindowPos(raw(hwnd), raw(anchor), 0, 0, 0, 0, flags);
+            }
         }
     }
 }
@@ -2267,14 +2504,58 @@ fn set_transitions_disabled(hwnd: Hwnd, disabled: bool) {
     unsafe { DwmSetWindowAttribute(raw(hwnd), DWMWA_TRANSITIONS_FORCEDISABLED as u32, &val as *const i32 as *const _, size_of::<i32>() as u32) };
 }
 
-fn restore_ghost_saved(saved: &GhostSaved, include_noactivate: bool, flush: bool) {
-    if !exists(saved.hwnd) || pid(saved.hwnd) != saved.owner_pid {
+fn restore_layered_style(saved: &GhostSaved, include_noactivate: bool) {
+    unsafe {
+        SetLastError(0);
+        let current = GetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE);
+        if current == 0 && GetLastError() != 0 {
+            return;
+        }
+        let restored = restored_exstyle(current, saved.orig_exstyle, include_noactivate);
+        if saved.had_layered {
+            if restored != current {
+                SetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE, restored);
+            }
+            SetLayeredWindowAttributes(raw(saved.hwnd), saved.orig_key, saved.orig_alpha, saved.orig_layered_flags);
+            SetWindowPos(
+                raw(saved.hwnd),
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        } else if restored != current {
+            SetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE, restored);
+            SetWindowPos(
+                raw(saved.hwnd),
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+fn restore_ghost_saved_opts(
+    saved: &GhostSaved,
+    include_noactivate: bool,
+    flush: bool,
+    z_touched: bool,
+    was_parked_bottom: bool,
+    restore_layered: bool,
+) {
+    if !recovery_matches_window(saved.owner_pid, &saved.class_name, exists(saved.hwnd), pid(saved.hwnd), &class(saved.hwnd)) {
         return;
     }
     unsafe {
         // Keep transitions off while reversing position/minimize state so there is no animation.
         set_transitions_disabled(saved.hwnd, true);
-        if saved.was_minimized {
+        if saved.was_minimized && saved.unminimized {
             if include_noactivate && (saved.orig_exstyle as u32 & WS_EX_NOACTIVATE) == 0 {
                 SetLastError(0);
                 let cur = GetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE);
@@ -2328,9 +2609,10 @@ fn restore_ghost_saved(saved: &GhostSaved, include_noactivate: bool, flush: bool
             } else {
                 ShowWindow(raw(saved.hwnd), SW_SHOWMINNOACTIVE);
             }
-            restore_z_order(saved.hwnd, saved.prev_hwnd, saved.prev_visible_hwnd, saved.was_topmost);
+            if z_touched {
+                restore_z_order(saved.hwnd, &saved.z_anchors, saved.was_topmost, true, false);
+            }
         } else {
-            restore_z_order(saved.hwnd, saved.prev_hwnd, saved.prev_visible_hwnd, saved.was_topmost);
             if saved.moved {
                 let (l, t, r, b) = saved.orig_rect;
                 let (w, h) = ((r - l).max(1), (b - t).max(1));
@@ -2339,31 +2621,21 @@ fn restore_ghost_saved(saved: &GhostSaved, include_noactivate: bool, flush: bool
                     let _ = DwmFlush();
                 }
             }
-        }
-        SetLastError(0);
-        let current = GetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE);
-        if !(current == 0 && GetLastError() != 0) {
-            let restored = restored_exstyle(current, saved.orig_exstyle, include_noactivate);
-            if saved.had_layered {
-                if restored != current {
-                    SetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE, restored);
-                }
-                SetLayeredWindowAttributes(raw(saved.hwnd), saved.orig_key, saved.orig_alpha, saved.orig_layered_flags);
-            } else if restored != current {
-                SetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE, restored);
+            if z_touched {
+                restore_z_order(saved.hwnd, &saved.z_anchors, saved.was_topmost, true, was_parked_bottom);
             }
-            SetWindowPos(
-                raw(saved.hwnd),
-                null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
+        }
+        if restore_layered || include_noactivate {
+            restore_layered_style(saved, include_noactivate);
         }
         set_transitions_disabled(saved.hwnd, saved.orig_transitions_disabled);
     }
+}
+
+fn restore_ghost_saved(saved: &GhostSaved, include_noactivate: bool, flush: bool) {
+    let z_touched = saved.raised || saved.unminimized || saved.moved;
+    let was_parked_bottom = saved.unminimized || saved.moved;
+    restore_ghost_saved_opts(saved, include_noactivate, flush, z_touched, was_parked_bottom, true);
 }
 
 /// For the panic hook: restore every active Ghost-Target window without blocking.
@@ -2376,7 +2648,8 @@ pub fn release_all_ghost_targets() {
     }
 }
 
-/// At service start: restore any windows left ghosted by a deskcrew that crashed or was killed.
+/// At service start (only by the singleton service): restore any windows left ghosted by a
+/// deskcrew that crashed or was killed.
 pub fn recover_ghost_targets() {
     let file = ghost_file();
     if let Ok(text) = std::fs::read_to_string(&file) {
@@ -2395,12 +2668,12 @@ fn forget_ghost_target(hwnd: Hwnd) -> Option<GhostSaved> {
     Some(saved)
 }
 
-fn mark_ghost_moved(hwnd: Hwnd) {
+fn update_ghost_flags(hwnd: Hwnd, persist: bool, f: impl FnOnce(&mut GhostSaved) -> bool) {
     let mut held = GHOST_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = held.iter_mut().find(|s| s.hwnd == hwnd)
-        && !entry.moved
+        && f(entry)
+        && persist
     {
-        entry.moved = true;
         save_ghost_targets(&held);
     }
 }
@@ -2413,13 +2686,17 @@ pub enum GhostRaiseError {
     NotHit,
 }
 
-/// RAII guard for the "Ghost-Target" synthetic pen route: makes the target invisible (`WS_EX_LAYERED`
-/// alpha=1, which still receives pen hit-testing), prevents activation (`NoActivate`), disables DWM
-/// transitions, un-minimizes / moves on-screen as needed, raises `HWND_TOPMOST` only across pen
-/// `POINTER_DOWN`, and restores every changed attribute on drop (and on panic/restart).
+/// RAII guard for the "Ghost-Target" synthetic pen route: keeps on-screen windows visible except
+/// while briefly raised (`WS_EX_LAYERED` alpha=1 + `HWND_TOPMOST` across pen `POINTER_DOWN`),
+/// parks un-minimized or moved windows invisibly at `HWND_BOTTOM` until `POINTER_DOWN`, prevents
+/// activation (`NoActivate`), disables DWM transitions, and restores every changed attribute on
+/// drop (and on panic/restart).
 pub struct GhostTarget {
     saved: GhostSaved,
+    invisible: bool,
     raised: bool,
+    parked_bottom: bool,
+    layered_dirty: bool,
     // Declared after `saved` so `GhostTarget::drop` restores layered/z-order/placement/minimized
     // while `WS_EX_NOACTIVATE` is still active, and then `_no_activate` clears `WS_EX_NOACTIVATE`.
     _no_activate: Option<NoActivate>,
@@ -2432,6 +2709,10 @@ impl GhostTarget {
             return Err("window cannot use ghost pen route".into());
         }
         let owner_pid = pid(root);
+        let class_name = class(root);
+        if class_name.is_empty() {
+            return Err("could not read window class".into());
+        }
         let (orig_exstyle, had_layered, orig_key, orig_alpha, orig_layered_flags) = unsafe {
             SetLastError(0);
             let ex = GetWindowLongPtrW(raw(root), GWL_EXSTYLE);
@@ -2448,7 +2729,7 @@ impl GhostTarget {
         let was_topmost = (orig_exstyle as u32 & WS_EX_TOPMOST) != 0;
         let was_minimized = minimized(root);
         let orig_transitions_disabled = read_transitions_disabled(root);
-        let (prev_hwnd, prev_visible_hwnd) = z_order_anchors(root, was_topmost);
+        let z_anchors = z_order_anchors(root, was_topmost);
         let mut rect: RECT = unsafe { zeroed() };
         if unsafe { GetWindowRect(raw(root), &mut rect) } == 0 {
             return Err("could not read window rectangle".into());
@@ -2461,17 +2742,19 @@ impl GhostTarget {
         let saved = GhostSaved {
             hwnd: root,
             owner_pid,
+            class_name,
             orig_exstyle,
             had_layered,
             orig_key,
             orig_alpha,
             orig_layered_flags,
             orig_transitions_disabled,
-            prev_hwnd,
-            prev_visible_hwnd,
+            z_anchors,
             was_topmost,
             was_minimized,
+            unminimized: false,
             moved: false,
+            raised: false,
             orig_rect: (rect.left, rect.top, rect.right, rect.bottom),
             orig_placement_flags: wp.flags,
             orig_placement_show: wp.showCmd,
@@ -2500,28 +2783,28 @@ impl GhostTarget {
             None
         };
 
-        let ghost = GhostTarget { saved, raised: false, _no_activate: no_activate };
+        let mut ghost = GhostTarget {
+            saved,
+            invisible: false,
+            raised: false,
+            parked_bottom: false,
+            layered_dirty: false,
+            _no_activate: no_activate,
+        };
 
         set_transitions_disabled(root, true);
-        unsafe {
-            SetLastError(0);
-            let cur_ex = GetWindowLongPtrW(raw(root), GWL_EXSTYLE);
-            if cur_ex == 0 && GetLastError() != 0 {
-                return Err("could not read window style".into());
-            }
-            if !ghost.saved.had_layered {
-                SetLastError(0);
-                let prev = SetWindowLongPtrW(raw(root), GWL_EXSTYLE, cur_ex | WS_EX_LAYERED as isize);
-                if prev == 0 && GetLastError() != 0 {
-                    return Err("could not apply WS_EX_LAYERED to window".into());
-                }
-            }
-            if SetLayeredWindowAttributes(raw(root), 0, 1, LWA_ALPHA) == 0 {
-                return Err("could not set layered window alpha".into());
-            }
-            let _ = DwmFlush();
-            if ghost.saved.was_minimized {
+        if ghost.saved.was_minimized {
+            ghost.make_invisible()?;
+            ghost.saved.unminimized = true;
+            update_ghost_flags(root, true, |e| {
+                let changed = !e.unminimized;
+                e.unminimized = true;
+                changed
+            });
+            unsafe {
                 ShowWindow(raw(root), SW_SHOWNOACTIVATE);
+                // Lower immediately so the un-minimized ghost never sits at the top swallowing clicks.
+                lower_to_bottom(root);
                 let deadline = Instant::now() + GHOST_UNMINIMIZE_WAIT;
                 while minimized(root) && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(10));
@@ -2529,6 +2812,8 @@ impl GhostTarget {
                 if minimized(root) {
                     return Err("could not un-minimize window for ghost pen".into());
                 }
+                lower_to_bottom(root);
+                ghost.parked_bottom = true;
                 thread::sleep(GHOST_UNMINIMIZE_SETTLE);
                 let _ = DwmFlush();
             }
@@ -2536,9 +2821,48 @@ impl GhostTarget {
         Ok(ghost)
     }
 
+    fn make_invisible(&mut self) -> Result<(), String> {
+        if self.invisible {
+            return Ok(());
+        }
+        let root = self.saved.hwnd;
+        unsafe {
+            SetLastError(0);
+            let cur_ex = GetWindowLongPtrW(raw(root), GWL_EXSTYLE);
+            if cur_ex == 0 && GetLastError() != 0 {
+                return Err("could not read window style".into());
+            }
+            if (cur_ex as u32 & WS_EX_LAYERED) == 0 {
+                SetLastError(0);
+                let prev = SetWindowLongPtrW(raw(root), GWL_EXSTYLE, cur_ex | WS_EX_LAYERED as isize);
+                if prev == 0 && GetLastError() != 0 {
+                    return Err("could not apply WS_EX_LAYERED to window".into());
+                }
+                self.layered_dirty = true;
+            }
+            if SetLayeredWindowAttributes(raw(root), 0, 1, LWA_ALPHA) == 0 {
+                return Err("could not set layered window alpha".into());
+            }
+            self.layered_dirty = true;
+            self.invisible = true;
+            let _ = DwmFlush();
+        }
+        Ok(())
+    }
+
+    fn restore_visible(&mut self) {
+        if !self.invisible {
+            return;
+        }
+        restore_layered_style(&self.saved, false);
+        self.invisible = false;
+        self.layered_dirty = false;
+    }
+
     /// Ensure every point in `points` lies inside monitor bounds, temporarily shifting the window
-    /// on-screen (`SWP_NOACTIVATE`) if needed. Returns the actual `(dx, dy)` delta applied to the
-    /// window so the caller can translate all stroke/click coordinates by the exact shift.
+    /// on-screen (`SWP_NOACTIVATE` + `HWND_BOTTOM`) at alpha=1 if needed. Returns the actual
+    /// `(dx, dy)` delta applied to the window so the caller can translate all stroke/click
+    /// coordinates by the exact shift.
     pub fn ensure_on_screen(&mut self, points: &[(i32, i32)]) -> Result<(i32, i32), String> {
         let monitors = screens();
         let mut cur: RECT = unsafe { zeroed() };
@@ -2560,22 +2884,40 @@ impl GhostTarget {
         if dx == 0 && dy == 0 {
             return Ok((0, 0));
         }
+        self.make_invisible()?;
         self.saved.moved = true;
-        mark_ghost_moved(self.saved.hwnd);
+        update_ghost_flags(self.saved.hwnd, true, |e| {
+            let changed = !e.moved;
+            e.moved = true;
+            changed
+        });
+        // Move directly at HWND_BOTTOM so the moved ghost never sits on top swallowing clicks.
         let moved = unsafe {
+            if is_topmost(self.saved.hwnd) {
+                SetWindowPos(
+                    raw(self.saved.hwnd),
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
+                );
+            }
             SetWindowPos(
                 raw(self.saved.hwnd),
-                null_mut(),
+                HWND_BOTTOM,
                 cur.left.saturating_add(dx),
                 cur.top.saturating_add(dy),
                 0,
                 0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
             )
         };
         if moved == 0 {
             return Err("could not move window on-screen for ghost pen".into());
         }
+        self.parked_bottom = true;
         let mut after: RECT = unsafe { zeroed() };
         if unsafe { GetWindowRect(raw(self.saved.hwnd), &mut after) } == 0 {
             return Err("could not read moved window rectangle".into());
@@ -2595,19 +2937,30 @@ impl GhostTarget {
         Ok((actual_dx, actual_dy))
     }
 
-    /// Briefly promote the target to `HWND_TOPMOST` (no activation) and verify `family` receives
-    /// hit-testing at `(x, y)`. Detects elevated/UIAccess topmost windows blocking the spot and
-    /// immediately lowers back on failure.
+    /// Briefly make invisible (if not already) and promote the target to `HWND_TOPMOST` (no
+    /// activation), verifying `family` receives hit-testing at `(x, y)`. Detects elevated/UIAccess
+    /// topmost windows blocking the spot and immediately lowers back on failure.
     pub fn raise_topmost(&mut self, family: &[Hwnd], x: i32, y: i32) -> Result<(), GhostRaiseError> {
+        self.make_invisible().map_err(|_| GhostRaiseError::NotHit)?;
+        self.saved.raised = true;
+        update_ghost_flags(self.saved.hwnd, true, |e| {
+            let changed = !e.raised;
+            e.raised = true;
+            changed
+        });
         // SWP_NOOWNERZORDER | SWP_NOSENDCHANGING prevents owned popups/IME windows from being
         // dragged into the topmost band and avoids WinUI/MSPaintApp WM_WINDOWPOSCHANGING vetoing
         // the temporary HWND_TOPMOST promotion when a non-topmost overlay sits above it.
         let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
         let ok = unsafe { SetWindowPos(raw(self.saved.hwnd), HWND_TOPMOST, 0, 0, 0, 0, flags) } != 0;
         if !ok {
+            if !self.saved.unminimized && !self.saved.moved {
+                self.restore_visible();
+            }
             return Err(GhostRaiseError::NotHit);
         }
         self.raised = true;
+        self.parked_bottom = false;
         if owns_point(family, x, y) {
             return Ok(());
         }
@@ -2620,27 +2973,49 @@ impl GhostTarget {
         Err(if blocked_topmost { GhostRaiseError::BlockedByTopmost } else { GhostRaiseError::NotHit })
     }
 
-    /// Lower the target back out of `HWND_TOPMOST` and into its original Z-order slot.
+    /// Lower the target back out of `HWND_TOPMOST`: un-minimized or moved windows park back at
+    /// `HWND_BOTTOM` at alpha=1 until drop; on-screen windows return to their saved Z-order slot
+    /// and immediately restore their original alpha / `WS_EX_LAYERED` before `draw_on` runs.
     pub fn lower_back(&mut self) {
         if !self.raised {
             return;
         }
-        restore_z_order(self.saved.hwnd, self.saved.prev_hwnd, self.saved.prev_visible_hwnd, self.saved.was_topmost);
+        if self.saved.unminimized || self.saved.moved {
+            lower_to_bottom(self.saved.hwnd);
+            self.raised = false;
+            self.parked_bottom = true;
+            update_ghost_flags(self.saved.hwnd, false, |e| {
+                let changed = e.raised;
+                e.raised = false;
+                changed
+            });
+            return;
+        }
+        restore_z_order(self.saved.hwnd, &self.saved.z_anchors, self.saved.was_topmost, true, false);
         self.raised = false;
+        update_ghost_flags(self.saved.hwnd, false, |e| {
+            let changed = e.raised;
+            e.raised = false;
+            changed
+        });
+        self.restore_visible();
     }
 }
 
 impl Drop for GhostTarget {
     fn drop(&mut self) {
-        if self.saved.was_minimized {
+        if self.saved.was_minimized && self.saved.unminimized {
             // Clear WS_EX_NOACTIVATE while WS_EX_LAYERED (alpha=1) and
             // DWMWA_TRANSITIONS_FORCEDISABLED are still active: Windows parks a
             // WS_EX_NOACTIVATE window at (0, bottom) instead of (-32000, -32000) on
             // SW_SHOWMINNOACTIVE, and SW_SHOWMINNOACTIVE never activates anyway.
             let _ = self._no_activate.take();
         }
+        let z_touched = self.raised || self.saved.unminimized || self.saved.moved;
+        let was_parked_bottom = self.parked_bottom;
+        let restore_layered = self.layered_dirty;
         if let Some(saved) = forget_ghost_target(self.saved.hwnd) {
-            restore_ghost_saved(&saved, false, true);
+            restore_ghost_saved_opts(&saved, false, true, z_touched, was_parked_bottom, restore_layered);
         }
         self.raised = false;
     }
@@ -3455,15 +3830,16 @@ mod tests {
 
     #[test]
     fn no_activate_list_round_trips_and_skips_bad_lines() {
-        let held = vec![(1234, 56), (98765, 4321)];
+        let held = vec![
+            (1234, 56, "MSPaintApp".to_string()),
+            (98765, 4321, "Intermediate D3D Window".to_string()),
+        ];
         assert_eq!(parse_no_activate(&no_activate_lines(&held)), held);
-        assert_eq!(parse_no_activate("12 34
-zero
-0 5
-7
-8 9 10
- -1 2
-"), vec![(12, 34)]);
+        let valid_hex = encode_hex("Notepad");
+        let noisy = format!(
+            "12 34 {valid_hex}\nzero\n0 5 {valid_hex}\n7 8\n12 34 nothex\n12 34 abc\n8 9 {valid_hex} 10\n -1 2 {valid_hex}\n"
+        );
+        assert_eq!(parse_no_activate(&noisy), vec![(12, 34, "Notepad".to_string())]);
         assert!(parse_no_activate("").is_empty());
     }
 
@@ -3664,17 +4040,19 @@ zero
             GhostSaved {
                 hwnd: 0x12345,
                 owner_pid: 4242,
+                class_name: "MSPaintApp".into(),
                 orig_exstyle: 0x0004_0100,
                 had_layered: false,
                 orig_key: 0,
                 orig_alpha: 255,
                 orig_layered_flags: 0,
                 orig_transitions_disabled: false,
-                prev_hwnd: 0x54321,
-                prev_visible_hwnd: 0x54320,
+                z_anchors: vec![0x54321, 0x54320, 0x54319],
                 was_topmost: false,
                 was_minimized: false,
+                unminimized: false,
                 moved: true,
+                raised: true,
                 orig_rect: (-400, 120, 600, 820),
                 orig_placement_flags: 0,
                 orig_placement_show: 1,
@@ -3685,17 +4063,19 @@ zero
             GhostSaved {
                 hwnd: 0x99999,
                 owner_pid: 777,
+                class_name: "Custom Class With Spaces".into(),
                 orig_exstyle: (WS_EX_LAYERED | WS_EX_TOPMOST) as isize,
                 had_layered: true,
                 orig_key: 0x00FF_00FF,
                 orig_alpha: 200,
                 orig_layered_flags: LWA_ALPHA,
                 orig_transitions_disabled: true,
-                prev_hwnd: 0,
-                prev_visible_hwnd: 0,
+                z_anchors: Vec::new(),
                 was_topmost: true,
                 was_minimized: true,
+                unminimized: true,
                 moved: false,
+                raised: false,
                 orig_rect: (-32000, -32000, -31840, -31972),
                 orig_placement_flags: WPF_RESTORETOMAXIMIZED,
                 orig_placement_show: 2,
@@ -3707,12 +4087,142 @@ zero
         let text = ghost_lines(&records);
         assert_eq!(parse_ghost(&text), records);
 
+        let good_hex = encode_hex("Notepad");
         let noisy = format!(
-            "bad line\n0 10 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n{text}123 45 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n123 45\n{line} extra\n",
+            "bad line\n\
+             0 10 {good_hex} 0 0 0 0 0 0 - 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n\
+             {text}\
+             123 45 zzz 0 0 0 0 0 0 - 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n\
+             123 45 {good_hex} 0 2 0 0 0 0 - 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n\
+             123 45 {good_hex} 0 0 0 0 0 0 10,0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n\
+             123 45\n\
+             {line} extra\n",
             line = text.lines().next().unwrap()
         );
         assert_eq!(parse_ghost(&noisy), records);
         assert!(parse_ghost("").is_empty());
+    }
+
+    #[test]
+    fn recovery_matches_window_verifies_existence_pid_and_class_name() {
+        assert!(recovery_matches_window(4242, "MSPaintApp", true, 4242, "MSPaintApp"));
+        assert!(!recovery_matches_window(4242, "MSPaintApp", false, 4242, "MSPaintApp"));
+        assert!(!recovery_matches_window(4242, "MSPaintApp", true, 9999, "MSPaintApp"));
+        assert!(!recovery_matches_window(4242, "MSPaintApp", true, 4242, "Notepad"));
+        assert!(!recovery_matches_window(4242, "", true, 4242, ""));
+    }
+
+    #[test]
+    fn select_z_order_anchors_filters_irrelevant_siblings_and_stops_at_band_boundary() {
+        let sib = |hwnd, pid, owned_by_root, visible, topmost| ZOrderSibling {
+            hwnd,
+            pid,
+            owned_by_root,
+            visible,
+            topmost,
+        };
+        let siblings = [
+            sib(10, 999, false, true, false),  // deskcrew own overlay -> skip
+            sib(11, 200, true, true, false),   // owned popup -> skip
+            sib(12, 200, false, false, false), // invisible helper -> skip
+            sib(20, 300, false, true, false),  // 1st valid anchor
+            sib(21, 301, false, true, false),  // 2nd valid anchor
+            sib(22, 302, false, true, false),  // 3rd valid anchor (beyond old 2-anchor limit)
+            sib(30, 400, false, true, true),   // topmost band boundary -> stop!
+            sib(40, 500, false, true, false),  // past boundary -> not included
+        ];
+        assert_eq!(select_z_order_anchors(&siblings, 999, false), vec![20, 21, 22]);
+
+        // For a topmost target, collects visible topmost siblings and stops on non-topmost.
+        let top_siblings = [
+            sib(100, 999, false, true, true),
+            sib(101, 200, false, true, true),
+            sib(102, 201, false, true, true),
+            sib(103, 202, false, true, false),
+        ];
+        assert_eq!(select_z_order_anchors(&top_siblings, 999, true), vec![101, 102]);
+    }
+
+    #[test]
+    fn choose_z_order_restore_prefers_nearest_surviving_anchor_else_leaves_without_foreground_or_bottom() {
+        // Never raised, un-minimized, or moved: skip restore completely.
+        assert_eq!(
+            choose_z_order_restore(50, false, false, false, false, &[10, 20], |_| true),
+            ZOrderAction::Leave
+        );
+        // Nearest two saved anchors closed, 3rd survives -> picks 3rd anchor directly.
+        assert_eq!(
+            choose_z_order_restore(50, false, true, true, false, &[10, 20, 30, 40], |h| h == 30 || h == 40),
+            ZOrderAction::Behind { anchor: 30, demote_first: true, promote_first: false }
+        );
+        // Already non-topmost (no need to demote with HWND_NOTOPMOST) -> demote_first is false.
+        assert_eq!(
+            choose_z_order_restore(50, false, false, true, true, &[10, 20], |h| h == 20),
+            ZOrderAction::Behind { anchor: 20, demote_first: false, promote_first: false }
+        );
+        // All saved anchors gone while currently topmost -> only demotes out of topmost (never foreground/bottom).
+        assert_eq!(
+            choose_z_order_restore(50, false, true, true, false, &[10, 20], |_| false),
+            ZOrderAction::TopOfNonTopmost { demote_first: true }
+        );
+        // All saved anchors gone while already non-topmost -> Leave (never moves to foreground or HWND_BOTTOM).
+        assert_eq!(
+            choose_z_order_restore(50, false, false, true, true, &[10, 20], |_| false),
+            ZOrderAction::Leave
+        );
+        // Originally at the very top of non-topmost (empty anchor list) and parked at bottom -> return to top.
+        assert_eq!(
+            choose_z_order_restore(50, false, false, true, true, &[], |_| false),
+            ZOrderAction::TopOfNonTopmost { demote_first: false }
+        );
+        // Topmost target lowered while moved -> re-promote behind surviving topmost anchor or TopOfTopmost.
+        assert_eq!(
+            choose_z_order_restore(50, true, false, true, true, &[100, 101], |h| h == 101),
+            ZOrderAction::Behind { anchor: 101, demote_first: false, promote_first: true }
+        );
+        assert_eq!(
+            choose_z_order_restore(50, true, false, true, true, &[100], |_| false),
+            ZOrderAction::TopOfTopmost
+        );
+        // Never chooses self or 0 as anchor.
+        assert_eq!(
+            choose_z_order_restore(50, false, false, true, false, &[0, 50, 60], |_| true),
+            ZOrderAction::Behind { anchor: 60, demote_first: false, promote_first: false }
+        );
+    }
+
+    #[test]
+    fn on_screen_sample_points_handles_off_screen_and_narrow_visible_strips() {
+        let single = [(0, 0, 1920, 1080, true)];
+        // Completely off-screen: zero sample points.
+        assert!(on_screen_sample_points((2500, 200, 800, 600), &single).is_empty());
+        assert!(on_screen_sample_points((-900, 100, 800, 600), &single).is_empty());
+        // Narrow 20px visible strip at right edge: all sample points fall inside [1900, 1920) x [100, 700).
+        let strip = on_screen_sample_points((1900, 100, 800, 600), &single);
+        assert!(!strip.is_empty());
+        assert!(strip.iter().all(|&(x, y)| (1900..1920).contains(&x) && (100..700).contains(&y)));
+        // Narrow 2px visible sliver at left edge: still produces sample points inside [0, 2).
+        let sliver = on_screen_sample_points((-798, 100, 800, 600), &single);
+        assert!(!sliver.is_empty());
+        assert!(sliver.iter().all(|&(x, y)| (0..2).contains(&x) && (100..700).contains(&y)));
+    }
+
+    #[test]
+    fn write_file_atomic_creates_overwrites_and_cleans_up_temp_files() {
+        let dir = std::env::temp_dir().join(format!("deskcrew-atomic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("state.txt");
+        write_file_atomic(&file, "first\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first\n");
+        write_file_atomic(&file, "second\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second\n");
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["state.txt".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

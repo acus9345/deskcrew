@@ -250,11 +250,13 @@ pub enum PenRoute {
     /// Window is in the background, not minimized, and the start/target point(s) are uncovered on
     /// screen: temporarily apply `WS_EX_NOACTIVATE` and inject pen without activating or raising.
     BackgroundNoActivatePen,
-    /// Covered on-screen Windows 11 Paint (`MSPaintApp`) on a plain left-button `draw`: render
-    /// transparent RGBA PNG via `tiny-skia` and paste + commit via UIA in the background.
+    /// Covered or off-screen Windows 11 Paint (`MSPaintApp`) on a plain left-button `draw` whose
+    /// strokes fit inside the canvas: render transparent RGBA PNG via `tiny-skia` and paste +
+    /// commit via UIA in the background without moving or changing window styles.
     PaintPaste,
-    /// Covered, off-screen, or minimized target that supports Ghost-Target (`WS_EX_LAYERED`
-    /// alpha=1 + `WS_EX_NOACTIVATE` + DWM transitions off + brief `HWND_TOPMOST` across pen down).
+    /// Covered, off-screen (fully hidden), or minimized target that supports Ghost-Target
+    /// (`WS_EX_LAYERED` alpha=1 only while raised/moved/un-minimized + `WS_EX_NOACTIVATE` + DWM
+    /// transitions off + brief `HWND_TOPMOST` across pen down).
     GhostPen,
     /// Window is minimized and cannot use Ghost-Target: refuse without stealing focus.
     Minimized,
@@ -262,37 +264,98 @@ pub enum PenRoute {
     NeedsReal,
 }
 
+/// Pure inputs to [`choose_pen_route`] and [`resolve_walk_pen_plan`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PenRouteInput {
+    pub minimized: bool,
+    pub is_front: bool,
+    pub points_on_screen: bool,
+    pub starts_uncovered: bool,
+    pub all_uncovered: bool,
+    /// True when the window has no visible pixels on any monitor (minimized, completely off-screen,
+    /// or every on-screen portion is covered by other windows).
+    pub fully_hidden: bool,
+    pub is_paint: bool,
+    pub allow_paint_paste: bool,
+    /// True when all strokes fit inside Paint's renderable canvas (keeps off-screen Paint `draw` on
+    /// `PaintPaste` with zero window changes).
+    pub paint_fits_canvas: bool,
+    pub can_ghost: bool,
+}
+
 /// Pure decision function for background pen routing on WinUI/Store/WPF windows.
-#[allow(clippy::too_many_arguments)]
-pub fn choose_pen_route(
-    minimized: bool,
-    is_front: bool,
-    points_on_screen: bool,
-    starts_uncovered: bool,
-    all_uncovered: bool,
-    is_paint: bool,
-    allow_paint_paste: bool,
-    can_ghost: bool,
-) -> PenRoute {
-    if !minimized && is_front && points_on_screen && all_uncovered {
+pub fn choose_pen_route(input: PenRouteInput) -> PenRoute {
+    if !input.minimized && input.is_front && input.points_on_screen && input.all_uncovered {
         return PenRoute::FrontPen;
     }
-    if !minimized && !is_front && points_on_screen && starts_uncovered {
+    if !input.minimized && !input.is_front && input.points_on_screen && input.starts_uncovered {
         return PenRoute::BackgroundNoActivatePen;
     }
-    if !minimized && points_on_screen && is_paint && allow_paint_paste {
+    if !input.minimized && input.is_paint && input.allow_paint_paste && (input.points_on_screen || input.paint_fits_canvas) {
         return PenRoute::PaintPaste;
     }
-    if can_ghost {
+    // GhostPen is allowed when:
+    // - minimized or fully hidden (no visible on-screen pixels, including completely off-screen), OR
+    // - partly covered background window with all points on-screen (no move needed; alpha=1 is
+    //   applied only while raised and restored immediately after `lower_back` before `draw_on`).
+    // A window with visible on-screen pixels that would have to move (such as a front window with
+    // off-screen points) must not use GhostPen, because moving it would hide or teleport it for
+    // the entire stroke.
+    let ghost_visibly_safe = input.minimized || input.fully_hidden || (input.points_on_screen && !input.is_front);
+    if input.can_ghost && ghost_visibly_safe {
         return PenRoute::GhostPen;
     }
-    if minimized {
+    if input.minimized {
         return PenRoute::Minimized;
     }
-    if is_paint && allow_paint_paste {
-        return PenRoute::PaintPaste;
-    }
     PenRoute::NeedsReal
+}
+
+/// Pure execution plan for `Service::walk` combining [`choose_pen_route`] with quiet mode,
+/// synthetic pen button/modifier limits, Paint fallback, and window-bounds validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PenWalkPlan {
+    FrontPen,
+    BackgroundNoActivatePen,
+    PaintPaste,
+    GhostPen,
+    RefuseQuiet,
+    RefusePenLimits,
+    RefuseOutsideWindow,
+    RefuseMinimized,
+    RefuseNeedsReal,
+}
+
+pub fn resolve_walk_pen_plan(
+    input: PenRouteInput,
+    quiet: bool,
+    pen_limits_violated: bool,
+    points_inside: bool,
+) -> PenWalkPlan {
+    let can_paint_paste_fallback =
+        !input.minimized && input.is_paint && input.allow_paint_paste && (input.points_on_screen || input.paint_fits_canvas);
+    match choose_pen_route(input) {
+        PenRoute::PaintPaste => PenWalkPlan::PaintPaste,
+        PenRoute::Minimized => PenWalkPlan::RefuseMinimized,
+        PenRoute::NeedsReal => PenWalkPlan::RefuseNeedsReal,
+        route @ (PenRoute::FrontPen | PenRoute::BackgroundNoActivatePen | PenRoute::GhostPen) => {
+            if quiet {
+                return if can_paint_paste_fallback { PenWalkPlan::PaintPaste } else { PenWalkPlan::RefuseQuiet };
+            }
+            if pen_limits_violated {
+                return PenWalkPlan::RefusePenLimits;
+            }
+            if route == PenRoute::GhostPen && !input.minimized && !points_inside {
+                return if can_paint_paste_fallback { PenWalkPlan::PaintPaste } else { PenWalkPlan::RefuseOutsideWindow };
+            }
+            match route {
+                PenRoute::FrontPen => PenWalkPlan::FrontPen,
+                PenRoute::BackgroundNoActivatePen => PenWalkPlan::BackgroundNoActivatePen,
+                PenRoute::GhostPen => PenWalkPlan::GhostPen,
+                _ => unreachable!(),
+            }
+        }
+    }
 }
 
 /// True for a point where posted mouse messages do nothing, so only pen input can reach it.
@@ -1634,29 +1697,221 @@ mod tests {
 
     #[test]
     fn choose_pen_route_prefers_existing_routes_then_ghost_pen_then_fallbacks() {
+        let base = PenRouteInput { can_ghost: true, ..PenRouteInput::default() };
+
         // Already in front, on screen, and uncovered uses FrontPen.
-        assert_eq!(choose_pen_route(false, true, true, true, true, true, true, true), PenRoute::FrontPen);
-        assert_eq!(choose_pen_route(false, true, true, true, true, false, false, false), PenRoute::FrontPen);
+        assert_eq!(
+            choose_pen_route(PenRouteInput { is_front: true, points_on_screen: true, starts_uncovered: true, all_uncovered: true, is_paint: true, allow_paint_paste: true, ..base }),
+            PenRoute::FrontPen
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { is_front: true, points_on_screen: true, starts_uncovered: true, all_uncovered: true, can_ghost: false, ..base }),
+            PenRoute::FrontPen
+        );
+
         // Background, on screen, and start points uncovered uses BackgroundNoActivatePen (even if end passes under another window).
-        assert_eq!(choose_pen_route(false, false, true, true, false, true, true, true), PenRoute::BackgroundNoActivatePen);
-        assert_eq!(choose_pen_route(false, false, true, true, true, false, false, true), PenRoute::BackgroundNoActivatePen);
-        // Background, on screen, and covered: Paint draw keeps PaintPaste; Paint drag/click and non-Paint WinUI route to GhostPen.
-        assert_eq!(choose_pen_route(false, false, true, false, false, true, true, true), PenRoute::PaintPaste);
-        assert_eq!(choose_pen_route(false, false, true, false, false, true, false, true), PenRoute::GhostPen);
-        assert_eq!(choose_pen_route(false, false, true, false, false, false, true, true), PenRoute::GhostPen);
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: true, starts_uncovered: true, is_paint: true, allow_paint_paste: true, ..base }),
+            PenRoute::BackgroundNoActivatePen
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: true, starts_uncovered: true, all_uncovered: true, ..base }),
+            PenRoute::BackgroundNoActivatePen
+        );
+
+        // Background, on screen, and covered (partly or fully): Paint draw keeps PaintPaste; Paint drag/click and non-Paint WinUI route to GhostPen.
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: true, is_paint: true, allow_paint_paste: true, ..base }),
+            PenRoute::PaintPaste
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: true, is_paint: true, allow_paint_paste: false, ..base }),
+            PenRoute::GhostPen
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: true, ..base }),
+            PenRoute::GhostPen
+        );
+
+        // Front window with off-screen points (visibly on screen, !fully_hidden): must NOT use GhostPen!
+        // Uses PaintPaste for Paint draw when shape fits canvas, else NeedsReal.
+        assert_eq!(
+            choose_pen_route(PenRouteInput { is_front: true, points_on_screen: false, fully_hidden: false, is_paint: true, allow_paint_paste: true, paint_fits_canvas: true, ..base }),
+            PenRoute::PaintPaste
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { is_front: true, points_on_screen: false, fully_hidden: false, is_paint: true, allow_paint_paste: true, paint_fits_canvas: false, ..base }),
+            PenRoute::NeedsReal
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { is_front: true, points_on_screen: false, fully_hidden: false, is_paint: true, allow_paint_paste: false, ..base }),
+            PenRoute::NeedsReal
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { is_front: true, points_on_screen: false, fully_hidden: false, ..base }),
+            PenRoute::NeedsReal
+        );
+
+        // Background window partly visible on screen with off-screen points (!fully_hidden): must NOT move via GhostPen.
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: false, ..base }),
+            PenRoute::NeedsReal
+        );
+
+        // Off-screen Paint draw: keeps PaintPaste when shape fits inside canvas (zero window changes),
+        // uses GhostPen when shape does not fit inside canvas and window is fully hidden.
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: true, ..base }),
+            PenRoute::PaintPaste
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: false, ..base }),
+            PenRoute::GhostPen
+        );
+        // Off-screen Paint drag or non-Paint WinUI when fully hidden uses GhostPen.
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: false, ..base }),
+            PenRoute::GhostPen
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: true, ..base }),
+            PenRoute::GhostPen
+        );
+
         // Minimized ghostable windows (Paint draw, drag, other WinUI apps) route to GhostPen.
-        assert_eq!(choose_pen_route(true, false, false, false, false, true, true, true), PenRoute::GhostPen);
-        assert_eq!(choose_pen_route(true, false, false, false, false, false, false, true), PenRoute::GhostPen);
-        // Off-screen points on ghostable windows (including Paint draw and non-Paint) route to GhostPen.
-        assert_eq!(choose_pen_route(false, false, false, true, true, true, true, true), PenRoute::GhostPen);
-        assert_eq!(choose_pen_route(false, false, false, false, false, false, false, true), PenRoute::GhostPen);
-        assert_eq!(choose_pen_route(false, true, false, false, false, true, false, true), PenRoute::GhostPen);
+        assert_eq!(
+            choose_pen_route(PenRouteInput { minimized: true, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: true, ..base }),
+            PenRoute::GhostPen
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { minimized: true, fully_hidden: true, ..base }),
+            PenRoute::GhostPen
+        );
+
         // Non-ghostable windows (UpdateLayeredWindow, UWP ApplicationFrameWindow) preserve fallbacks.
-        assert_eq!(choose_pen_route(true, false, false, false, false, true, true, false), PenRoute::Minimized);
-        assert_eq!(choose_pen_route(false, false, true, false, false, true, false, false), PenRoute::NeedsReal);
-        assert_eq!(choose_pen_route(false, false, true, false, false, false, true, false), PenRoute::NeedsReal);
-        assert_eq!(choose_pen_route(false, false, false, true, true, true, true, false), PenRoute::PaintPaste);
-        assert_eq!(choose_pen_route(false, false, false, true, true, false, false, false), PenRoute::NeedsReal);
+        let no_ghost = PenRouteInput { can_ghost: false, ..PenRouteInput::default() };
+        assert_eq!(
+            choose_pen_route(PenRouteInput { minimized: true, fully_hidden: true, is_paint: true, allow_paint_paste: true, ..no_ghost }),
+            PenRoute::Minimized
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: true, is_paint: true, allow_paint_paste: false, ..no_ghost }),
+            PenRoute::NeedsReal
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: true, ..no_ghost }),
+            PenRoute::NeedsReal
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: true, ..no_ghost }),
+            PenRoute::PaintPaste
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: false, ..no_ghost }),
+            PenRoute::NeedsReal
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: true, ..no_ghost }),
+            PenRoute::NeedsReal
+        );
+    }
+
+    #[test]
+    fn resolve_walk_pen_plan_handles_quiet_paint_and_ghost_branches() {
+        let ghost_base = PenRouteInput { can_ghost: true, ..PenRouteInput::default() };
+
+        // Quiet mode falls back to PaintPaste for on-screen Paint draw (front or background),
+        // and keeps PaintPaste for off-screen Paint draw when shape fits canvas.
+        assert_eq!(
+            resolve_walk_pen_plan(
+                PenRouteInput { is_front: true, points_on_screen: true, starts_uncovered: true, all_uncovered: true, is_paint: true, allow_paint_paste: true, ..ghost_base },
+                true,
+                false,
+                true,
+            ),
+            PenWalkPlan::PaintPaste
+        );
+        assert_eq!(
+            resolve_walk_pen_plan(
+                PenRouteInput { points_on_screen: true, starts_uncovered: true, is_paint: true, allow_paint_paste: true, ..ghost_base },
+                true,
+                false,
+                true,
+            ),
+            PenWalkPlan::PaintPaste
+        );
+        assert_eq!(
+            resolve_walk_pen_plan(
+                PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: true, ..ghost_base },
+                true,
+                false,
+                true,
+            ),
+            PenWalkPlan::PaintPaste
+        );
+
+        // Quiet mode refuses GhostPen for minimized Paint, off-screen Paint draw that doesn't fit
+        // canvas, Paint drag, and non-Paint WinUI windows.
+        assert_eq!(
+            resolve_walk_pen_plan(
+                PenRouteInput { minimized: true, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: true, ..ghost_base },
+                true,
+                false,
+                false,
+            ),
+            PenWalkPlan::RefuseQuiet
+        );
+        assert_eq!(
+            resolve_walk_pen_plan(
+                PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: false, ..ghost_base },
+                true,
+                false,
+                true,
+            ),
+            PenWalkPlan::RefuseQuiet
+        );
+        assert_eq!(
+            resolve_walk_pen_plan(
+                PenRouteInput { points_on_screen: true, is_paint: true, allow_paint_paste: false, ..ghost_base },
+                true,
+                false,
+                true,
+            ),
+            PenWalkPlan::RefuseQuiet
+        );
+        assert_eq!(
+            resolve_walk_pen_plan(
+                PenRouteInput { points_on_screen: true, ..ghost_base },
+                true,
+                false,
+                true,
+            ),
+            PenWalkPlan::RefuseQuiet
+        );
+
+        // Non-quiet GhostPen checks pen limits (modifiers / middle button) and window bounds.
+        assert_eq!(
+            resolve_walk_pen_plan(PenRouteInput { points_on_screen: true, ..ghost_base }, false, true, true),
+            PenWalkPlan::RefusePenLimits
+        );
+        assert_eq!(
+            resolve_walk_pen_plan(PenRouteInput { points_on_screen: true, ..ghost_base }, false, false, false),
+            PenWalkPlan::RefuseOutsideWindow
+        );
+        // Minimized GhostPen does not fail `points_inside` before un-minimizing.
+        assert_eq!(
+            resolve_walk_pen_plan(PenRouteInput { minimized: true, fully_hidden: true, ..ghost_base }, false, false, false),
+            PenWalkPlan::GhostPen
+        );
+        // Normal covered/off-screen GhostPen executes.
+        assert_eq!(
+            resolve_walk_pen_plan(PenRouteInput { points_on_screen: true, ..ghost_base }, false, false, true),
+            PenWalkPlan::GhostPen
+        );
+        assert_eq!(
+            resolve_walk_pen_plan(PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: false, ..ghost_base }, false, false, true),
+            PenWalkPlan::GhostPen
+        );
     }
 
     #[test]

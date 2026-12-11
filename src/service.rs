@@ -3,7 +3,7 @@
 use crate::borrow::{CallerLookup, Permission};
 use crate::real::{Button, Loan, Modifiers, MouseButton};
 use crate::{
-    act::{self, NEEDS_REAL, PenRoute},
+    act::{self, NEEDS_REAL, PenRoute, PenRouteInput, PenWalkPlan},
     apps, cdp,
     lines::{self, Seen},
     look, motion,
@@ -1602,21 +1602,30 @@ impl Service {
             }
             let mut family = view.surfaces.clone();
             family.push(tracked.hwnd);
+            let is_front = win::front_is(tracked.hwnd, &view.surfaces);
+            let on_screen = win::on_screen(x, y);
             let uncovered = win::owns_point(&family, x, y);
+            let fully_hidden = if on_screen && uncovered {
+                false
+            } else {
+                win::is_fully_hidden(tracked.hwnd, &family)
+            };
             let tap = || {
                 let pen = Pen::new().ok_or(act::NO_PEN)?;
                 if pen.tap(x, y, flags.right, flags.double) { Ok("pen".into()) } else { Err(act::NEEDS_REAL.into()) }
             };
-            return match act::choose_pen_route(
-                false,
-                win::front_is(tracked.hwnd, &view.surfaces),
-                win::on_screen(x, y),
-                uncovered,
-                uncovered,
-                false,
-                false,
-                win::can_ghost_target(tracked.hwnd),
-            ) {
+            return match act::choose_pen_route(PenRouteInput {
+                minimized: false,
+                is_front,
+                points_on_screen: on_screen,
+                starts_uncovered: uncovered,
+                all_uncovered: uncovered,
+                fully_hidden,
+                is_paint: false,
+                allow_paint_paste: false,
+                paint_fits_canvas: false,
+                can_ghost: win::can_ghost_target(tracked.hwnd),
+            }) {
                 PenRoute::FrontPen => self.front_if_already(tracked, view, &[(x, y)], Loan::Pen, tap)?,
                 PenRoute::BackgroundNoActivatePen => self.background_pen(tracked, view, &[(x, y)], tap)?,
                 PenRoute::GhostPen => self.ghost_pen(tracked, |ghost| {
@@ -2586,42 +2595,44 @@ impl Service {
                 let all_uncovered = points.iter().all(|&(px, py)| win::owns_point(&family, px, py));
                 let is_paint = win::is_paint(tracked.hwnd);
                 let is_minimized = win::minimized(tracked.hwnd);
+                let is_front = win::front_is(tracked.hwnd, &view.surfaces);
                 let can_ghost = win::can_ghost_target(tracked.hwnd);
-                match act::choose_pen_route(
-                    is_minimized,
-                    win::front_is(tracked.hwnd, &view.surfaces),
+                let paint_fits_canvas = !is_minimized
+                    && !points_on_screen
+                    && is_paint
+                    && paint_paste_ok
+                    && paint::strokes_fit_canvas(tracked.hwnd, &self.uia, &strokes);
+                let fully_hidden = if is_minimized {
+                    true
+                } else if (is_front && points_on_screen && all_uncovered) || (!is_front && points_on_screen && starts_uncovered) {
+                    false
+                } else {
+                    win::is_fully_hidden(tracked.hwnd, &family)
+                };
+                let route_input = PenRouteInput {
+                    minimized: is_minimized,
+                    is_front,
                     points_on_screen,
                     starts_uncovered,
                     all_uncovered,
+                    fully_hidden,
                     is_paint,
-                    paint_paste_ok,
+                    allow_paint_paste: paint_paste_ok,
+                    paint_fits_canvas,
                     can_ghost,
+                };
+                let pen_limits_violated = !modifiers.is_empty() || button == MouseButton::Middle;
+                match act::resolve_walk_pen_plan(
+                    route_input,
+                    self.quiet.load(Ordering::Relaxed),
+                    pen_limits_violated,
+                    points_inside,
                 ) {
-                    PenRoute::FrontPen => {
-                        if self.quiet.load(Ordering::Relaxed) {
-                            if is_paint && paint_paste_ok {
-                                let route = paint::draw_via_paste(tracked.hwnd, &self.uia, &view.pids, &strokes, flags.fill)?;
-                                return Ok(route);
-                            }
-                            return Err("refused: quiet mode is on (synthetic pen borrows the cursor; run 'deskcrew quiet off' to allow)".into());
-                        }
-                        if !modifiers.is_empty() || button == MouseButton::Middle {
-                            return Err(PEN_LIMITS.into());
-                        }
+                    PenWalkPlan::FrontPen => {
                         let done = self.front_if_already(tracked, view, &points, Loan::Pen, draw)??;
                         ("pen", done)
                     }
-                    PenRoute::BackgroundNoActivatePen => {
-                        if self.quiet.load(Ordering::Relaxed) {
-                            if is_paint && paint_paste_ok {
-                                let route = paint::draw_via_paste(tracked.hwnd, &self.uia, &view.pids, &strokes, flags.fill)?;
-                                return Ok(route);
-                            }
-                            return Err("refused: quiet mode is on (synthetic pen borrows the cursor; run 'deskcrew quiet off' to allow)".into());
-                        }
-                        if !modifiers.is_empty() || button == MouseButton::Middle {
-                            return Err(PEN_LIMITS.into());
-                        }
+                    PenWalkPlan::BackgroundNoActivatePen => {
                         match self.background_pen(tracked, view, &start_points, draw).and_then(|inner| inner) {
                             Ok(done) => ("pen", done),
                             Err(_) if is_paint && paint_paste_ok => {
@@ -2631,35 +2642,26 @@ impl Service {
                             Err(err) => return Err(err),
                         }
                     }
-                    PenRoute::PaintPaste => {
+                    PenWalkPlan::PaintPaste => {
                         let route = paint::draw_via_paste(tracked.hwnd, &self.uia, &view.pids, &strokes, flags.fill)?;
                         return Ok(route);
                     }
-                    PenRoute::GhostPen => {
-                        if self.quiet.load(Ordering::Relaxed) {
-                            if !is_minimized && is_paint && paint_paste_ok {
-                                let route = paint::draw_via_paste(tracked.hwnd, &self.uia, &view.pids, &strokes, flags.fill)?;
-                                return Ok(route);
-                            }
-                            return Err("refused: quiet mode is on (synthetic pen borrows the cursor; run 'deskcrew quiet off' to allow)".into());
-                        }
-                        if !modifiers.is_empty() || button == MouseButton::Middle {
-                            return Err(PEN_LIMITS.into());
-                        }
-                        if !is_minimized && !points_inside {
-                            if is_paint && paint_paste_ok {
-                                let route = paint::draw_via_paste(tracked.hwnd, &self.uia, &view.pids, &strokes, flags.fill)?;
-                                return Ok(route);
-                            }
-                            if let Some((bx, by)) = points.iter().find(|&&(px, py)| !family.iter().any(|w| win::inside(*w, px, py))) {
-                                return Err(format!("refused: {bx},{by} on screen is not on this window"));
-                            }
-                        }
+                    PenWalkPlan::GhostPen => {
                         let done = self.ghost_pen(tracked, |ghost| self.run_ghost_strokes(ghost, &family, &strokes, button))?;
                         ("ghost-pen", done)
                     }
-                    PenRoute::Minimized => return Err(MINIMIZED_POINT.into()),
-                    PenRoute::NeedsReal => return Err(act::NEEDS_REAL.into()),
+                    PenWalkPlan::RefuseQuiet => {
+                        return Err("refused: quiet mode is on (synthetic pen borrows the cursor; run 'deskcrew quiet off' to allow)".into());
+                    }
+                    PenWalkPlan::RefusePenLimits => return Err(PEN_LIMITS.into()),
+                    PenWalkPlan::RefuseOutsideWindow => {
+                        if let Some((bx, by)) = points.iter().find(|&&(px, py)| !family.iter().any(|w| win::inside(*w, px, py))) {
+                            return Err(format!("refused: {bx},{by} on screen is not on this window"));
+                        }
+                        return Err("refused: stroke points are outside this window".into());
+                    }
+                    PenWalkPlan::RefuseMinimized => return Err(MINIMIZED_POINT.into()),
+                    PenWalkPlan::RefuseNeedsReal => return Err(act::NEEDS_REAL.into()),
                 }
             }
         } else {
@@ -3932,6 +3934,9 @@ fn format_status(stopped: bool, names: &[&str], stop_keys_error: Option<u32>) ->
 pub fn run() {
     crate::overlay::make_aware();
     uia::enter_com();
+    // Claim the singleton pipe first so a second `deskcrew service` process exits immediately and
+    // never runs crash recovery against windows actively ghosted by the live service.
+    let Ok(mut listening) = Pipe::listen(true) else { return };
     // A window left ghosted or unable to take focus by a deskcrew that crashed or was killed gets
     // its original style/z-order/placement back, and a panic now restores windows before aborting.
     win::recover_ghost_targets();
@@ -3942,7 +3947,6 @@ pub fn run() {
         win::release_all_no_activate();
         earlier(info);
     }));
-    let Ok(mut listening) = Pipe::listen(true) else { return };
     let Ok(uia) = Uia::new() else { return };
     let stop = Arc::new(AtomicBool::new(false));
     let service = Arc::new(Service {
