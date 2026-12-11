@@ -21,10 +21,12 @@ const PRESSURE: u32 = 512;
 const SPEED: f32 = 4000.0;
 const SETTLE: Duration = Duration::from_millis(30);
 const PRESS: Duration = Duration::from_millis(40);
-/// Brief topmost window for Ghost-Target pen down (~25 ms total while topmost before lowering).
-const GHOST_HOVER_SETTLE: Duration = Duration::from_millis(10);
-const GHOST_DOWN_SETTLE: Duration = Duration::from_millis(15);
-const GHOST_POST_LOWER_PRESS: Duration = Duration::from_millis(15);
+/// Brief topmost window for Ghost-Target pen down (~10 ms actual wall-clock while topmost before
+/// lowering, using `precise_wait` to avoid Windows' 15.6 ms `thread::sleep` quantum inflating the
+/// window to ~31–47 ms and absorbing rapid clicks).
+const GHOST_HOVER_SETTLE: Duration = Duration::from_millis(4);
+const GHOST_DOWN_SETTLE: Duration = Duration::from_millis(6);
+const GHOST_POST_LOWER_PRESS: Duration = Duration::from_millis(20);
 /// Minimum interval between consecutive `InjectSyntheticPointerInput` calls: win32k rejects
 /// sub-millisecond bursts with `ERROR_INVALID_PARAMETER` (87).
 const MIN_PACKET_GAP: Duration = Duration::from_millis(1);
@@ -55,6 +57,13 @@ fn should_restore_cursor(now: POINT, sent: Option<POINT>, prev_sent: Option<POIN
 fn pointer() -> Option<POINT> {
     let mut at = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut at) != 0 }.then_some(at)
+}
+
+fn precise_wait(duration: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < duration {
+        std::hint::spin_loop();
+    }
 }
 
 // One thread uses a pen at a time, and real input is already one agent at a time.
@@ -231,9 +240,9 @@ impl Pen {
         if !self.hover(x, y) {
             return Err("Windows would not take pen input".into());
         }
-        thread::sleep(GHOST_HOVER_SETTLE);
+        precise_wait(GHOST_HOVER_SETTLE);
         let pressed = self.press(x, y, pen_button(button));
-        thread::sleep(GHOST_DOWN_SETTLE);
+        precise_wait(GHOST_DOWN_SETTLE);
         drop(guard);
         if !pressed {
             let _ = self.send(x, y, POINTER_FLAG_UPDATE, 0);
@@ -273,10 +282,10 @@ impl Pen {
                     if !self.hover(x, y) {
                         return Ok(false);
                     }
-                    thread::sleep(GHOST_HOVER_SETTLE);
+                    precise_wait(GHOST_HOVER_SETTLE);
                 }
                 let ok = self.press(x, y, button);
-                thread::sleep(GHOST_DOWN_SETTLE);
+                precise_wait(GHOST_DOWN_SETTLE);
                 ok
             };
             if !pressed {

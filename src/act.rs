@@ -701,8 +701,76 @@ impl Drop for KeepBehind {
 
 /// True when a background action caused `root`'s app to steal foreground from `front`
 /// without the person having brought `root` forward before or during the action.
-pub fn should_restore_background(root: Hwnd, front: Hwnd, front_root: Hwnd, now_root: Hwnd, same_app: bool, user_switched: bool) -> bool {
-    front != 0 && !user_switched && front_root != root && now_root != 0 && now_root != front_root && same_app
+/// Never treats a Windows shell/task-switcher surface (`front_is_shell`) as a restore target.
+pub fn should_restore_background(
+    root: Hwnd,
+    front: Hwnd,
+    front_root: Hwnd,
+    front_is_shell: bool,
+    now_root: Hwnd,
+    same_app: bool,
+    user_switched: bool,
+) -> bool {
+    front != 0 && !front_is_shell && !user_switched && front_root != root && now_root != 0 && now_root != front_root && same_app
+}
+
+/// Pure inputs to [`decide_pen_end_focus`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PenEndFocusInput {
+    pub target_root: Hwnd,
+    pub was_front: Hwnd,
+    pub was_root: Hwnd,
+    pub was_front_is_shell: bool,
+    pub now_root: Hwnd,
+    pub now_is_shell: bool,
+    pub now_is_same_app: bool,
+    pub person_switched: bool,
+}
+
+/// Action to take on foreground focus at the end of a background synthetic pen operation
+/// (`background_pen` / `ghost_pen`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PenEndFocusAction {
+    /// Leave foreground untouched and keep the existing guard (or wait for an in-progress shell
+    /// switcher to finish without adopting the shell surface).
+    KeepCurrent,
+    /// Person switched windows (including to the target window) before or during the stroke: keep
+    /// their choice and adopt `Hwnd` so the focus keeper does not yank it back.
+    AdoptCurrent(Hwnd),
+    /// Target app stole focus on its own with no user switch and `was_front` is a real non-shell
+    /// window: restore `was_front` and lower the target behind it.
+    RestorePrevious,
+}
+
+/// Pure end-of-stroke focus decision for `ghost_pen` and `background_pen`.
+pub fn decide_pen_end_focus(input: PenEndFocusInput) -> PenEndFocusAction {
+    if input.now_root == 0 || input.now_is_shell {
+        return PenEndFocusAction::KeepCurrent;
+    }
+    let switched = input.person_switched || input.was_front_is_shell;
+    if switched {
+        return if input.now_root != input.was_root || input.was_front_is_shell {
+            PenEndFocusAction::AdoptCurrent(input.now_root)
+        } else {
+            PenEndFocusAction::KeepCurrent
+        };
+    }
+    if input.now_root != input.was_root && !input.now_is_same_app {
+        return PenEndFocusAction::AdoptCurrent(input.now_root);
+    }
+    if should_restore_background(
+        input.target_root,
+        input.was_front,
+        input.was_root,
+        input.was_front_is_shell,
+        input.now_root,
+        input.now_is_same_app,
+        false,
+    ) {
+        PenEndFocusAction::RestorePrevious
+    } else {
+        PenEndFocusAction::KeepCurrent
+    }
 }
 
 /// If a background app sneaked into the foreground during a posted message or shortcut, put the
@@ -711,9 +779,10 @@ pub fn should_restore_background(root: Hwnd, front: Hwnd, front_root: Hwnd, now_
 fn restore_if_stole(root: Hwnd, front: Hwnd, input_before: u32) {
     let now = win::foreground();
     let front_root = win::root_of(front);
+    let front_is_shell = win::is_shell_switch_window(front);
     let now_root = win::root_of(now);
     let user_switched = win::person_switching() || real::last_input_tick() != input_before || win::recent_switch_to(now_root);
-    if should_restore_background(root, front, front_root, now_root, win::same_app(now, root), user_switched) {
+    if should_restore_background(root, front, front_root, front_is_shell, now_root, win::same_app(now, root), user_switched) {
         if !win::bring_forward(front) {
             win::stop_flashing(front);
         }
@@ -1681,18 +1750,137 @@ mod tests {
     #[test]
     fn background_restore_respects_user_focus_and_switches() {
         // B already in front when the action started (direct handle or Store/child frame): never restore.
-        assert!(!should_restore_background(200, 200, 200, 200, true, false));
-        assert!(!should_restore_background(200, 201, 200, 202, true, false));
+        assert!(!should_restore_background(200, 200, 200, false, 200, true, false));
+        assert!(!should_restore_background(200, 201, 200, false, 202, true, false));
         // Person switched to B right before or during the action: never restore A.
-        assert!(!should_restore_background(200, 100, 100, 200, true, true));
+        assert!(!should_restore_background(200, 100, 100, false, 200, true, true));
+        // Shell/task-switcher window (e.g. XamlExplorerHostIslandWindow) is never a restore target.
+        assert!(!should_restore_background(200, 0x51092, 0x51092, true, 200, true, false));
         // No previous foreground window or same foreground root: nothing to restore.
-        assert!(!should_restore_background(200, 0, 0, 200, true, false));
-        assert!(!should_restore_background(200, 100, 100, 100, true, false));
+        assert!(!should_restore_background(200, 0, 0, false, 200, true, false));
+        assert!(!should_restore_background(200, 100, 100, false, 100, true, false));
         // B (or its popup) stole focus from A with no user switch: restore A.
-        assert!(should_restore_background(200, 100, 100, 200, true, false));
-        assert!(should_restore_background(200, 100, 100, 205, true, false));
+        assert!(should_restore_background(200, 100, 100, false, 200, true, false));
+        assert!(should_restore_background(200, 100, 100, false, 205, true, false));
         // Unrelated app C came forward on its own: do not yank it back.
-        assert!(!should_restore_background(200, 100, 100, 300, false, false));
+        assert!(!should_restore_background(200, 100, 100, false, 300, false, false));
+    }
+
+    #[test]
+    fn decide_pen_end_focus_keeps_person_switch_and_never_restores_task_switcher() {
+        // Exact Bug 2 repro: ghost_pen captured XamlExplorerHostIslandWindow (0x51092) while
+        // Alt+Tab was open, then Alt was released onto target (200) before stroke end.
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 0x51092,
+                was_root: 0x51092,
+                was_front_is_shell: true,
+                now_root: 200,
+                now_is_shell: false,
+                now_is_same_app: true,
+                person_switched: false,
+            }),
+            PenEndFocusAction::AdoptCurrent(200)
+        );
+        // Mid-stroke Alt+Tab from Notepad (100) to target (200), Alt already released before end.
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 100,
+                was_root: 100,
+                was_front_is_shell: false,
+                now_root: 200,
+                now_is_shell: false,
+                now_is_same_app: true,
+                person_switched: true,
+            }),
+            PenEndFocusAction::AdoptCurrent(200)
+        );
+        // Mid-stroke Alt+Tab from Notepad (100) to unrelated window (300).
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 100,
+                was_root: 100,
+                was_front_is_shell: false,
+                now_root: 300,
+                now_is_shell: false,
+                now_is_same_app: false,
+                person_switched: true,
+            }),
+            PenEndFocusAction::AdoptCurrent(300)
+        );
+        // Person clicked unrelated window (300) mid-stroke without Alt/Win -> adopt 300.
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 100,
+                was_root: 100,
+                was_front_is_shell: false,
+                now_root: 300,
+                now_is_shell: false,
+                now_is_same_app: false,
+                person_switched: false,
+            }),
+            PenEndFocusAction::AdoptCurrent(300)
+        );
+        // Alt+Tab switcher still open at stroke end -> keep open, never restore Notepad or adopt switcher.
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 100,
+                was_root: 100,
+                was_front_is_shell: false,
+                now_root: 0x51092,
+                now_is_shell: true,
+                now_is_same_app: false,
+                person_switched: true,
+            }),
+            PenEndFocusAction::KeepCurrent
+        );
+        // Person pressed Alt+F inside Notepad (100) and stayed on Notepad -> KeepCurrent.
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 100,
+                was_root: 100,
+                was_front_is_shell: false,
+                now_root: 100,
+                now_is_shell: false,
+                now_is_same_app: false,
+                person_switched: true,
+            }),
+            PenEndFocusAction::KeepCurrent
+        );
+        // Genuine unprovoked focus steal by target (200) from Notepad (100) -> RestorePrevious.
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 100,
+                was_root: 100,
+                was_front_is_shell: false,
+                now_root: 200,
+                now_is_shell: false,
+                now_is_same_app: true,
+                person_switched: false,
+            }),
+            PenEndFocusAction::RestorePrevious
+        );
+        // Steady foreground on Notepad (100) -> KeepCurrent.
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 100,
+                was_root: 100,
+                was_front_is_shell: false,
+                now_root: 100,
+                now_is_shell: false,
+                now_is_same_app: false,
+                person_switched: false,
+            }),
+            PenEndFocusAction::KeepCurrent
+        );
     }
 
     #[test]

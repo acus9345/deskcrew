@@ -25,7 +25,7 @@ use windows_sys::{
             GetParent, GetSubMenu, GetWindow, GetWindowLongPtrW, HMENU, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, LWA_ALPHA, MF_BYPOSITION, MF_DISABLED, MF_GRAYED, MF_SEPARATOR,
             GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
             IsWindow, IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
+            SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
             SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, SwitchToThisWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
             WPF_SETMINPOSITION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WindowFromPoint,
         },
@@ -573,11 +573,25 @@ pub fn is_shell_switch_class(name: &str) -> bool {
             | "XamlExplorerHostIslandWindow"
             | "MultitaskingViewFrame"
             | "TaskSwitcherWnd"
+            | "TaskSwitcherOverlayWnd"
             | "ForegroundStaging"
     )
 }
 
+/// True if `hwnd` (or its top-level root) is a Windows taskbar, Alt+Tab switcher, or shell switching surface.
+pub fn is_shell_switch_window(hwnd: Hwnd) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let root = root_of(hwnd);
+    (root != 0 && is_shell_switch_class(&class(root))) || (hwnd != root && is_shell_switch_class(&class(hwnd)))
+}
+
 fn settle_behind(hwnd: Hwnd, front: Hwnd, input_before: u32) {
+    if is_shell_switch_window(front) {
+        stop_flashing(hwnd);
+        return;
+    }
     let now = foreground();
     let front_root = root_of(front);
     let hwnd_root = root_of(hwnd);
@@ -1003,6 +1017,7 @@ pub fn uncovered<T>(hwnd: Hwnd, work: impl FnOnce() -> T) -> T {
     let now_root = root_of(now);
     let hwnd_root = root_of(hwnd);
     if was_root != 0
+        && !is_shell_switch_window(was_front)
         && was_root != hwnd_root
         && now_root != was_root
         && same_app(now, hwnd)
@@ -1134,7 +1149,7 @@ pub fn keep_drawn(hwnd: Hwnd, pixels: bool) -> KeptDrawn {
             ShareOutcome::SelfActivated(front) => {
                 let now_root = root_of(foreground());
                 let switched = crate::real::last_input_tick() != input_before || person_switching() || recent_switch_to(now_root);
-                if front != 0 && !switched && root_of(front) != root_of(hwnd) && !bring_forward(front) {
+                if front != 0 && !is_shell_switch_window(front) && !switched && root_of(front) != root_of(hwnd) && !bring_forward(front) {
                     stop_flashing(front);
                 }
                 return KeptDrawn(None, None);
@@ -1156,7 +1171,7 @@ pub fn keep_drawn(hwnd: Hwnd, pixels: bool) -> KeptDrawn {
                         let front_root = root_of(front);
                         let now_root = root_of(now);
                         let switched = crate::real::last_input_tick() != input_before || person_switching() || recent_switch_to(now_root);
-                        if !switched && front_root != root_of(hwnd) && now_root != front_root && same_app(now, hwnd) {
+                        if !switched && !is_shell_switch_window(front) && front_root != root_of(hwnd) && now_root != front_root && same_app(now, hwnd) {
                             let removed = OFF_SCREEN.lock().unwrap().remove(&hwnd);
                             drop(removed);
                             bring_back = front;
@@ -2541,6 +2556,66 @@ fn restore_layered_style(saved: &GhostSaved, include_noactivate: bool) {
     }
 }
 
+/// Pure decision for how `GhostTarget::enter` un-minimizes an iconic window without triggering
+/// win32k's visible-iconic activation path when `GUITHREADINFO.hwndActive == root`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GhostUnminimizeMode {
+    NotMinimized,
+    HideThenShowNoActivate,
+    ShowNoActivateOnly,
+}
+
+pub fn choose_ghost_unminimize_mode(was_minimized: bool, has_no_activate: bool) -> GhostUnminimizeMode {
+    if !was_minimized {
+        GhostUnminimizeMode::NotMinimized
+    } else if has_no_activate {
+        GhostUnminimizeMode::HideThenShowNoActivate
+    } else {
+        GhostUnminimizeMode::ShowNoActivateOnly
+    }
+}
+
+/// Pure cleanup plan for [`GhostTarget::drop`] and crash recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GhostDropPlan {
+    pub clear_noactivate_first: bool,
+    pub re_minimize: bool,
+    pub restore_position: bool,
+    pub restore_z_order: bool,
+    pub demote_topmost_only: bool,
+    pub restore_layered: bool,
+}
+
+pub fn choose_ghost_drop_plan(
+    was_minimized: bool,
+    unminimized: bool,
+    moved: bool,
+    was_topmost: bool,
+    z_touched: bool,
+    restore_layered: bool,
+    user_adopted: bool,
+) -> GhostDropPlan {
+    if user_adopted {
+        return GhostDropPlan {
+            clear_noactivate_first: true,
+            re_minimize: false,
+            restore_position: false,
+            restore_z_order: false,
+            demote_topmost_only: !was_topmost,
+            restore_layered,
+        };
+    }
+    let re_minimize = was_minimized && unminimized;
+    GhostDropPlan {
+        clear_noactivate_first: re_minimize,
+        re_minimize,
+        restore_position: !re_minimize && moved,
+        restore_z_order: z_touched,
+        demote_topmost_only: false,
+        restore_layered,
+    }
+}
+
 fn restore_ghost_saved_opts(
     saved: &GhostSaved,
     include_noactivate: bool,
@@ -2548,14 +2623,24 @@ fn restore_ghost_saved_opts(
     z_touched: bool,
     was_parked_bottom: bool,
     restore_layered: bool,
+    user_adopted: bool,
 ) {
     if !recovery_matches_window(saved.owner_pid, &saved.class_name, exists(saved.hwnd), pid(saved.hwnd), &class(saved.hwnd)) {
         return;
     }
+    let plan = choose_ghost_drop_plan(
+        saved.was_minimized,
+        saved.unminimized,
+        saved.moved,
+        saved.was_topmost,
+        z_touched,
+        restore_layered,
+        user_adopted,
+    );
     unsafe {
         // Keep transitions off while reversing position/minimize state so there is no animation.
         set_transitions_disabled(saved.hwnd, true);
-        if saved.was_minimized && saved.unminimized {
+        if plan.re_minimize {
             if include_noactivate && (saved.orig_exstyle as u32 & WS_EX_NOACTIVATE) == 0 {
                 SetLastError(0);
                 let cur = GetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE);
@@ -2601,6 +2686,17 @@ fn restore_ghost_saved_opts(
                 } else {
                     // Restore normal rect invisibly first, then minimize with SW_SHOWMINNOACTIVE
                     // so Windows preserves ptMinPosition (-32000, -32000) and flags=0 identically.
+                    if minimized(saved.hwnd) {
+                        SetWindowPos(
+                            raw(saved.hwnd),
+                            null_mut(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+                        );
+                    }
                     back.flags = 0;
                     back.showCmd = SW_SHOWNOACTIVATE as u32;
                     SetWindowPlacement(raw(saved.hwnd), &back);
@@ -2609,11 +2705,22 @@ fn restore_ghost_saved_opts(
             } else {
                 ShowWindow(raw(saved.hwnd), SW_SHOWMINNOACTIVE);
             }
-            if z_touched {
+            if plan.restore_z_order {
                 restore_z_order(saved.hwnd, &saved.z_anchors, saved.was_topmost, true, false);
             }
         } else {
-            if saved.moved {
+            if plan.demote_topmost_only && is_topmost(saved.hwnd) {
+                SetWindowPos(
+                    raw(saved.hwnd),
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
+                );
+            }
+            if plan.restore_position {
                 let (l, t, r, b) = saved.orig_rect;
                 let (w, h) = ((r - l).max(1), (b - t).max(1));
                 SetWindowPos(raw(saved.hwnd), null_mut(), l, t, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2621,11 +2728,11 @@ fn restore_ghost_saved_opts(
                     let _ = DwmFlush();
                 }
             }
-            if z_touched {
+            if plan.restore_z_order {
                 restore_z_order(saved.hwnd, &saved.z_anchors, saved.was_topmost, true, was_parked_bottom);
             }
         }
-        if restore_layered || include_noactivate {
+        if plan.restore_layered || include_noactivate {
             restore_layered_style(saved, include_noactivate);
         }
         set_transitions_disabled(saved.hwnd, saved.orig_transitions_disabled);
@@ -2635,7 +2742,7 @@ fn restore_ghost_saved_opts(
 fn restore_ghost_saved(saved: &GhostSaved, include_noactivate: bool, flush: bool) {
     let z_touched = saved.raised || saved.unminimized || saved.moved;
     let was_parked_bottom = saved.unminimized || saved.moved;
-    restore_ghost_saved_opts(saved, include_noactivate, flush, z_touched, was_parked_bottom, true);
+    restore_ghost_saved_opts(saved, include_noactivate, flush, z_touched, was_parked_bottom, true, false);
 }
 
 /// For the panic hook: restore every active Ghost-Target window without blocking.
@@ -2697,6 +2804,7 @@ pub struct GhostTarget {
     raised: bool,
     parked_bottom: bool,
     layered_dirty: bool,
+    user_adopted: bool,
     // Declared after `saved` so `GhostTarget::drop` restores layered/z-order/placement/minimized
     // while `WS_EX_NOACTIVATE` is still active, and then `_no_activate` clears `WS_EX_NOACTIVATE`.
     _no_activate: Option<NoActivate>,
@@ -2789,11 +2897,13 @@ impl GhostTarget {
             raised: false,
             parked_bottom: false,
             layered_dirty: false,
+            user_adopted: false,
             _no_activate: no_activate,
         };
 
         set_transitions_disabled(root, true);
-        if ghost.saved.was_minimized {
+        let unmin_mode = choose_ghost_unminimize_mode(ghost.saved.was_minimized, ghost._no_activate.is_some());
+        if unmin_mode != GhostUnminimizeMode::NotMinimized {
             ghost.make_invisible()?;
             ghost.saved.unminimized = true;
             update_ghost_flags(root, true, |e| {
@@ -2802,6 +2912,20 @@ impl GhostTarget {
                 changed
             });
             unsafe {
+                if unmin_mode == GhostUnminimizeMode::HideThenShowNoActivate {
+                    // Hide while WS_EX_NOACTIVATE + alpha=1 are set so ShowWindow(SW_SHOWNOACTIVATE)
+                    // takes win32k's hidden-to-visible restore path instead of the visible-iconic
+                    // path that steals foreground when GUITHREADINFO.hwndActive == root.
+                    SetWindowPos(
+                        raw(root),
+                        null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+                    );
+                }
                 ShowWindow(raw(root), SW_SHOWNOACTIVATE);
                 // Lower immediately so the un-minimized ghost never sits at the top swallowing clicks.
                 lower_to_bottom(root);
@@ -2973,11 +3097,33 @@ impl GhostTarget {
         Err(if blocked_topmost { GhostRaiseError::BlockedByTopmost } else { GhostRaiseError::NotHit })
     }
 
+    /// Mark that the person intentionally switched foreground to this target mid-stroke, so
+    /// [`GhostTarget::drop`] restores opacity/styles and demotes temporary topmost without
+    /// re-minimizing, moving off-screen, or pushing it behind other windows.
+    pub fn mark_user_adopted(&mut self) {
+        self.user_adopted = true;
+    }
+
     /// Lower the target back out of `HWND_TOPMOST`: un-minimized or moved windows park back at
     /// `HWND_BOTTOM` at alpha=1 until drop; on-screen windows return to their saved Z-order slot
     /// and immediately restore their original alpha / `WS_EX_LAYERED` before `draw_on` runs.
     pub fn lower_back(&mut self) {
         if !self.raised {
+            return;
+        }
+        if root_of(foreground()) == self.saved.hwnd && (self.user_adopted || person_switching() || has_recent_switch_key()) {
+            self.user_adopted = true;
+            if !self.saved.was_topmost && is_topmost(self.saved.hwnd) {
+                let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
+                unsafe { SetWindowPos(raw(self.saved.hwnd), HWND_NOTOPMOST, 0, 0, 0, 0, flags) };
+            }
+            self.raised = false;
+            update_ghost_flags(self.saved.hwnd, false, |e| {
+                let changed = e.raised;
+                e.raised = false;
+                changed
+            });
+            self.restore_visible();
             return;
         }
         if self.saved.unminimized || self.saved.moved {
@@ -3004,18 +3150,27 @@ impl GhostTarget {
 
 impl Drop for GhostTarget {
     fn drop(&mut self) {
-        if self.saved.was_minimized && self.saved.unminimized {
+        let z_touched = self.raised || self.saved.unminimized || self.saved.moved;
+        let was_parked_bottom = self.parked_bottom;
+        let restore_layered = self.layered_dirty;
+        let plan = choose_ghost_drop_plan(
+            self.saved.was_minimized,
+            self.saved.unminimized,
+            self.saved.moved,
+            self.saved.was_topmost,
+            z_touched,
+            restore_layered,
+            self.user_adopted,
+        );
+        if plan.clear_noactivate_first {
             // Clear WS_EX_NOACTIVATE while WS_EX_LAYERED (alpha=1) and
             // DWMWA_TRANSITIONS_FORCEDISABLED are still active: Windows parks a
             // WS_EX_NOACTIVATE window at (0, bottom) instead of (-32000, -32000) on
             // SW_SHOWMINNOACTIVE, and SW_SHOWMINNOACTIVE never activates anyway.
             let _ = self._no_activate.take();
         }
-        let z_touched = self.raised || self.saved.unminimized || self.saved.moved;
-        let was_parked_bottom = self.parked_bottom;
-        let restore_layered = self.layered_dirty;
         if let Some(saved) = forget_ghost_target(self.saved.hwnd) {
-            restore_ghost_saved_opts(&saved, false, true, z_touched, was_parked_bottom, restore_layered);
+            restore_ghost_saved_opts(&saved, false, true, z_touched, was_parked_bottom, restore_layered, self.user_adopted);
         }
         self.raised = false;
     }
@@ -3306,6 +3461,10 @@ impl FocusTracker {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartAction {
     GuardCurrentAsPerson(Hwnd),
+    /// A taskbar/Alt+Tab shell surface is foreground right now: never store it as the person's
+    /// window; keep guarding `prior_person` (if any) and latch switch activity so whatever real
+    /// window they land on next is adopted.
+    PreservePriorWhileSwitching(Hwnd),
     AdoptTarget(Hwnd),
     RestorePerson(Hwnd),
 }
@@ -3314,9 +3473,13 @@ pub enum StartAction {
 pub fn decide_start_guard(
     current_front: Hwnd,
     current_is_target: bool,
+    current_is_shell: bool,
     prior_person: Option<Hwnd>,
     person_switched_while_idle: bool,
 ) -> StartAction {
+    if current_is_shell {
+        return StartAction::PreservePriorWhileSwitching(prior_person.unwrap_or(0));
+    }
     if current_front == 0 || !current_is_target {
         return StartAction::GuardCurrentAsPerson(current_front);
     }
@@ -3324,6 +3487,55 @@ pub fn decide_start_guard(
         Some(person) if person != current_front && !person_switched_while_idle => StartAction::RestorePerson(person),
         _ => StartAction::AdoptTarget(current_front),
     }
+}
+
+/// Pure observation step while a background pen (`ghost_pen` / `background_pen`) runs.
+/// Synthetic pen injection generates `VK_LBUTTON` edges and cursor movement, so mouse state is
+/// ignored here; Alt/Win keys, shell/task-switcher foreground, or a foreground change to any
+/// other non-target window are unambiguous proof that the person switched windows.
+pub fn pen_loan_saw_switch(
+    was_root: Hwnd,
+    target_root: Hwnd,
+    fg_root: Hwnd,
+    fg_is_target: bool,
+    fg_is_shell: bool,
+    switch_key_down: bool,
+    switch_key_edge: bool,
+) -> bool {
+    if switch_key_down || switch_key_edge || fg_is_shell {
+        return true;
+    }
+    fg_root != 0 && was_root != 0 && fg_root != was_root && !fg_is_target && fg_root != target_root
+}
+
+/// Pure decision for [`finish_synthetic_loan`] when a synthetic input loan ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinishLoanAction {
+    /// Adopt `front_root` as the person's chosen window (only when non-shell).
+    AdoptFront,
+    /// Keep recent switch-key evidence alive because a shell switcher is open or Alt/Win was
+    /// pressed/held; do not adopt the current window yet so `keep_focus` recognizes the switch
+    /// when Alt/Win releases.
+    PreserveSwitchEvidence,
+    /// Reset transient synthetic input edges and keep the previous guard.
+    ResetTransient,
+}
+
+pub fn decide_finish_synthetic_loan(
+    front_root: Hwnd,
+    front_is_shell: bool,
+    adopt_if_held: bool,
+    mouse_down: bool,
+    switch_key_down: bool,
+    switch_key_edge: bool,
+) -> FinishLoanAction {
+    if front_is_shell || switch_key_down || switch_key_edge {
+        return FinishLoanAction::PreserveSwitchEvidence;
+    }
+    if adopt_if_held && front_root != 0 && mouse_down {
+        return FinishLoanAction::AdoptFront;
+    }
+    FinishLoanAction::ResetTransient
 }
 
 /// True if physical input or switch gestures happened while idle so a target window now in front
@@ -3391,19 +3603,84 @@ pub fn prime_focus_tracker(front_root: Hwnd, preserve_recent_input: bool) {
     tracker.prime(root_of(front_root), preserve_recent_input);
 }
 
-/// Drain synthetic `GetAsyncKeyState` edges produced while focus was on loan (`--real`, `--mouse`,
-/// or notification panel shortcut). If the person is physically holding a mouse button or Alt/Win
-/// on `front_root` as the loan ends and `adopt_if_held` is true, preserve that switch instead.
-pub fn finish_synthetic_loan(front_root: Hwnd, adopt_if_held: bool) -> bool {
-    let front_root = root_of(front_root);
+fn poll_switch_key_bits_only() -> (bool, bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_MENU, VK_RWIN};
+    let mut down = false;
+    let mut edge = false;
+    for key in [VK_MENU, VK_LWIN, VK_RWIN] {
+        let state = unsafe { GetAsyncKeyState(key as i32) } as u16;
+        down |= (state & 0x8000) != 0;
+        edge |= (state & 0x0001) != 0;
+    }
+    (down, edge)
+}
+
+/// Sample Alt/Win switch keys without reading mouse buttons (safe during synthetic pen injection,
+/// which only generates mouse/pointer events), latching any activity into `FOCUS_TRACKER`.
+pub fn poll_pen_loan_switch_keys() -> (bool, bool) {
+    let (down, edge) = poll_switch_key_bits_only();
+    if down || edge {
+        let now_ms = clock_ms();
+        let mut tracker = FOCUS_TRACKER.lock().unwrap();
+        tracker.last_switch_key_ms = Some(now_ms);
+    }
+    (down, edge)
+}
+
+/// Record that the person is actively switching windows (e.g. a task-switcher/shell surface is
+/// foreground) so the window they land on next is adopted rather than treated as a focus steal.
+pub fn note_switch_activity() {
+    let now_ms = clock_ms();
     let mut tracker = FOCUS_TRACKER.lock().unwrap();
-    let bits = poll_switch_keys();
-    if adopt_if_held && front_root != 0 && (bits.mouse_down || bits.switch_key_down) {
-        tracker.mark_chosen(front_root);
+    tracker.last_switch_key_ms = Some(now_ms);
+}
+
+/// True if Alt/Win is currently down, was pressed since the last check, or was observed by
+/// `FOCUS_TRACKER` within `SWITCH_GRACE_MS`. Ignores mouse edges so synthetic pen input cannot
+/// trigger a false positive.
+pub fn has_recent_switch_key() -> bool {
+    let (down, edge) = poll_switch_key_bits_only();
+    let now_ms = clock_ms();
+    let mut tracker = FOCUS_TRACKER.lock().unwrap();
+    if down || edge {
+        tracker.last_switch_key_ms = Some(now_ms);
         return true;
     }
-    tracker.prime(front_root, false);
-    false
+    tracker.last_switch_key_ms.is_some_and(|at| now_ms.saturating_sub(at) <= SWITCH_GRACE_MS)
+}
+
+/// Drain synthetic `GetAsyncKeyState` edges produced while focus was on loan (`--real`, `--mouse`,
+/// synthetic pen, or notification panel shortcut). Never adopts a shell/task-switcher window;
+/// preserves switch-key evidence if Alt/Win or a shell switcher is active so `keep_focus` adopts
+/// the window the person lands on.
+pub fn finish_synthetic_loan(front_root: Hwnd, adopt_if_held: bool) -> bool {
+    let front_root = root_of(front_root);
+    let front_is_shell = is_shell_switch_window(front_root);
+    let now_ms = clock_ms();
+    let mut tracker = FOCUS_TRACKER.lock().unwrap();
+    let bits = poll_switch_keys();
+    match decide_finish_synthetic_loan(
+        front_root,
+        front_is_shell,
+        adopt_if_held,
+        bits.mouse_down,
+        bits.switch_key_down,
+        bits.switch_key_edge,
+    ) {
+        FinishLoanAction::AdoptFront => {
+            tracker.mark_chosen(front_root);
+            true
+        }
+        FinishLoanAction::PreserveSwitchEvidence => {
+            tracker.last_switch_key_ms = Some(now_ms);
+            tracker.prime(front_root, true);
+            false
+        }
+        FinishLoanAction::ResetTransient => {
+            tracker.prime(front_root, false);
+            false
+        }
+    }
 }
 
 /// Record that `front_root` was intentionally chosen by the person (or explicitly focused).
@@ -3471,6 +3748,9 @@ impl FocusGuard {
     /// While an app starts: a window that did not exist before taking the front is that app, so
     /// the person gets it back. Going to a window that already existed was their own doing.
     pub fn hold_against(&self, existing: &HashSet<Hwnd>) {
+        if is_shell_switch_window(self.front) {
+            return;
+        }
         let now = foreground();
         let outer = root_of(now);
         if now != 0 && now != self.front && outer != self.front && !existing.contains(&now) && !existing.contains(&outer) && exists(self.front) {
@@ -3499,7 +3779,7 @@ impl FocusGuard {
     pub fn restore(&self, target_pids: &[u32]) -> bool {
         let now = foreground();
         let outer = root_of(now);
-        if now == self.front || outer == self.front || now == 0 || self.front == 0 || !exists(self.front) {
+        if now == self.front || outer == self.front || now == 0 || self.front == 0 || !exists(self.front) || is_shell_switch_window(self.front) {
             return false;
         }
         if !target_pids.contains(&pid(now)) && !target_pids.contains(&content_pid(now)) {
@@ -4001,12 +4281,15 @@ mod tests {
 
     #[test]
     fn start_guard_and_idle_switch_handle_idle_switches_and_steals() {
-        assert_eq!(decide_start_guard(0, true, Some(100), false), StartAction::GuardCurrentAsPerson(0));
-        assert_eq!(decide_start_guard(100, false, Some(100), false), StartAction::GuardCurrentAsPerson(100));
-        assert_eq!(decide_start_guard(200, true, None, false), StartAction::AdoptTarget(200));
-        assert_eq!(decide_start_guard(200, true, Some(200), false), StartAction::AdoptTarget(200));
-        assert_eq!(decide_start_guard(200, true, Some(100), true), StartAction::AdoptTarget(200));
-        assert_eq!(decide_start_guard(200, true, Some(100), false), StartAction::RestorePerson(100));
+        assert_eq!(decide_start_guard(0, true, false, Some(100), false), StartAction::GuardCurrentAsPerson(0));
+        assert_eq!(decide_start_guard(100, false, false, Some(100), false), StartAction::GuardCurrentAsPerson(100));
+        assert_eq!(decide_start_guard(200, true, false, None, false), StartAction::AdoptTarget(200));
+        assert_eq!(decide_start_guard(200, true, false, Some(200), false), StartAction::AdoptTarget(200));
+        assert_eq!(decide_start_guard(200, true, false, Some(100), true), StartAction::AdoptTarget(200));
+        assert_eq!(decide_start_guard(200, true, false, Some(100), false), StartAction::RestorePerson(100));
+        // Task-switcher / shell surface in front must never become the person's guarded window.
+        assert_eq!(decide_start_guard(0x51092, false, true, Some(100), false), StartAction::PreservePriorWhileSwitching(100));
+        assert_eq!(decide_start_guard(0x51092, false, true, None, false), StartAction::PreservePriorWhileSwitching(0));
 
         // Input tick advanced while idle even if another app consumed GetAsyncKeyState bit 0.
         assert!(idle_switch_detected(Some(1000), 1200, false, false));
@@ -4026,12 +4309,116 @@ mod tests {
             "XamlExplorerHostIslandWindow",
             "MultitaskingViewFrame",
             "TaskSwitcherWnd",
+            "TaskSwitcherOverlayWnd",
             "ForegroundStaging",
         ] {
             assert!(is_shell_switch_class(name), "{name} should be recognized as switch surface");
         }
         assert!(!is_shell_switch_class("Windows.UI.Core.CoreWindow"));
         assert!(!is_shell_switch_class("Notepad"));
+    }
+
+    #[test]
+    fn ghost_unminimize_mode_hides_before_show_when_no_activate_is_held() {
+        assert_eq!(choose_ghost_unminimize_mode(false, true), GhostUnminimizeMode::NotMinimized);
+        assert_eq!(choose_ghost_unminimize_mode(false, false), GhostUnminimizeMode::NotMinimized);
+        assert_eq!(choose_ghost_unminimize_mode(true, true), GhostUnminimizeMode::HideThenShowNoActivate);
+        assert_eq!(choose_ghost_unminimize_mode(true, false), GhostUnminimizeMode::ShowNoActivateOnly);
+    }
+
+    #[test]
+    fn ghost_drop_plan_preserves_window_when_user_adopted_target_mid_stroke() {
+        // Normal minimized ghost restores minimized state and z-order, clearing WS_EX_NOACTIVATE first.
+        assert_eq!(
+            choose_ghost_drop_plan(true, true, false, false, true, true, false),
+            GhostDropPlan {
+                clear_noactivate_first: true,
+                re_minimize: true,
+                restore_position: false,
+                restore_z_order: true,
+                demote_topmost_only: false,
+                restore_layered: true,
+            }
+        );
+        // Normal moved off-screen ghost restores position and z-order.
+        assert_eq!(
+            choose_ghost_drop_plan(false, false, true, false, true, true, false),
+            GhostDropPlan {
+                clear_noactivate_first: false,
+                re_minimize: false,
+                restore_position: true,
+                restore_z_order: true,
+                demote_topmost_only: false,
+                restore_layered: true,
+            }
+        );
+        // User Alt+Tab'd to a minimized/moved target mid-stroke: keep it visible, on-screen, and in
+        // front; only clear WS_EX_NOACTIVATE, restore opacity, and demote temporary topmost.
+        assert_eq!(
+            choose_ghost_drop_plan(true, true, true, false, true, true, true),
+            GhostDropPlan {
+                clear_noactivate_first: true,
+                re_minimize: false,
+                restore_position: false,
+                restore_z_order: false,
+                demote_topmost_only: true,
+                restore_layered: true,
+            }
+        );
+        // Originally topmost window adopted by user does not get demoted out of topmost.
+        assert_eq!(
+            choose_ghost_drop_plan(false, false, false, true, true, true, true),
+            GhostDropPlan {
+                clear_noactivate_first: true,
+                re_minimize: false,
+                restore_position: false,
+                restore_z_order: false,
+                demote_topmost_only: false,
+                restore_layered: true,
+            }
+        );
+    }
+
+    #[test]
+    fn pen_loan_switch_and_finish_loan_detect_user_switches_without_adopting_shell() {
+        // Steady foreground on person's window (100) while target is 200 -> no switch.
+        assert!(!pen_loan_saw_switch(100, 200, 100, false, false, false, false));
+        // Target came forward on its own with no Alt/Win or shell surface -> not counted as user switch.
+        assert!(!pen_loan_saw_switch(100, 200, 200, true, false, false, false));
+        // Alt/Win held or edge during stroke -> user switched.
+        assert!(pen_loan_saw_switch(100, 200, 100, false, false, true, false));
+        assert!(pen_loan_saw_switch(100, 200, 100, false, false, false, true));
+        // Task-switcher / taskbar became foreground -> user switched.
+        assert!(pen_loan_saw_switch(100, 200, 0x51092, false, true, false, false));
+        // Foreground moved to unrelated third window 300 -> user switched.
+        assert!(pen_loan_saw_switch(100, 200, 300, false, false, false, false));
+
+        // finish_synthetic_loan must never adopt a shell/task-switcher surface and must preserve
+        // switch-key evidence while Alt/Win or switcher is active.
+        assert_eq!(
+            decide_finish_synthetic_loan(0x51092, true, true, true, true, true),
+            FinishLoanAction::PreserveSwitchEvidence
+        );
+        assert_eq!(
+            decide_finish_synthetic_loan(200, false, true, false, true, false),
+            FinishLoanAction::PreserveSwitchEvidence
+        );
+        assert_eq!(
+            decide_finish_synthetic_loan(200, false, true, false, false, true),
+            FinishLoanAction::PreserveSwitchEvidence
+        );
+        assert_eq!(
+            decide_finish_synthetic_loan(200, false, true, true, false, false),
+            FinishLoanAction::AdoptFront
+        );
+        assert_eq!(
+            decide_finish_synthetic_loan(200, false, false, true, false, false),
+            FinishLoanAction::ResetTransient
+        );
+        assert_eq!(
+            decide_finish_synthetic_loan(100, false, true, false, false, false),
+            FinishLoanAction::ResetTransient
+        );
     }
 
     #[test]

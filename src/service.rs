@@ -653,6 +653,30 @@ enum MouseHold {
     Held,
 }
 
+#[derive(Clone)]
+struct PenLoan {
+    was_root: Hwnd,
+    target_root: Hwnd,
+    target_pids: Vec<u32>,
+    saw_switch: bool,
+}
+
+struct PenLoanGuard<'a>(&'a Mutex<Home>);
+
+impl PenLoanGuard<'_> {
+    fn saw_switch(&self) -> bool {
+        self.0.lock().unwrap().pen_loan.as_ref().is_some_and(|l| l.saw_switch)
+    }
+}
+
+impl Drop for PenLoanGuard<'_> {
+    fn drop(&mut self) {
+        let mut home = self.0.lock().unwrap();
+        home.on_loan = false;
+        home.pen_loan = None;
+    }
+}
+
 #[derive(Default)]
 struct Home {
     agents: usize,
@@ -660,6 +684,10 @@ struct Home {
     pids: Vec<u32>,
     leaving: Option<Instant>,
     on_loan: bool,
+    /// Active background synthetic pen loan (`background_pen` / `ghost_pen`) watched by
+    /// `keep_focus` for Alt/Win keys, shell switchers, or foreground switches while synthetic
+    /// pointer events run.
+    pen_loan: Option<PenLoan>,
     /// State while a mouse button is being held down via `down left x,y --mouse`.
     holding_mouse: MouseHold,
     /// The notification panel focus is lent to: the loan ends when it closes, however it closes.
@@ -915,10 +943,10 @@ impl Service {
     }
 
     /// Record that `hwnd` was explicitly brought forward (`focus`, `launch --front`), so later
-    /// actions do not pull focus back to an older window.
+    /// actions do not pull focus back to an older window. Never adopts a shell/task-switcher surface.
     fn adopt_front(&self, hwnd: Hwnd) {
         let root = win::root_of(hwnd);
-        if root == 0 {
+        if root == 0 || win::is_shell_switch_window(root) {
             return;
         }
         let _init = self.focus_init.lock().unwrap();
@@ -958,28 +986,34 @@ impl Service {
                 let current = FocusGuard::take();
                 let current_front = current.front();
                 let current_is_target = current.is_one_of(&all_pids);
-                let valid_prior = prior_person.filter(|hwnd| win::exists(*hwnd));
-                let switched = if current_is_target && valid_prior.is_some_and(|p| p != current_front) {
+                let current_is_shell = win::is_shell_switch_window(current_front);
+                let valid_prior = prior_person.filter(|hwnd| win::exists(*hwnd) && !win::is_shell_switch_window(*hwnd));
+                let switched = if !current_is_shell && current_is_target && valid_prior.is_some_and(|p| p != current_front) {
                     win::switched_since_idle(idle_input_tick, current_front)
                 } else {
                     false
                 };
-                let (final_guard, new_person) = match win::decide_start_guard(current_front, current_is_target, valid_prior, switched) {
-                    win::StartAction::GuardCurrentAsPerson(hwnd) => {
-                        win::prime_focus_tracker(hwnd, true);
-                        (FocusGuard::of(hwnd), Some(hwnd))
-                    }
-                    win::StartAction::AdoptTarget(hwnd) => {
-                        win::adopt_front_tracker(hwnd);
-                        (FocusGuard::of(hwnd), Some(hwnd))
-                    }
-                    win::StartAction::RestorePerson(person) => {
-                        let restored_guard = FocusGuard::of(person);
-                        restored_guard.restore(&all_pids);
-                        win::prime_focus_tracker(person, false);
-                        (restored_guard, Some(person))
-                    }
-                };
+                let (final_guard, new_person) =
+                    match win::decide_start_guard(current_front, current_is_target, current_is_shell, valid_prior, switched) {
+                        win::StartAction::GuardCurrentAsPerson(hwnd) => {
+                            win::prime_focus_tracker(hwnd, true);
+                            (FocusGuard::of(hwnd), Some(hwnd))
+                        }
+                        win::StartAction::PreservePriorWhileSwitching(prior) => {
+                            win::note_switch_activity();
+                            (FocusGuard::of(prior), (prior != 0).then_some(prior))
+                        }
+                        win::StartAction::AdoptTarget(hwnd) => {
+                            win::adopt_front_tracker(hwnd);
+                            (FocusGuard::of(hwnd), Some(hwnd))
+                        }
+                        win::StartAction::RestorePerson(person) => {
+                            let restored_guard = FocusGuard::of(person);
+                            restored_guard.restore(&all_pids);
+                            win::prime_focus_tracker(person, false);
+                            (restored_guard, Some(person))
+                        }
+                    };
                 {
                     let mut home = self.home.lock().unwrap();
                     if home.guard.is_none() {
@@ -1010,7 +1044,7 @@ impl Service {
     /// through idle time and is woken when an agent starts.
     fn keep_focus(&self) {
         loop {
-            let (held, expire) = {
+            let (held, pen_loan, expire) = {
                 let mut home = self.home.lock().unwrap();
                 if home.on_loan && home.panel.is_some_and(|panel| win::foreground() != panel) {
                     home.on_loan = false;
@@ -1022,7 +1056,8 @@ impl Service {
                 let paused = home.on_loan || home.holding_mouse != MouseHold::Off;
                 let expire = home.agents == 0 && home.leaving.is_some_and(|at| at.elapsed() > FOCUS_LINGER);
                 let held = home.guard.clone().filter(|_| !paused).map(|guard| (guard, home.pids.clone()));
-                (held, expire)
+                let pen_loan = home.pen_loan.as_ref().filter(|l| !l.saw_switch).cloned();
+                (held, pen_loan, expire)
             };
             if let Some((guard, pids)) = held {
                 // A window of the app the person picks themself becomes theirs; anything the
@@ -1051,6 +1086,30 @@ impl Service {
                 }
                 thread::sleep(FOCUS_WATCH);
             } else {
+                if let Some(loan) = pen_loan {
+                    let fg = win::foreground();
+                    let fg_root = win::root_of(fg);
+                    let fg_is_target = fg != 0
+                        && (fg_root == loan.target_root
+                            || loan.target_pids.contains(&win::pid(fg))
+                            || loan.target_pids.contains(&win::content_pid(fg)));
+                    let fg_is_shell = win::is_shell_switch_window(fg);
+                    let (switch_key_down, switch_key_edge) = win::poll_pen_loan_switch_keys();
+                    if win::pen_loan_saw_switch(
+                        loan.was_root,
+                        loan.target_root,
+                        fg_root,
+                        fg_is_target,
+                        fg_is_shell,
+                        switch_key_down,
+                        switch_key_edge,
+                    ) {
+                        let mut home = self.home.lock().unwrap();
+                        if let Some(active) = home.pen_loan.as_mut() {
+                            active.saw_switch = true;
+                        }
+                    }
+                }
                 if expire {
                     let mut home = self.home.lock().unwrap();
                     if home.agents == 0 && home.leaving.is_some_and(|at| at.elapsed() > FOCUS_LINGER) {
@@ -1225,50 +1284,91 @@ impl Service {
         }
         let was_front = win::foreground();
         let was_root = win::root_of(was_front);
+        let was_front_is_shell = win::is_shell_switch_window(was_front);
         let target_root = win::root_of(tracked.hwnd);
+        let pids = win::app_pids(tracked.hwnd);
+        let initial_switch = was_front_is_shell || win::has_recent_switch_key();
         let _lock = win::ForegroundLock::try_take();
         let no_activate = win::NoActivate::apply(tracked.hwnd).map_err(|_| act::NEEDS_REAL.to_string())?;
-        // Pause keep_focus while synthetic pen input runs so InjectSyntheticPointerInput's
-        // VK_LBUTTON edge / cursor move does not latch FOCUS_TRACKER onto tracked.hwnd.
-        struct LoanReset<'a>(&'a Mutex<Home>);
-        impl Drop for LoanReset<'_> {
-            fn drop(&mut self) {
-                self.0.lock().unwrap().on_loan = false;
-            }
-        }
+        // Pause focus restore while synthetic pen input runs, but keep watching Alt/Win keys,
+        // shell switchers, and foreground changes so a mid-stroke person switch always wins.
+        let pen_loan = self.enter_pen_loan(was_root, target_root, pids.clone(), initial_switch);
+        let result = work();
+        drop(no_activate);
+        self.finish_background_pen_focus(tracked, &pids, was_front, was_root, was_front_is_shell, target_root, pen_loan.saw_switch());
+        drop(pen_loan);
+        Ok(result)
+    }
+
+    fn enter_pen_loan(&self, was_root: Hwnd, target_root: Hwnd, target_pids: Vec<u32>, initial_switch: bool) -> PenLoanGuard<'_> {
         {
             let mut home = self.home.lock().unwrap();
             home.on_loan = true;
             home.panel = None;
+            home.pen_loan = Some(PenLoan { was_root, target_root, target_pids, saw_switch: initial_switch });
         }
-        let _loan_reset = LoanReset(&self.home);
-        let result = work();
-        drop(no_activate);
+        if let Some(keeper) = self.keeper.get() {
+            keeper.unpark();
+        }
+        PenLoanGuard(&self.home)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_background_pen_focus(
+        &self,
+        tracked: &Tracked,
+        pids: &[u32],
+        was_front: Hwnd,
+        was_root: Hwnd,
+        was_front_is_shell: bool,
+        target_root: Hwnd,
+        saw_switch_so_far: bool,
+    ) {
         let now = win::foreground();
         let now_root = win::root_of(now);
-        let pids = win::app_pids(tracked.hwnd);
+        let now_is_shell = win::is_shell_switch_window(now);
         let same_app = now == tracked.hwnd || pids.contains(&win::pid(now)) || pids.contains(&win::content_pid(now));
-        // Note: InjectSyntheticPointerInput updates GetLastInputInfo() and sets a synthetic
-        // VK_LBUTTON edge before finish_synthetic_loan drains it, so check only person_switching()
-        // (matching FocusGuard::restore) rather than last_input_tick() or recent_switch_to().
-        let switched = win::person_switching();
-        if act::should_restore_background(target_root, was_front, was_root, now_root, same_app, switched) {
-            if !win::bring_forward(was_front) {
-                win::stop_flashing(was_front);
+        let (switch_key_down, switch_key_edge) = win::poll_pen_loan_switch_keys();
+        let person_switched = saw_switch_so_far
+            || win::pen_loan_saw_switch(was_root, target_root, now_root, same_app, now_is_shell, switch_key_down, switch_key_edge)
+            || win::person_switching();
+        match act::decide_pen_end_focus(act::PenEndFocusInput {
+            target_root,
+            was_front,
+            was_root,
+            was_front_is_shell,
+            now_root,
+            now_is_shell,
+            now_is_same_app: same_app,
+            person_switched,
+        }) {
+            act::PenEndFocusAction::RestorePrevious => {
+                if !win::bring_forward(was_front) {
+                    win::stop_flashing(was_front);
+                }
+                win::lower_behind(tracked.hwnd, was_front);
+                if now != tracked.hwnd && now != 0 {
+                    win::lower_behind(now, was_front);
+                }
+                win::stop_flashing(tracked.hwnd);
+                let final_root = win::root_of(win::foreground());
+                if win::finish_synthetic_loan(final_root, true) {
+                    self.adopt_front(final_root);
+                }
             }
-            win::lower_behind(tracked.hwnd, was_front);
-            if now != tracked.hwnd && now != 0 {
-                win::lower_behind(now, was_front);
+            act::PenEndFocusAction::AdoptCurrent(chosen) => {
+                win::stop_flashing(tracked.hwnd);
+                let _ = win::finish_synthetic_loan(chosen, false);
+                self.adopt_front(chosen);
+            }
+            act::PenEndFocusAction::KeepCurrent => {
+                win::stop_flashing(tracked.hwnd);
+                let final_root = win::root_of(win::foreground());
+                if win::finish_synthetic_loan(final_root, true) {
+                    self.adopt_front(final_root);
+                }
             }
         }
-        win::stop_flashing(tracked.hwnd);
-        let final_root = win::root_of(win::foreground());
-        let adopt = win::finish_synthetic_loan(final_root, true);
-        drop(_loan_reset);
-        if adopt {
-            self.adopt_front(final_root);
-        }
-        Ok(result)
     }
 
     /// Inject synthetic pen input into a covered, off-screen, or minimized window via Ghost-Target:
@@ -1282,7 +1382,10 @@ impl Service {
         let _turn = self.real_input.lock().unwrap();
         let was_front = win::foreground();
         let was_root = win::root_of(was_front);
+        let was_front_is_shell = win::is_shell_switch_window(was_front);
         let target_root = win::root_of(tracked.hwnd);
+        let pids = win::app_pids(tracked.hwnd);
+        let initial_switch = was_front_is_shell || win::has_recent_switch_key();
         let _lock = win::ForegroundLock::try_take();
         struct AsideReset<'a>(&'a Overlay);
         impl Drop for AsideReset<'_> {
@@ -1292,46 +1395,37 @@ impl Service {
         }
         self.overlay.aside(true);
         let _aside = AsideReset(&self.overlay);
-        // Pause keep_focus while Ghost-Target runs so InjectSyntheticPointerInput's synthetic
-        // VK_LBUTTON edge / spurious first-down EVENT_SYSTEM_FOREGROUND never triggers give-back
-        // or latches FOCUS_TRACKER onto tracked.hwnd.
-        struct LoanReset<'a>(&'a Mutex<Home>);
-        impl Drop for LoanReset<'_> {
-            fn drop(&mut self) {
-                self.0.lock().unwrap().on_loan = false;
-            }
-        }
-        {
-            let mut home = self.home.lock().unwrap();
-            home.on_loan = true;
-            home.panel = None;
-        }
-        let _loan_reset = LoanReset(&self.home);
+        // Pause focus restore while Ghost-Target runs, while still monitoring Alt/Win keys,
+        // shell switchers, and foreground changes so a mid-stroke person switch always wins.
+        let pen_loan = self.enter_pen_loan(was_root, target_root, pids.clone(), initial_switch);
         let mut ghost = win::GhostTarget::enter(tracked.hwnd).map_err(|_| act::NEEDS_REAL.to_string())?;
         let result = work(&mut ghost);
+        let (switch_key_down, switch_key_edge) = win::poll_pen_loan_switch_keys();
+        let fg_before_drop = win::foreground();
+        let fg_before_root = win::root_of(fg_before_drop);
+        let fg_before_same = fg_before_drop == tracked.hwnd
+            || pids.contains(&win::pid(fg_before_drop))
+            || pids.contains(&win::content_pid(fg_before_drop));
+        let switched_before_drop = pen_loan.saw_switch()
+            || win::pen_loan_saw_switch(
+                was_root,
+                target_root,
+                fg_before_root,
+                fg_before_same,
+                win::is_shell_switch_window(fg_before_drop),
+                switch_key_down,
+                switch_key_edge,
+            )
+            || win::has_recent_switch_key()
+            || win::person_switching();
+        if switched_before_drop && fg_before_root == target_root {
+            ghost.mark_user_adopted();
+        }
         drop(ghost);
-        let now = win::foreground();
-        let now_root = win::root_of(now);
-        let pids = win::app_pids(tracked.hwnd);
-        let same_app = now == tracked.hwnd || pids.contains(&win::pid(now)) || pids.contains(&win::content_pid(now));
-        let switched = win::person_switching();
-        if act::should_restore_background(target_root, was_front, was_root, now_root, same_app, switched) {
-            if !win::bring_forward(was_front) {
-                win::stop_flashing(was_front);
-            }
-            win::lower_behind(tracked.hwnd, was_front);
-            if now != tracked.hwnd && now != 0 {
-                win::lower_behind(now, was_front);
-            }
-        }
-        win::stop_flashing(tracked.hwnd);
-        let final_root = win::root_of(win::foreground());
-        let adopt = win::finish_synthetic_loan(final_root, true);
-        drop(_loan_reset);
+        let saw_switch = pen_loan.saw_switch() || switched_before_drop;
+        self.finish_background_pen_focus(tracked, &pids, was_front, was_root, was_front_is_shell, target_root, saw_switch);
+        drop(pen_loan);
         drop(_aside);
-        if adopt {
-            self.adopt_front(final_root);
-        }
         result
     }
 
@@ -3512,16 +3606,17 @@ impl Service {
         let fg = win::foreground();
         let fg_root = win::root_of(fg);
         let front_root = win::root_of(front);
+        let front_is_shell = win::is_shell_switch_window(front);
         let target_root = win::root_of(tracked.hwnd);
         let pids = win::app_pids(tracked.hwnd);
         let same_app = fg == tracked.hwnd || pids.contains(&win::pid(fg)) || pids.contains(&win::content_pid(fg));
         let switched = win::person_switching() || real::last_input_tick() != input_before || win::recent_switch_to(fg_root);
-        if !theirs && act::should_restore_background(target_root, front, front_root, fg_root, same_app, switched) {
+        if !theirs && act::should_restore_background(target_root, front, front_root, front_is_shell, fg_root, same_app, switched) {
             thread::sleep(Duration::from_millis(30));
             let fg_after = win::foreground();
             let fg_after_root = win::root_of(fg_after);
             let switched_after = win::person_switching() || real::last_input_tick() != input_before || win::recent_switch_to(fg_after_root);
-            if !switched_after && fg_after_root != front_root && !win::bring_forward(front) {
+            if !switched_after && !front_is_shell && fg_after_root != front_root && !win::bring_forward(front) {
                 win::stop_flashing(front);
             }
         }
