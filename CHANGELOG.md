@@ -6,7 +6,13 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- **Covered, off-screen, and minimized WinUI pointer input (Windows):** `draw`, `drag`, and `click x,y` now work in the background without `--real` on covered WinUI apps (including Paint drags and slider drags), windows with off-screen points, and minimized WinUI/Paint windows. Deskcrew temporarily makes the target imperceptible (`WS_EX_LAYERED` alpha 1) with `WS_EX_NOACTIVATE` and DWM transitions disabled, moves/un-minimizes as needed, raises it `HWND_TOPMOST` only across the pen down (~25 ms) before lowering it back to its original Z-order, restores the pointer, and restores every window attribute (with crash and panic recovery via `~/.deskcrew/ghost.txt`). Skips `UpdateLayeredWindow` windows and UWP `ApplicationFrameWindow`, waits for idle input before starting, keeps existing `FrontPen` / `BackgroundNoActivatePen` / `PaintPaste` / quiet-mode behaviour, and detects elevated always-on-top blockers with a clear `--real` message.
+## [0.1.37] - 2026-12-12
+
+- **Covered, minimized and off-screen apps (Windows):** `draw`, `drag` and `click x,y` now work in WinUI apps that are fully covered, minimized or partly off-screen, without `--real` and without taking your focus. The app is made invisible for the moment the pen goes down, then put back where it was. A partly covered window can blink for a few hundredths of a second at the start of a stroke.
+- **Your clicks and window switches win:** deskcrew waits (up to about 2 seconds a stroke) while you are moving or clicking over the app it is about to draw in. If you Alt+Tab or click onto that app in the middle of a stroke, it stays in front.
+- **Fixed:** an app being drawn in no longer drops out of the taskbar and Alt+Tab during the stroke. This also affected background drawing since 0.1.34.
+- **Safety:** if deskcrew crashes in the middle of a stroke, the window's style, shape, position and minimized state are restored when the service next starts.
+- **Still needs `--real`:** older Store apps that run in a Windows app frame, some windows that draw their own transparency, and spots under an always-on-top window that runs as administrator.
 
 ## [0.1.36] - 2026-12-10
 
