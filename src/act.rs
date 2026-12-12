@@ -17,6 +17,9 @@ use windows_sys::Win32::{
 };
 
 pub const NEEDS_REAL: &str = "no background way to do this here: --real brings the window forward and takes the person's focus, so ask the person first before adding --real";
+/// Returned when Ghost-Target raises the target `HWND_TOPMOST` but an elevated/UIAccess topmost
+/// window still covers the pointer spot and cannot be outranked.
+pub const BLOCKED_BY_TOPMOST: &str = "an elevated always-on-top window covers that spot and cannot be outranked in the background: --real brings the window forward and takes the person's focus, so ask the person first before adding --real";
 /// Part of the reply for keys that would go to the app the person has in front.
 pub const IN_FRONT: &str = "goes to the window in front";
 pub const NEEDS_MOUSE: &str = "this control only answers the real mouse: try click x,y on it, or --mouse to ask the person to borrow their cursor";
@@ -247,39 +250,112 @@ pub enum PenRoute {
     /// Window is in the background, not minimized, and the start/target point(s) are uncovered on
     /// screen: temporarily apply `WS_EX_NOACTIVATE` and inject pen without activating or raising.
     BackgroundNoActivatePen,
-    /// Covered Windows 11 Paint (`MSPaintApp`) on a plain left-button `draw`: render transparent
-    /// RGBA PNG via `tiny-skia` and paste + commit via UIA in the background.
+    /// Covered or off-screen Windows 11 Paint (`MSPaintApp`) on a plain left-button `draw` whose
+    /// strokes fit inside the canvas: render transparent RGBA PNG via `tiny-skia` and paste +
+    /// commit via UIA in the background without moving or changing window styles.
     PaintPaste,
-    /// Window is minimized: refuse without stealing focus.
+    /// Covered, off-screen (fully hidden), or minimized target that supports Ghost-Target
+    /// (`WS_EX_LAYERED` alpha=1 only while raised/moved/un-minimized + `WS_EX_NOACTIVATE` + DWM
+    /// transitions off + brief `HWND_TOPMOST` across pen down).
+    GhostPen,
+    /// Window is minimized and cannot use Ghost-Target: refuse without stealing focus.
     Minimized,
     /// No background path is possible: ask the person before using `--real`.
     NeedsReal,
 }
 
+/// Pure inputs to [`choose_pen_route`] and [`resolve_walk_pen_plan`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PenRouteInput {
+    pub minimized: bool,
+    pub is_front: bool,
+    pub points_on_screen: bool,
+    pub starts_uncovered: bool,
+    pub all_uncovered: bool,
+    /// True when the window has no visible pixels on any monitor (minimized, completely off-screen,
+    /// or every on-screen portion is covered by other windows).
+    pub fully_hidden: bool,
+    pub is_paint: bool,
+    pub allow_paint_paste: bool,
+    /// True when all strokes fit inside Paint's renderable canvas (keeps off-screen Paint `draw` on
+    /// `PaintPaste` with zero window changes).
+    pub paint_fits_canvas: bool,
+    pub can_ghost: bool,
+}
+
 /// Pure decision function for background pen routing on WinUI/Store/WPF windows.
-#[allow(clippy::too_many_arguments)]
-pub fn choose_pen_route(
-    minimized: bool,
-    is_front: bool,
-    points_on_screen: bool,
-    starts_uncovered: bool,
-    all_uncovered: bool,
-    is_paint: bool,
-    allow_paint_paste: bool,
-) -> PenRoute {
-    if minimized {
-        return PenRoute::Minimized;
-    }
-    if is_front && all_uncovered {
+pub fn choose_pen_route(input: PenRouteInput) -> PenRoute {
+    if !input.minimized && input.is_front && input.points_on_screen && input.all_uncovered {
         return PenRoute::FrontPen;
     }
-    if !is_front && points_on_screen && starts_uncovered {
+    if !input.minimized && !input.is_front && input.points_on_screen && input.starts_uncovered {
         return PenRoute::BackgroundNoActivatePen;
     }
-    if is_paint && allow_paint_paste {
+    if !input.minimized && input.is_paint && input.allow_paint_paste && (input.points_on_screen || input.paint_fits_canvas) {
         return PenRoute::PaintPaste;
     }
+    // GhostPen is allowed when:
+    // - minimized or fully hidden (no visible on-screen pixels, including completely off-screen), OR
+    // - partly covered background window with all points on-screen (no move needed; alpha=1 is
+    //   applied only while raised and restored immediately after `lower_back` before `draw_on`).
+    // A window with visible on-screen pixels that would have to move (such as a front window with
+    // off-screen points) must not use GhostPen, because moving it would hide or teleport it for
+    // the entire stroke.
+    let ghost_visibly_safe = input.minimized || input.fully_hidden || (input.points_on_screen && !input.is_front);
+    if input.can_ghost && ghost_visibly_safe {
+        return PenRoute::GhostPen;
+    }
+    if input.minimized {
+        return PenRoute::Minimized;
+    }
     PenRoute::NeedsReal
+}
+
+/// Pure execution plan for `Service::walk` combining [`choose_pen_route`] with quiet mode,
+/// synthetic pen button/modifier limits, Paint fallback, and window-bounds validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PenWalkPlan {
+    FrontPen,
+    BackgroundNoActivatePen,
+    PaintPaste,
+    GhostPen,
+    RefuseQuiet,
+    RefusePenLimits,
+    RefuseOutsideWindow,
+    RefuseMinimized,
+    RefuseNeedsReal,
+}
+
+pub fn resolve_walk_pen_plan(
+    input: PenRouteInput,
+    quiet: bool,
+    pen_limits_violated: bool,
+    points_inside: bool,
+) -> PenWalkPlan {
+    let can_paint_paste_fallback =
+        !input.minimized && input.is_paint && input.allow_paint_paste && (input.points_on_screen || input.paint_fits_canvas);
+    match choose_pen_route(input) {
+        PenRoute::PaintPaste => PenWalkPlan::PaintPaste,
+        PenRoute::Minimized => PenWalkPlan::RefuseMinimized,
+        PenRoute::NeedsReal => PenWalkPlan::RefuseNeedsReal,
+        route @ (PenRoute::FrontPen | PenRoute::BackgroundNoActivatePen | PenRoute::GhostPen) => {
+            if quiet {
+                return if can_paint_paste_fallback { PenWalkPlan::PaintPaste } else { PenWalkPlan::RefuseQuiet };
+            }
+            if pen_limits_violated {
+                return PenWalkPlan::RefusePenLimits;
+            }
+            if route == PenRoute::GhostPen && !input.minimized && !points_inside {
+                return if can_paint_paste_fallback { PenWalkPlan::PaintPaste } else { PenWalkPlan::RefuseOutsideWindow };
+            }
+            match route {
+                PenRoute::FrontPen => PenWalkPlan::FrontPen,
+                PenRoute::BackgroundNoActivatePen => PenWalkPlan::BackgroundNoActivatePen,
+                PenRoute::GhostPen => PenWalkPlan::GhostPen,
+                _ => unreachable!(),
+            }
+        }
+    }
 }
 
 /// True for a point where posted mouse messages do nothing, so only pen input can reach it.
@@ -625,8 +701,76 @@ impl Drop for KeepBehind {
 
 /// True when a background action caused `root`'s app to steal foreground from `front`
 /// without the person having brought `root` forward before or during the action.
-pub fn should_restore_background(root: Hwnd, front: Hwnd, front_root: Hwnd, now_root: Hwnd, same_app: bool, user_switched: bool) -> bool {
-    front != 0 && !user_switched && front_root != root && now_root != 0 && now_root != front_root && same_app
+/// Never treats a Windows shell/task-switcher surface (`front_is_shell`) as a restore target.
+pub fn should_restore_background(
+    root: Hwnd,
+    front: Hwnd,
+    front_root: Hwnd,
+    front_is_shell: bool,
+    now_root: Hwnd,
+    same_app: bool,
+    user_switched: bool,
+) -> bool {
+    front != 0 && !front_is_shell && !user_switched && front_root != root && now_root != 0 && now_root != front_root && same_app
+}
+
+/// Pure inputs to [`decide_pen_end_focus`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PenEndFocusInput {
+    pub target_root: Hwnd,
+    pub was_front: Hwnd,
+    pub was_root: Hwnd,
+    pub was_front_is_shell: bool,
+    pub now_root: Hwnd,
+    pub now_is_shell: bool,
+    pub now_is_same_app: bool,
+    pub person_switched: bool,
+}
+
+/// Action to take on foreground focus at the end of a background synthetic pen operation
+/// (`background_pen` / `ghost_pen`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PenEndFocusAction {
+    /// Leave foreground untouched and keep the existing guard (or wait for an in-progress shell
+    /// switcher to finish without adopting the shell surface).
+    KeepCurrent,
+    /// Person switched windows (including to the target window) before or during the stroke: keep
+    /// their choice and adopt `Hwnd` so the focus keeper does not yank it back.
+    AdoptCurrent(Hwnd),
+    /// Target app stole focus on its own with no user switch and `was_front` is a real non-shell
+    /// window: restore `was_front` and lower the target behind it.
+    RestorePrevious,
+}
+
+/// Pure end-of-stroke focus decision for `ghost_pen` and `background_pen`.
+pub fn decide_pen_end_focus(input: PenEndFocusInput) -> PenEndFocusAction {
+    if input.now_root == 0 || input.now_is_shell {
+        return PenEndFocusAction::KeepCurrent;
+    }
+    let switched = input.person_switched || input.was_front_is_shell;
+    if switched {
+        return if input.now_root != input.was_root || input.was_front_is_shell {
+            PenEndFocusAction::AdoptCurrent(input.now_root)
+        } else {
+            PenEndFocusAction::KeepCurrent
+        };
+    }
+    if input.now_root != input.was_root && !input.now_is_same_app {
+        return PenEndFocusAction::AdoptCurrent(input.now_root);
+    }
+    if should_restore_background(
+        input.target_root,
+        input.was_front,
+        input.was_root,
+        input.was_front_is_shell,
+        input.now_root,
+        input.now_is_same_app,
+        false,
+    ) {
+        PenEndFocusAction::RestorePrevious
+    } else {
+        PenEndFocusAction::KeepCurrent
+    }
 }
 
 /// If a background app sneaked into the foreground during a posted message or shortcut, put the
@@ -635,9 +779,10 @@ pub fn should_restore_background(root: Hwnd, front: Hwnd, front_root: Hwnd, now_
 fn restore_if_stole(root: Hwnd, front: Hwnd, input_before: u32) {
     let now = win::foreground();
     let front_root = win::root_of(front);
+    let front_is_shell = win::is_shell_switch_window(front);
     let now_root = win::root_of(now);
     let user_switched = win::person_switching() || real::last_input_tick() != input_before || win::recent_switch_to(now_root);
-    if should_restore_background(root, front, front_root, now_root, win::same_app(now, root), user_switched) {
+    if should_restore_background(root, front, front_root, front_is_shell, now_root, win::same_app(now, root), user_switched) {
         if !win::bring_forward(front) {
             win::stop_flashing(front);
         }
@@ -1605,42 +1750,365 @@ mod tests {
     #[test]
     fn background_restore_respects_user_focus_and_switches() {
         // B already in front when the action started (direct handle or Store/child frame): never restore.
-        assert!(!should_restore_background(200, 200, 200, 200, true, false));
-        assert!(!should_restore_background(200, 201, 200, 202, true, false));
+        assert!(!should_restore_background(200, 200, 200, false, 200, true, false));
+        assert!(!should_restore_background(200, 201, 200, false, 202, true, false));
         // Person switched to B right before or during the action: never restore A.
-        assert!(!should_restore_background(200, 100, 100, 200, true, true));
+        assert!(!should_restore_background(200, 100, 100, false, 200, true, true));
+        // Shell/task-switcher window (e.g. XamlExplorerHostIslandWindow) is never a restore target.
+        assert!(!should_restore_background(200, 0x51092, 0x51092, true, 200, true, false));
         // No previous foreground window or same foreground root: nothing to restore.
-        assert!(!should_restore_background(200, 0, 0, 200, true, false));
-        assert!(!should_restore_background(200, 100, 100, 100, true, false));
+        assert!(!should_restore_background(200, 0, 0, false, 200, true, false));
+        assert!(!should_restore_background(200, 100, 100, false, 100, true, false));
         // B (or its popup) stole focus from A with no user switch: restore A.
-        assert!(should_restore_background(200, 100, 100, 200, true, false));
-        assert!(should_restore_background(200, 100, 100, 205, true, false));
+        assert!(should_restore_background(200, 100, 100, false, 200, true, false));
+        assert!(should_restore_background(200, 100, 100, false, 205, true, false));
         // Unrelated app C came forward on its own: do not yank it back.
-        assert!(!should_restore_background(200, 100, 100, 300, false, false));
+        assert!(!should_restore_background(200, 100, 100, false, 300, false, false));
     }
 
     #[test]
-    fn choose_pen_route_prefers_background_noactivate_then_paint_paste_then_needs_real() {
-        // Minimized always refuses without stealing focus.
-        assert_eq!(choose_pen_route(true, false, false, false, false, true, true), PenRoute::Minimized);
-        // Already in front and uncovered uses FrontPen.
-        assert_eq!(choose_pen_route(false, true, true, true, true, true, true), PenRoute::FrontPen);
+    fn decide_pen_end_focus_keeps_person_switch_and_never_restores_task_switcher() {
+        // Exact Bug 2 repro: ghost_pen captured XamlExplorerHostIslandWindow (0x51092) while
+        // Alt+Tab was open, then Alt was released onto target (200) before stroke end.
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 0x51092,
+                was_root: 0x51092,
+                was_front_is_shell: true,
+                now_root: 200,
+                now_is_shell: false,
+                now_is_same_app: true,
+                person_switched: false,
+            }),
+            PenEndFocusAction::AdoptCurrent(200)
+        );
+        // Mid-stroke Alt+Tab from Notepad (100) to target (200), Alt already released before end.
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 100,
+                was_root: 100,
+                was_front_is_shell: false,
+                now_root: 200,
+                now_is_shell: false,
+                now_is_same_app: true,
+                person_switched: true,
+            }),
+            PenEndFocusAction::AdoptCurrent(200)
+        );
+        // Mid-stroke Alt+Tab from Notepad (100) to unrelated window (300).
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 100,
+                was_root: 100,
+                was_front_is_shell: false,
+                now_root: 300,
+                now_is_shell: false,
+                now_is_same_app: false,
+                person_switched: true,
+            }),
+            PenEndFocusAction::AdoptCurrent(300)
+        );
+        // Person clicked unrelated window (300) mid-stroke without Alt/Win -> adopt 300.
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 100,
+                was_root: 100,
+                was_front_is_shell: false,
+                now_root: 300,
+                now_is_shell: false,
+                now_is_same_app: false,
+                person_switched: false,
+            }),
+            PenEndFocusAction::AdoptCurrent(300)
+        );
+        // Alt+Tab switcher still open at stroke end -> keep open, never restore Notepad or adopt switcher.
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 100,
+                was_root: 100,
+                was_front_is_shell: false,
+                now_root: 0x51092,
+                now_is_shell: true,
+                now_is_same_app: false,
+                person_switched: true,
+            }),
+            PenEndFocusAction::KeepCurrent
+        );
+        // Person pressed Alt+F inside Notepad (100) and stayed on Notepad -> KeepCurrent.
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 100,
+                was_root: 100,
+                was_front_is_shell: false,
+                now_root: 100,
+                now_is_shell: false,
+                now_is_same_app: false,
+                person_switched: true,
+            }),
+            PenEndFocusAction::KeepCurrent
+        );
+        // Genuine unprovoked focus steal by target (200) from Notepad (100) -> RestorePrevious.
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 100,
+                was_root: 100,
+                was_front_is_shell: false,
+                now_root: 200,
+                now_is_shell: false,
+                now_is_same_app: true,
+                person_switched: false,
+            }),
+            PenEndFocusAction::RestorePrevious
+        );
+        // Steady foreground on Notepad (100) -> KeepCurrent.
+        assert_eq!(
+            decide_pen_end_focus(PenEndFocusInput {
+                target_root: 200,
+                was_front: 100,
+                was_root: 100,
+                was_front_is_shell: false,
+                now_root: 100,
+                now_is_shell: false,
+                now_is_same_app: false,
+                person_switched: false,
+            }),
+            PenEndFocusAction::KeepCurrent
+        );
+    }
+
+    #[test]
+    fn choose_pen_route_prefers_existing_routes_then_ghost_pen_then_fallbacks() {
+        let base = PenRouteInput { can_ghost: true, ..PenRouteInput::default() };
+
+        // Already in front, on screen, and uncovered uses FrontPen.
+        assert_eq!(
+            choose_pen_route(PenRouteInput { is_front: true, points_on_screen: true, starts_uncovered: true, all_uncovered: true, is_paint: true, allow_paint_paste: true, ..base }),
+            PenRoute::FrontPen
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { is_front: true, points_on_screen: true, starts_uncovered: true, all_uncovered: true, can_ghost: false, ..base }),
+            PenRoute::FrontPen
+        );
+
         // Background, on screen, and start points uncovered uses BackgroundNoActivatePen (even if end passes under another window).
-        assert_eq!(choose_pen_route(false, false, true, true, false, true, true), PenRoute::BackgroundNoActivatePen);
-        assert_eq!(choose_pen_route(false, false, true, true, true, false, false), PenRoute::BackgroundNoActivatePen);
-        // Background and covered: Paint draw falls back to PaintPaste; drag or other apps fall back to NeedsReal.
-        assert_eq!(choose_pen_route(false, false, true, false, false, true, true), PenRoute::PaintPaste);
-        assert_eq!(choose_pen_route(false, false, true, false, false, true, false), PenRoute::NeedsReal);
-        assert_eq!(choose_pen_route(false, false, true, false, false, false, true), PenRoute::NeedsReal);
-        // Off-screen points cannot use synthetic pen (win32k clamps to monitor bounds), so Paint uses PaintPaste and others NeedsReal.
-        assert_eq!(choose_pen_route(false, false, false, true, true, true, true), PenRoute::PaintPaste);
-        assert_eq!(choose_pen_route(false, false, false, true, true, false, false), PenRoute::NeedsReal);
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: true, starts_uncovered: true, is_paint: true, allow_paint_paste: true, ..base }),
+            PenRoute::BackgroundNoActivatePen
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: true, starts_uncovered: true, all_uncovered: true, ..base }),
+            PenRoute::BackgroundNoActivatePen
+        );
+
+        // Background, on screen, and covered (partly or fully): Paint draw keeps PaintPaste; Paint drag/click and non-Paint WinUI route to GhostPen.
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: true, is_paint: true, allow_paint_paste: true, ..base }),
+            PenRoute::PaintPaste
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: true, is_paint: true, allow_paint_paste: false, ..base }),
+            PenRoute::GhostPen
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: true, ..base }),
+            PenRoute::GhostPen
+        );
+
+        // Front window with off-screen points (visibly on screen, !fully_hidden): must NOT use GhostPen!
+        // Uses PaintPaste for Paint draw when shape fits canvas, else NeedsReal.
+        assert_eq!(
+            choose_pen_route(PenRouteInput { is_front: true, points_on_screen: false, fully_hidden: false, is_paint: true, allow_paint_paste: true, paint_fits_canvas: true, ..base }),
+            PenRoute::PaintPaste
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { is_front: true, points_on_screen: false, fully_hidden: false, is_paint: true, allow_paint_paste: true, paint_fits_canvas: false, ..base }),
+            PenRoute::NeedsReal
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { is_front: true, points_on_screen: false, fully_hidden: false, is_paint: true, allow_paint_paste: false, ..base }),
+            PenRoute::NeedsReal
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { is_front: true, points_on_screen: false, fully_hidden: false, ..base }),
+            PenRoute::NeedsReal
+        );
+
+        // Background window partly visible on screen with off-screen points (!fully_hidden): must NOT move via GhostPen.
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: false, ..base }),
+            PenRoute::NeedsReal
+        );
+
+        // Off-screen Paint draw: keeps PaintPaste when shape fits inside canvas (zero window changes),
+        // uses GhostPen when shape does not fit inside canvas and window is fully hidden.
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: true, ..base }),
+            PenRoute::PaintPaste
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: false, ..base }),
+            PenRoute::GhostPen
+        );
+        // Off-screen Paint drag or non-Paint WinUI when fully hidden uses GhostPen.
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: false, ..base }),
+            PenRoute::GhostPen
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: true, ..base }),
+            PenRoute::GhostPen
+        );
+
+        // Minimized ghostable windows (Paint draw, drag, other WinUI apps) route to GhostPen.
+        assert_eq!(
+            choose_pen_route(PenRouteInput { minimized: true, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: true, ..base }),
+            PenRoute::GhostPen
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { minimized: true, fully_hidden: true, ..base }),
+            PenRoute::GhostPen
+        );
+
+        // Non-ghostable windows (UpdateLayeredWindow, UWP ApplicationFrameWindow) preserve fallbacks.
+        let no_ghost = PenRouteInput { can_ghost: false, ..PenRouteInput::default() };
+        assert_eq!(
+            choose_pen_route(PenRouteInput { minimized: true, fully_hidden: true, is_paint: true, allow_paint_paste: true, ..no_ghost }),
+            PenRoute::Minimized
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: true, is_paint: true, allow_paint_paste: false, ..no_ghost }),
+            PenRoute::NeedsReal
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: true, ..no_ghost }),
+            PenRoute::NeedsReal
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: true, ..no_ghost }),
+            PenRoute::PaintPaste
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: false, ..no_ghost }),
+            PenRoute::NeedsReal
+        );
+        assert_eq!(
+            choose_pen_route(PenRouteInput { points_on_screen: false, fully_hidden: true, ..no_ghost }),
+            PenRoute::NeedsReal
+        );
     }
 
     #[test]
-    fn needs_real_message_warns_about_focus_and_asking_person() {
-        assert!(NEEDS_REAL.contains("--real"));
-        assert!(NEEDS_REAL.contains("focus"));
-        assert!(NEEDS_REAL.contains("ask the person"));
+    fn resolve_walk_pen_plan_handles_quiet_paint_and_ghost_branches() {
+        let ghost_base = PenRouteInput { can_ghost: true, ..PenRouteInput::default() };
+
+        // Quiet mode falls back to PaintPaste for on-screen Paint draw (front or background),
+        // and keeps PaintPaste for off-screen Paint draw when shape fits canvas.
+        assert_eq!(
+            resolve_walk_pen_plan(
+                PenRouteInput { is_front: true, points_on_screen: true, starts_uncovered: true, all_uncovered: true, is_paint: true, allow_paint_paste: true, ..ghost_base },
+                true,
+                false,
+                true,
+            ),
+            PenWalkPlan::PaintPaste
+        );
+        assert_eq!(
+            resolve_walk_pen_plan(
+                PenRouteInput { points_on_screen: true, starts_uncovered: true, is_paint: true, allow_paint_paste: true, ..ghost_base },
+                true,
+                false,
+                true,
+            ),
+            PenWalkPlan::PaintPaste
+        );
+        assert_eq!(
+            resolve_walk_pen_plan(
+                PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: true, ..ghost_base },
+                true,
+                false,
+                true,
+            ),
+            PenWalkPlan::PaintPaste
+        );
+
+        // Quiet mode refuses GhostPen for minimized Paint, off-screen Paint draw that doesn't fit
+        // canvas, Paint drag, and non-Paint WinUI windows.
+        assert_eq!(
+            resolve_walk_pen_plan(
+                PenRouteInput { minimized: true, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: true, ..ghost_base },
+                true,
+                false,
+                false,
+            ),
+            PenWalkPlan::RefuseQuiet
+        );
+        assert_eq!(
+            resolve_walk_pen_plan(
+                PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: false, ..ghost_base },
+                true,
+                false,
+                true,
+            ),
+            PenWalkPlan::RefuseQuiet
+        );
+        assert_eq!(
+            resolve_walk_pen_plan(
+                PenRouteInput { points_on_screen: true, is_paint: true, allow_paint_paste: false, ..ghost_base },
+                true,
+                false,
+                true,
+            ),
+            PenWalkPlan::RefuseQuiet
+        );
+        assert_eq!(
+            resolve_walk_pen_plan(
+                PenRouteInput { points_on_screen: true, ..ghost_base },
+                true,
+                false,
+                true,
+            ),
+            PenWalkPlan::RefuseQuiet
+        );
+
+        // Non-quiet GhostPen checks pen limits (modifiers / middle button) and window bounds.
+        assert_eq!(
+            resolve_walk_pen_plan(PenRouteInput { points_on_screen: true, ..ghost_base }, false, true, true),
+            PenWalkPlan::RefusePenLimits
+        );
+        assert_eq!(
+            resolve_walk_pen_plan(PenRouteInput { points_on_screen: true, ..ghost_base }, false, false, false),
+            PenWalkPlan::RefuseOutsideWindow
+        );
+        // Minimized GhostPen does not fail `points_inside` before un-minimizing.
+        assert_eq!(
+            resolve_walk_pen_plan(PenRouteInput { minimized: true, fully_hidden: true, ..ghost_base }, false, false, false),
+            PenWalkPlan::GhostPen
+        );
+        // Normal covered/off-screen GhostPen executes.
+        assert_eq!(
+            resolve_walk_pen_plan(PenRouteInput { points_on_screen: true, ..ghost_base }, false, false, true),
+            PenWalkPlan::GhostPen
+        );
+        assert_eq!(
+            resolve_walk_pen_plan(PenRouteInput { points_on_screen: false, fully_hidden: true, is_paint: true, allow_paint_paste: true, paint_fits_canvas: false, ..ghost_base }, false, false, true),
+            PenWalkPlan::GhostPen
+        );
+    }
+
+    #[test]
+    fn needs_real_and_topmost_messages_warn_about_focus_and_asking_person() {
+        for msg in [NEEDS_REAL, BLOCKED_BY_TOPMOST] {
+            assert!(msg.contains("--real"));
+            assert!(msg.contains("focus"));
+            assert!(msg.contains("ask the person"));
+        }
+        assert!(BLOCKED_BY_TOPMOST.contains("top"));
     }
 }

@@ -6,6 +6,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Covered, off-screen, and minimized WinUI pointer input (Windows):** `draw`, `drag`, and `click x,y` now work in the background without `--real` on covered WinUI apps (including Paint drags and slider drags), windows with off-screen points, and minimized WinUI/Paint windows. Deskcrew temporarily makes the target imperceptible (`WS_EX_LAYERED` alpha 1) with `WS_EX_NOACTIVATE` and DWM transitions disabled, moves/un-minimizes as needed, raises it `HWND_TOPMOST` only across the pen down (~25 ms) before lowering it back to its original Z-order, restores the pointer, and restores every window attribute (with crash and panic recovery via `~/.deskcrew/ghost.txt`). Skips `UpdateLayeredWindow` windows and UWP `ApplicationFrameWindow`, waits for idle input before starting, keeps existing `FrontPen` / `BackgroundNoActivatePen` / `PaintPaste` / quiet-mode behaviour, and detects elevated always-on-top blockers with a clear `--real` message.
+
 ## [0.1.36] - 2026-12-10
 
 - **Security:** `fetch` on Linux and macOS no longer runs a shell, so a URL containing a quote can't run commands. `notify`, `settings`, the registry and `setup` also pass text as arguments instead of through a shell, so quotes are kept and text starting with `-` can't be read as an option.
