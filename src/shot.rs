@@ -336,8 +336,92 @@ impl Frame {
 
 /// Where this agent's picture of this window goes. Each new one replaces the last.
 pub fn path_for(agent: &str, window: u32) -> PathBuf {
-    let slug: String = agent.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-    home().join("shots").join(format!("{slug}-w{window}.png"))
+    home().join("shots").join(format!("{}-w{window}.png", slug(agent)))
+}
+
+/// Where a picture of one region goes, named by the region so another region, or the whole
+/// window, never replaces it.
+#[cfg(windows)]
+pub fn region_path(agent: &str, window: u32, (x, y, w, h): (i32, i32, i32, i32)) -> PathBuf {
+    home().join("shots").join(format!("{}-w{window}-r{x}_{y}_{w}x{h}.png", slug(agent)))
+}
+
+fn slug(agent: &str) -> String {
+    agent.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect()
+}
+
+/// How far a window's picture may grow past the window to take in its popups, in pixels.
+#[cfg(windows)]
+const MAX_GROW: i32 = 2048;
+
+/// The window's picture with its popups drawn in. Each part is a picture and where its top left
+/// sits against the window's picture, which may be left of or above it. The picture grows to hold
+/// parts that stick out, up to `MAX_GROW`, and the rest is cut. Returns it with how far the window's
+/// top left moved right and down in it.
+#[cfg(windows)]
+pub fn composite(base: Frame, parts: Vec<(Frame, i32, i32)>) -> (Frame, i32, i32) {
+    let (bw, bh) = (base.w as i64, base.h as i64);
+    let grow = MAX_GROW as i64;
+    let (mut left, mut top, mut right, mut bottom) = (0i64, 0i64, bw, bh);
+    for (part, x, y) in &parts {
+        let (x, y) = (*x as i64, *y as i64);
+        left = left.min(x.max(-grow));
+        top = top.min(y.max(-grow));
+        right = right.max((x + part.w as i64).min(bw + grow));
+        bottom = bottom.max((y + part.h as i64).min(bh + grow));
+    }
+    if (left, top, right, bottom) == (0, 0, bw, bh) && parts.iter().all(|(part, ..)| part.w == 0 || part.h == 0) {
+        return (base, 0, 0);
+    }
+    let (w, h) = ((right - left) as usize, (bottom - top) as usize);
+    let mut pixels = vec![0u8; w * h * 4];
+    let mut put = |frame: &Frame, x: i64, y: i64| {
+        if frame.pixels.len() < frame.w as usize * frame.h as usize * 4 {
+            return;
+        }
+        for row in 0..frame.h as i64 {
+            let to_y = y + row - top;
+            if to_y < 0 || to_y >= h as i64 {
+                continue;
+            }
+            let from = row as usize * frame.w as usize * 4;
+            let (skip, to_x) = if x - left < 0 { ((left - x) as usize, 0usize) } else { (0, (x - left) as usize) };
+            let count = (frame.w as usize).saturating_sub(skip).min(w.saturating_sub(to_x));
+            if count == 0 {
+                continue;
+            }
+            let at = (to_y as usize * w + to_x) * 4;
+            pixels[at..at + count * 4].copy_from_slice(&frame.pixels[from + skip * 4..from + (skip + count) * 4]);
+        }
+    };
+    put(&base, 0, 0);
+    for (part, x, y) in &parts {
+        put(part, *x as i64, *y as i64);
+    }
+    (Frame { w: w as u32, h: h as u32, pixels }, (-left) as i32, (-top) as i32)
+}
+
+/// How much `Frame::shrink` shrinks a picture of this size: 1 when it already fits.
+#[cfg(windows)]
+pub fn shrink_scale(w: u32, h: u32, edge: u32) -> f32 {
+    let longest = w.max(h);
+    if edge == 0 || longest <= edge { 1.0 } else { longest as f32 / edge as f32 }
+}
+
+/// A region given in the pixels of a shot, as the box of the full picture it covers, cut to the
+/// picture. None when no part of it is in the picture.
+#[cfg(windows)]
+pub fn region_in_frame((x, y, w, h): (i32, i32, i32, i32), scale: f32, frame_w: u32, frame_h: u32) -> Option<(u32, u32, u32, u32)> {
+    if w <= 0 || h <= 0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let to_frame = |value: i32| (value as f64 * scale as f64).round();
+    let (x0, y0) = (to_frame(x).max(0.0), to_frame(y).max(0.0));
+    let (x1, y1) = (to_frame(x.saturating_add(w)).min(frame_w as f64), to_frame(y.saturating_add(h)).min(frame_h as f64));
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
 }
 
 /// deskcrew's own folder for pictures and its log.
@@ -402,6 +486,54 @@ mod tests {
         after.pixels[at] = 255;
         assert_eq!(after.changed_from(&before), Some((4, 3, 1, 1)));
         assert_ne!(after.hash(), before.hash());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn popups_are_drawn_in_and_the_picture_grows_to_hold_them() {
+        let window = solid(100, 80, 10);
+        let inside = solid(20, 10, 200);
+        let (same, x, y) = composite(solid(100, 80, 10), vec![(inside, 5, 6)]);
+        assert_eq!((same.w, same.h, x, y), (100, 80, 0, 0));
+        assert_eq!(same.pixels[((6 * 100 + 5) * 4) as usize], 200);
+        assert_eq!(same.pixels[((6 * 100 + 4) * 4) as usize], 10);
+        // A popup below and to the left of the window grows the picture and moves the window.
+        let (grown, gx, gy) = composite(window, vec![(solid(30, 40, 99), -10, 70)]);
+        assert_eq!((grown.w, grown.h, gx, gy), (110, 110, 10, 0));
+        assert_eq!(grown.pixels[(10 * 4) as usize], 10);
+        assert_eq!(grown.pixels[((100 * 110) * 4) as usize], 99);
+        // No popup, or an empty one, leaves the picture alone.
+        let (none, ..) = composite(solid(4, 4, 1), Vec::new());
+        assert_eq!((none.w, none.h), (4, 4));
+        // A popup far off is cut at the limit, not allowed to make a huge picture.
+        let (cut, ..) = composite(solid(10, 10, 1), vec![(solid(10, 10, 2), 100_000, 100_000)]);
+        assert_eq!((cut.w, cut.h), (10 + MAX_GROW as u32, 10 + MAX_GROW as u32));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_region_is_in_shot_pixels_and_cut_to_the_window() {
+        assert_eq!(shrink_scale(800, 600, 1356), 1.0);
+        assert!((shrink_scale(2712, 600, 1356) - 2.0).abs() < 1e-6);
+        assert_eq!(region_in_frame((10, 20, 100, 50), 1.0, 800, 600), Some((10, 20, 100, 50)));
+        assert_eq!(region_in_frame((10, 20, 100, 50), 2.0, 800, 600), Some((20, 40, 200, 100)));
+        assert_eq!(region_in_frame((-5, -5, 20, 20), 1.0, 800, 600), Some((0, 0, 15, 15)));
+        assert_eq!(region_in_frame((790, 590, 100, 100), 1.0, 800, 600), Some((790, 590, 10, 10)));
+        assert_eq!(region_in_frame((900, 0, 10, 10), 1.0, 800, 600), None);
+        assert_eq!(region_in_frame((0, 0, 0, 10), 1.0, 800, 600), None);
+        assert_eq!(region_in_frame((i32::MAX, 0, i32::MAX, 5), 1.0, 800, 600), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn region_pictures_have_their_own_files() {
+        let whole = path_for("Claude", 3);
+        let a = region_path("Claude", 3, (0, 0, 100, 50));
+        let b = region_path("Claude", 3, (10, 0, 100, 50));
+        assert_ne!(a, b);
+        assert_ne!(a, whole);
+        assert_ne!(region_path("Claude", 4, (0, 0, 100, 50)), a);
+        assert!(a.file_name().unwrap().to_string_lossy().ends_with("-w3-r0_0_100x50.png"));
     }
 
     #[test]

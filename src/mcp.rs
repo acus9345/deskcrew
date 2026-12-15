@@ -36,7 +36,8 @@ fn tools() -> Value {
                 "properties": {
                     "steps": { "type": "string" },
                     "window": { "type": "string", "description": "Window title, app, w-ref, or CDP tab (`cdp`, `t1`, `cdp:<q>`)" },
-                    "dry": { "type": "boolean", "description": "Preview without running" }
+                    "dry": { "type": "boolean", "description": "Preview without running" },
+                    "brief": { "type": "boolean", "description": "Reply only ok/step count or errors: no wait for the window to settle, no list of changed controls, no picture check. Faster on big windows" }
                 },
                 "required": ["steps", "window"]
             }
@@ -109,6 +110,9 @@ fn words(tool: &str, a: &Value) -> Result<Vec<String>, String> {
             out.extend(["do".into(), "-w".into(), reject_agent(&need("window")?)?]);
             if on("dry") {
                 out.push("--dry".into());
+            }
+            if on("brief") {
+                out.push("--brief".into());
             }
             out.extend(["--".into(), need("steps")?]);
         }

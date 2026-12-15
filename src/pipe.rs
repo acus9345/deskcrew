@@ -22,12 +22,36 @@ const MAX_MESSAGE: usize = 1 << 24;
 fn name() -> Vec<u16> {
     let mut session = 0;
     unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
-    // A service only sees the windows of its own desktop, so each desktop gets its own.
-    let desktop = match desktop() {
+    pipe_name(env!("CARGO_PKG_VERSION"), session, &desktop(), &station()).encode_utf16().chain(Some(0)).collect()
+}
+
+/// A service only sees the windows of its own desktop on its own window station, so each gets its
+/// own pipe. The normal interactive station (WinSta0) and desktop (Default) add nothing, which keeps
+/// the name the same for clients and services already running. The station follows a dot, which a
+/// desktop name never holds, so no desktop and station pair can spell another's name.
+fn pipe_name(version: &str, session: u32, desktop: &str, station: &str) -> String {
+    let desktop = match desktop {
         name if name.is_empty() || name.eq_ignore_ascii_case("Default") => String::new(),
         name => format!("-{name}"),
     };
-    format!(r"\\.\pipe\deskcrew-{}-{session}{desktop}", env!("CARGO_PKG_VERSION")).encode_utf16().chain(Some(0)).collect()
+    let station = match station {
+        name if name.is_empty() || name.eq_ignore_ascii_case("WinSta0") => String::new(),
+        name => format!(".{name}"),
+    };
+    format!(r"\\.\pipe\deskcrew-{version}-{session}{desktop}{station}")
+}
+
+/// The name of the window station this process runs on: "WinSta0" for the interactive one.
+fn station() -> String {
+    use windows_sys::Win32::System::StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, UOI_NAME};
+    let mut name = [0u16; 256];
+    let mut needed = 0;
+    let read = unsafe { GetUserObjectInformationW(GetProcessWindowStation(), UOI_NAME, name.as_mut_ptr().cast(), (name.len() * 2) as u32, &mut needed) };
+    if read == 0 {
+        return String::new();
+    }
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    String::from_utf16_lossy(&name[..end]).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect()
 }
 
 /// The name of the Windows desktop this process runs on: "Default" for the one on screen. Read
@@ -248,6 +272,20 @@ mod tests {
             .encode_utf16()
             .chain(Some(0))
             .collect()
+    }
+
+    #[test]
+    fn pipe_name_keeps_the_interactive_name_and_separates_other_stations() {
+        let plain = r"\\.\pipe\deskcrew-0.1.37-1";
+        assert_eq!(pipe_name("0.1.37", 1, "Default", "WinSta0"), plain);
+        assert_eq!(pipe_name("0.1.37", 1, "", ""), plain);
+        assert_eq!(pipe_name("0.1.37", 1, "default", "winsta0"), plain);
+        assert_eq!(pipe_name("0.1.37", 1, "Work", "WinSta0"), format!("{plain}-Work"));
+        let sandbox = pipe_name("0.1.37", 1, "Default", "SandboxStation");
+        assert_eq!(sandbox, format!("{plain}.SandboxStation"));
+        assert_ne!(sandbox, plain);
+        // A desktop and a station of the same name never meet in one pipe name.
+        assert_ne!(pipe_name("0.1.37", 1, "X", "WinSta0"), pipe_name("0.1.37", 1, "Default", "X"));
     }
 
     #[test]

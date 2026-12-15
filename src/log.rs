@@ -117,7 +117,7 @@ const FLAGS_WITH_VALUES: &[&str] = &[
 
 const BOOL_FLAGS: &[&str] = &[
     "--real", "--mouse", "--fast", "--force", "-f", "--full", "-a", "--all", "--right", "--double", "--triple", "--middle", "--back", "--forward", "--paste", "--dry", "--marks", "--rulers",
-    "--gone", "--changed", "--screen", "--front", "--cdp", "--smooth", "--fill", "--close", "--raw", "--shots",
+    "--gone", "--changed", "--screen", "--front", "--cdp", "--smooth", "--fill", "--close", "--raw", "--shots", "--brief",
 ];
 
 const SYSTEM_FLAGS_WITH_VALUES: &[&str] = &["--agent", "--session", "--ms", "--from"];

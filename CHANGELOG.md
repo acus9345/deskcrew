@@ -6,6 +6,15 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Fixed (Windows):** after `shot e12` of a single control, x,y clicks on the window still work and a plain `shot` of the window no longer says it is unchanged without restoring them. A picture of a control no longer changes what x,y mean in the window's own shot.
+- **Fixed (Windows):** `do` no longer repeats the same unchanged controls on big windows after a long list of changes. It now reports against what it last showed, and a plain `see` after a cut-off reply lists the whole window.
+- **New (Windows):** `do --brief` replies only `ok` (or the step count) and any error, without waiting for the window to settle, listing changed controls or checking the picture. It is faster on big windows.
+- **Fixed (Windows):** `do` steps like `click Filter Blur` now click each name in turn, as `click Filter Blur` does on its own.
+- **Fixed (Windows):** `shot` of a window now includes its open popup menus and floating panels, even where they stick out past the window.
+- **Fixed (Windows):** `shot w3 --region x,y,w,h` cuts that part out of the window's picture (x,y are the pixels of a plain shot of the window) instead of copying the screen. Each region is saved under its own name, so it no longer replaces the last picture.
+- **Fixed (Windows):** a `do` step that closes its own window, such as `key escape` on a dialog, replies `window closed` instead of `Windows refused: 0x80010105`.
+- **Fixed (Windows):** a deskcrew service started on a different Windows window station no longer takes the pipe of the one on screen, even if its desktop is also called `Default`. The usual name is unchanged, so running copies keep working.
+
 ## [0.1.37] - 2026-12-12
 
 - **Covered, minimized and off-screen apps (Windows):** `draw`, `drag` and `click x,y` now work in WinUI apps that are fully covered, minimized or partly off-screen, without `--real` and without taking your focus. The app is made invisible for the moment the pen goes down, then put back where it was. A partly covered window can blink for a few hundredths of a second at the start of a stroke.

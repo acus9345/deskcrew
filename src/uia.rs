@@ -163,6 +163,14 @@ fn rect_of(r: RECT) -> (i32, i32, i32, i32) {
     (r.left, r.top, r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top))
 }
 
+/// Whether a reply from `say` is Windows telling that the app's side of the call is gone: an app
+/// closing a window mid-read throws, or drops, the call (RPC_E_SERVERFAULT, RPC_S_SERVER_UNAVAILABLE,
+/// RPC_S_CALL_FAILED).
+pub fn is_server_gone(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    ["0x80010105", "0x800706ba", "0x800706be"].iter().any(|code| message.contains(code))
+}
+
 fn say(error: windows::core::Error) -> String {
     let code = error.code().0 as u32;
     match code {
@@ -1250,6 +1258,15 @@ fn grid_row_range(skip: usize, rows: usize, total_rows: usize) -> std::ops::Rang
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_closing_mid_read_is_told_apart_from_other_refusals() {
+        assert!(is_server_gone("Windows refused: 0x80010105 The server threw an exception."));
+        assert!(is_server_gone("Windows refused: 0x800706ba The RPC server is unavailable."));
+        assert!(is_server_gone("Windows refused: 0x800706BE The remote procedure call failed."));
+        assert!(!is_server_gone("Windows refused: 0x80070057 The parameter is incorrect."));
+        assert!(!is_server_gone("that control is gone"));
+    }
 
     #[test]
     fn uia_disables_auto_set_focus() {

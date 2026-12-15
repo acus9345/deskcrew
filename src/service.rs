@@ -95,7 +95,7 @@ hover e3|x,y | check|uncheck|toggle|expand|collapse|clear|show e3 | is e3 on|off
 set e3 "val" | type [e3] "text" [--paste] | key enter [--hold ms --real] | select e3 "Item" | pick-file "path"
 scroll [e3] up|down|left|right [n] | wait "text"|ms [--gone] [--ms N] | down shift --real | down left x,y --mouse | up
 drag a b | draw [e3] "x,y x,y; line a b; rect x,y w,h; circle x,y r; ellipse x,y rx,ry; arc x,y r a b; bezier a b c d; poly a b c [--close]" [--smooth] [--fill] [--button right|middle] [--with shift|ctrl|alt]
-do "set Name Ada; select Country Japan; click Submit; click Yes" [--dry] [--risk low|medium|high]  (names work as refs; continues into dialogs; replies with changes)
+do "set Name Ada; select Country Japan; click Submit; click Yes" [--dry] [--risk low|medium|high] [--brief]  (names work as refs; continues into dialogs; replies with changes; --brief replies ok/errors only, without waiting or diffing)
 launch app [args] [--front] [--cdp] | focus | close | place x,y,w,h|min|max|restore|left|right|monitor N
 cdp [status|on|off|port|tabs|use|goto|back|forward|reload]   (DOM control; -w cdp|t1|cdp:<q>)
 apps | screens | notifications [close] | clip [set "text"|clear] | status | resume | quit | setup | mcp
@@ -312,6 +312,25 @@ struct AgentState {
     current: Option<Hwnd>,
     seen: HashMap<Hwnd, Seen>,
     shots: HashMap<Hwnd, LastShot>,
+    // Windows where a reply left changes out: the next plain `see` lists the window in full.
+    owed: HashSet<Hwnd>,
+}
+
+impl AgentState {
+    /// A reply told the agent about this window, all of it or, when `complete` is false, only the
+    /// first changes. Either way the next `do` reports against what it now shows, so it stops
+    /// replaying the same unchanged lines.
+    fn note_seen(&mut self, hwnd: Hwnd, lines: Seen, complete: bool) {
+        self.seen.insert(hwnd, lines);
+        if !complete {
+            self.owed.insert(hwnd);
+        }
+    }
+
+    /// What a plain `see` compares against: nothing while it still owes the full list.
+    fn seen_for_see(&mut self, hwnd: Hwnd) -> Option<Seen> {
+        if self.owed.remove(&hwnd) { None } else { self.seen.get(&hwnd).cloned() }
+    }
 }
 
 // Pixels are only ever touched while the agent map is locked.
@@ -343,6 +362,7 @@ struct Flags {
     smooth: bool,
     fill: bool,
     close: bool,
+    brief: bool,
     window: Option<String>,
     find: Option<String>,
     from: usize,
@@ -525,6 +545,7 @@ fn parse_tokens(tokens: &[lines::Token]) -> (Flags, Vec<String>) {
                 "--smooth" => flags.smooth = true,
                 "--fill" => flags.fill = true,
                 "--close" => flags.close = true,
+                "--brief" => flags.brief = true,
                 "-w" | "--window" => {
                     take_nonempty_text(&mut flags.window, next, word, &mut flags.flag_error);
                     took_next = true;
@@ -583,6 +604,47 @@ struct Step {
     words: Vec<String>,
 }
 
+/// Where x,y lie after a picture of one control: where the window's own last shot put them, when
+/// there is one, so a shot of a control never changes what a click at x,y on the window means.
+fn window_frames_after_control(kept: Option<Frames>, control: Frames) -> Frames {
+    kept.unwrap_or(control)
+}
+
+/// Pictures of the popups and dialogs of a window that are showing, with where each one's top
+/// left lies against the window's picture, in its pixels.
+fn popup_parts(surfaces: &[Hwnd], (left, top): (i32, i32), units: f32) -> Vec<(Frame, i32, i32)> {
+    let units = if units.is_finite() && units > 0.0 { units } else { 1.0 };
+    let offset = |value: i32| (value as f32 / units).round() as i32;
+    surfaces
+        .iter()
+        .filter(|&&surface| win::exists(surface) && win::visible(surface) && !win::minimized(surface))
+        .filter_map(|&surface| {
+            let (frame, _) = shot::window(surface).ok().filter(|(frame, _)| !frame.is_blank())?;
+            let (x, y, ..) = win::rect(surface);
+            Some((frame, offset(x - left), offset(y - top)))
+        })
+        .collect()
+}
+
+/// A click step naming several targets, such as `click Filter Blur` (a menu, then its item), is
+/// one click per target, in order, as the standalone `click` runs them.
+fn expand_clicks(steps: Vec<Step>) -> Vec<Step> {
+    let mut out = Vec::with_capacity(steps.len());
+    for step in steps {
+        if step.words.first().is_some_and(|verb| verb == "click") && step.words.len() > 2 {
+            let last = step.words.len() - 1;
+            for (at, word) in step.words.iter().enumerate().skip(1) {
+                // What the step expects is only there once its last click is done.
+                let flags = Flags { expect: if at == last { step.flags.expect.clone() } else { None }, ..step.flags.clone() };
+                out.push(Step { flags, words: vec!["click".to_string(), word.clone()] });
+            }
+        } else {
+            out.push(step);
+        }
+    }
+    out
+}
+
 fn parse_do(script: &str) -> Result<Vec<Step>, String> {
     let steps: Vec<Step> = lines::parse_do_tokens(script)?
         .into_iter()
@@ -591,6 +653,7 @@ fn parse_do(script: &str) -> Result<Vec<Step>, String> {
             Step { flags, words }
         })
         .collect();
+    let steps = expand_clicks(steps);
     for step in &steps {
         if let Some(error) = &step.flags.flag_error {
             return Err(error.clone());
@@ -3154,7 +3217,8 @@ impl Service {
         }
         let before = self.seen(who, tracked.hwnd).unwrap_or_else(|| view.lines.clone());
         let title_before = win::title(tracked.hwnd);
-        let picture_before = shot::window(tracked.hwnd).ok().filter(|(frame, _)| !frame.is_blank());
+        // A brief reply has no picture check, so no picture is taken to compare with.
+        let picture_before = if flags.brief { None } else { shot::window(tracked.hwnd).ok().filter(|(frame, _)| !frame.is_blank()) };
         self.focus_in(&view.pids);
         let mut routes = Vec::new();
         let mut failure = None;
@@ -3173,13 +3237,19 @@ impl Service {
             thread::sleep(BETWEEN_STEPS);
         }
         let waited_only = routes.iter().all(|r| r == "found" || r == "waited") && !routes.is_empty();
-        let settled = if waited_only { Ok(Vec::new()) } else { self.settle(&tracked, view) };
+        // A brief reply skips waiting for the window to settle and reading it again.
+        let settled = if waited_only || flags.brief { Ok(Vec::new()) } else { self.settle(&tracked, view) };
         self.focus_out();
         win::stop_flashing(tracked.hwnd);
 
         let mut out = Vec::new();
         out.push(if routes.len() > 1 { format!("ok {} steps", routes.len()) } else { format!("ok {}", routes.first().map_or("", String::as_str)) });
+        // A dialog that closed itself stays a window for a moment, hidden, and reading it throws.
+        let gone = !win::exists(tracked.hwnd) || !win::visible(tracked.hwnd);
         match settled {
+            _ if flags.brief => {}
+            Ok(_) if gone => out.push("window closed".into()),
+            Err(error) if gone || uia::is_server_gone(&error) => out.push("window closed".into()),
             Ok(notes) => {
                 let (changes, complete) = lines::change_report(&before, &view.lines);
                 let title = win::title(tracked.hwnd);
@@ -3191,9 +3261,9 @@ impl Service {
                 if retitled {
                     out.push(format!("~ title \"{}\"", lines::clip(&title, 80)));
                 }
-                if complete {
-                    self.remember(who, tracked.hwnd, view.lines.clone());
-                }
+                // Always the new baseline, or a big window replays the same unchanged lines after
+                // every step; a plain `see` still lists what was left out.
+                self.agents.lock().unwrap().entry(who.to_string()).or_default().note_seen(tracked.hwnd, view.lines.clone(), complete);
                 // The controls tell nothing: the picture still can, without sending one.
                 let picture = if nothing && !waited_only && !routes.iter().any(|r| r.starts_with("dialog") || r == "focus") { picture_before.as_ref().map(|before| self.picture_change(&tracked, before)) } else { None };
                 match picture {
@@ -3209,6 +3279,7 @@ impl Service {
             }
             Err(error) => out.push(error),
         }
+        let failure = failure.map(|error| if gone && uia::is_server_gone(&error) { "window closed".to_string() } else { error });
         match failure {
             Some(error) if routes.is_empty() => Err(error),
             Some(error) => {
@@ -3260,7 +3331,7 @@ impl Service {
         let unread = (win::is_chromium(tracked.hwnd) && win::minimized(tracked.hwnd))
             .then_some("the page itself is not read while this window is minimized: Windows would not let deskcrew show it off screen without it coming forward just now. Ask the person to restore it");
         let filtered = flags.find.is_some() || flags.from > 0;
-        let seen = self.seen(who, tracked.hwnd).filter(|_| !flags.full && !filtered && !flags.all);
+        let seen = if !flags.full && !filtered && !flags.all { self.agents.lock().unwrap().entry(who.to_string()).or_default().seen_for_see(tracked.hwnd) } else { None };
         if let Some(seen) = seen {
             let changes = lines::changes(&seen, &view.lines);
             if changes.len() * 2 <= view.lines.len().max(1) {
@@ -3459,14 +3530,24 @@ impl Service {
 
     fn shot(&self, who: &str, flags: &Flags, words: &[String]) -> Reply {
         let edge = flags.edge.unwrap_or(shot::DEFAULT_EDGE);
+        let word = words.first();
+        let control = word.and_then(|w| is_ref(w));
+        // With a window the region is part of that window's picture. Without one, or with a
+        // control, it is a part of the screen.
+        let mut window_region = None;
         if let Some(region) = &flags.region {
-            let Some((x, y, w, h)) = lines::parse_rect(region) else {
+            let Some(rect) = lines::parse_rect(region) else {
                 return Err("--region x,y,w,h (width and height >= 1)".into());
             };
-            let (small, scale) = self.capture_screen(x, y, w, h)?.shrink(edge);
-            let path = shot::path_for(who, 0);
-            small.save(&path)?;
-            return Ok(format!("{} {}x{} scale {scale:.2}", path.display(), small.w, small.h));
+            if control.is_none() && (word.is_some() || flags.window.is_some()) && !flags.screen {
+                window_region = Some(rect);
+            } else {
+                let (x, y, w, h) = rect;
+                let (small, scale) = self.capture_screen(x, y, w, h)?.shrink(edge);
+                let path = shot::region_path(who, 0, rect);
+                small.save(&path)?;
+                return Ok(format!("{} {}x{} scale {scale:.2}", path.display(), small.w, small.h));
+            }
         }
         if flags.screen {
             let (mut left, mut top, (mut width, mut height)) = (0, 0, crate::overlay::screen_size());
@@ -3483,14 +3564,25 @@ impl Service {
             small.save(&path)?;
             return Ok(format!("{} {}x{} scale {scale:.2}", path.display(), small.w, small.h));
         }
-        let word = words.first();
-        let control = word.and_then(|w| is_ref(w));
         let tracked = self.pick(who, if control.is_some() { flags.window.as_deref() } else { word.map(String::as_str).or(flags.window.as_deref()) })?;
         // A covered browser window is drawn and takes input while an agent works in it.
         let _drawn = win::keep_drawn(tracked.hwnd, true);
         let (left, top, ..) = win::rect(tracked.hwnd);
         let mut note = "";
         let (mut frame, mut units) = shot::window(tracked.hwnd)?;
+        // How far the picture grew left of and above the window, in its pixels, to hold popups.
+        let mut grown = (0, 0);
+        if !frame.is_blank() {
+            // The window's own picture leaves out its popup menus and floating panels: they are
+            // windows of their own. Those that `see` lists are drawn in where they sit.
+            let surfaces = tracked.view.try_lock().map(|view| view.surfaces.clone()).unwrap_or_default();
+            let parts = popup_parts(&surfaces, (left, top), units);
+            if !parts.is_empty() {
+                let (joined, grown_x, grown_y) = shot::composite(frame, parts);
+                frame = joined;
+                grown = (grown_x, grown_y);
+            }
+        }
         if frame.is_blank() {
             // A copy of the screen shows whatever is on top, so it is only worth taking when some
             // of the window is in view.
@@ -3502,11 +3594,26 @@ impl Service {
                 if !copy.is_blank() {
                     frame = copy;
                     units = 1.0;
+                    grown = (0, 0);
                     note = " (copied from the screen: anything covering the window shows)";
                 }
             }
         }
-        let mut origin = (left, top);
+        // Where the top left of the picture lies on screen.
+        let (pic_left, pic_top) = (left - (grown.0 as f32 * units).round() as i32, top - (grown.1 as f32 * units).round() as i32);
+        if let Some((rx, ry, rw, rh)) = window_region {
+            let whole = shot::shrink_scale(frame.w, frame.h, edge);
+            let (x, y, w, h) = shot::region_in_frame((rx, ry, rw, rh), whole, frame.w, frame.h).ok_or("--region is outside the window picture: it is in the pixels of a plain shot of the window")?;
+            let (mut small, scale) = frame.crop(x, y, w, h).shrink(edge);
+            if flags.rulers {
+                small.rulers();
+            }
+            let path = shot::region_path(who, tracked.id, (rx, ry, rw, rh));
+            small.save(&path)?;
+            // A region does not change what x,y mean: they stay the pixels of the last shot.
+            return Ok(format!("{} {}x{} scale {scale:.2} region {rx},{ry},{rw},{rh} of the window shot{note}", path.display(), small.w, small.h));
+        }
+        let mut origin = (pic_left, pic_top);
         if let Some(id) = control {
             let mut view = tracked.view.lock().unwrap();
             if !view.nodes.contains_key(&id) {
@@ -3517,15 +3624,15 @@ impl Service {
             if rect.2 <= 0 || rect.3 <= 0 {
                 return Err(format!("e{id} has no visible size"));
             }
-            let rx0 = rect.0.max(left);
-            let ry0 = rect.1.max(top);
+            let rx0 = rect.0.max(pic_left);
+            let ry0 = rect.1.max(pic_top);
             let vw = rect.0.saturating_add(rect.2).saturating_sub(rx0);
             let vh = rect.1.saturating_add(rect.3).saturating_sub(ry0);
             if vw <= 0 || vh <= 0 {
                 return Err(format!("e{id} is outside the window picture"));
             }
             let inside = |value: i32| ((value as f32 / units).round().max(0.0)) as u32;
-            frame = frame.crop(inside(rx0 - left), inside(ry0 - top), inside(vw).max(1), inside(vh).max(1));
+            frame = frame.crop(inside(rx0 - pic_left), inside(ry0 - pic_top), inside(vw).max(1), inside(vh).max(1));
             if frame.w == 0 || frame.h == 0 {
                 return Err(format!("e{id} is outside the window picture"));
             }
@@ -3573,10 +3680,16 @@ impl Service {
         let frames = Frames { x: origin.0 - left, y: origin.1 - top, scale: scale * units };
         if control.is_none() {
             state.shots.insert(tracked.hwnd, LastShot { hash, frame, frames });
-        } else if let Some(last) = state.shots.get_mut(&tracked.hwnd) {
-            last.frames = frames;
         } else {
-            state.shots.insert(tracked.hwnd, LastShot { hash: 0, frame: Frame { w: 0, h: 0, pixels: Vec::new() }, frames });
+            // A picture of one control never replaces where x,y lie in the window's own shot.
+            let kept = state.shots.get(&tracked.hwnd).filter(|last| last.frame.w > 0).map(|last| last.frames);
+            let frames = window_frames_after_control(kept, frames);
+            match state.shots.get_mut(&tracked.hwnd) {
+                Some(last) => last.frames = frames,
+                None => {
+                    state.shots.insert(tracked.hwnd, LastShot { hash: 0, frame: Frame { w: 0, h: 0, pixels: Vec::new() }, frames });
+                }
+            }
         }
         // An agent taking pictures of a window it has never read is pointed to the cheaper way.
         let unread = if control.is_none() && !flags.marks && !state.seen.contains_key(&tracked.hwnd) { READ_FIRST } else { "" };
@@ -4476,5 +4589,53 @@ mod tests {
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0].words, vec!["click", "e3"]);
         assert_eq!(steps[1].words, vec!["wait", "Ready"]);
+    }
+
+    #[test]
+    fn a_do_click_with_several_targets_clicks_each_in_turn() {
+        let steps = parse_do("click Filter Blur --expect Done; click Save").unwrap();
+        let words: Vec<_> = steps.iter().map(|s| s.words.join(" ")).collect();
+        assert_eq!(words, ["click Filter", "click Blur", "click Save"]);
+        // What the step expects waits for its last click.
+        assert_eq!(steps[0].flags.expect, None);
+        assert_eq!(steps[1].flags.expect.as_deref(), Some("Done"));
+        assert!(parse_do("click Filter ''").is_err());
+        assert_eq!(parse_do("click 'Filter Blur'").unwrap().len(), 1);
+        assert_eq!(parse_do("click e1 e2 e3").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_control_shot_keeps_the_window_shot_mapping() {
+        let window = Frames { x: 0, y: 0, scale: 1.5 };
+        let control = Frames { x: 300, y: 200, scale: 1.0 };
+        assert_eq!(window_frames_after_control(Some(window), control), window);
+        assert_eq!(window_frames_after_control(None, control), control);
+    }
+
+    #[test]
+    fn a_truncated_report_still_moves_the_baseline_and_leaves_see_owing_the_list() {
+        let mut state = AgentState::default();
+        let old: Seen = (1..=50).map(|id| (id, "button \"A\"".to_string())).collect();
+        let new: Seen = (1..=50).map(|id| (id, "button \"B\"".to_string())).collect();
+        let (report, complete) = lines::change_report(&old, &new);
+        assert!(!complete);
+        assert_eq!(report.len(), lines::MAX_CHANGES + 1);
+        state.note_seen(7, new.clone(), complete);
+        // The next do compares with what was just reported, so the same lines are not replayed.
+        assert_eq!(state.seen.get(&7), Some(&new));
+        assert!(lines::change_report(&state.seen[&7], &new).0.is_empty());
+        // A plain see lists in full once, then goes back to changes.
+        assert_eq!(state.seen_for_see(7), None);
+        assert_eq!(state.seen_for_see(7), Some(new.clone()));
+        state.note_seen(7, new.clone(), true);
+        assert_eq!(state.seen_for_see(7), Some(new));
+    }
+
+    #[test]
+    fn the_brief_flag_is_known() {
+        let (flags, rest) = parse(&["do".into(), "--brief".into(), "click e1".into()]);
+        assert!(flags.brief);
+        assert!(flags.flag_error.is_none());
+        assert_eq!(rest, ["do", "click e1"]);
     }
 }

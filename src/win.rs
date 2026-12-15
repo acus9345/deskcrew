@@ -79,6 +79,11 @@ pub fn exists(hwnd: Hwnd) -> bool {
     unsafe { IsWindow(raw(hwnd)) != 0 }
 }
 
+/// Whether the window is shown: a Qt dialog that is closing stays a window for a moment, hidden.
+pub fn visible(hwnd: Hwnd) -> bool {
+    unsafe { IsWindowVisible(raw(hwnd)) != 0 }
+}
+
 pub fn minimized(hwnd: Hwnd) -> bool {
     unsafe { IsIconic(raw(hwnd)) != 0 }
 }
