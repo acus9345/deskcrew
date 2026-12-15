@@ -358,13 +358,15 @@ pub fn path_for(agent: &str, window: u32) -> PathBuf {
     home().join("shots").join(format!("{}-w{window}.png", slug(agent)))
 }
 
-/// Where a picture of one region goes, named by the region so another region, or the whole
-/// window, never replaces it.
+/// Where a picture of one control goes, named by the control so it never replaces the
+/// window's own picture (whose pixels x,y clicks use).
 #[cfg(windows)]
 pub fn control_path(agent: &str, window: u32, control: u32) -> PathBuf {
     home().join("shots").join(format!("{}-w{window}-e{control}.png", slug(agent)))
 }
 
+/// Where a picture of one region goes, named by the region so another region, or the whole
+/// window, never replaces it.
 #[cfg(windows)]
 pub fn region_path(agent: &str, window: u32, (x, y, w, h): (i32, i32, i32, i32)) -> PathBuf {
     home().join("shots").join(format!("{}-w{window}-r{x}_{y}_{w}x{h}.png", slug(agent)))
