@@ -14,6 +14,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - **Fixed (Windows):** `shot w3 --region x,y,w,h` cuts that part out of the window's picture (x,y are the pixels of a plain shot of the window) instead of copying the screen. Each region is saved under its own name, so it no longer replaces the last picture.
 - **Fixed (Windows):** a `do` step that closes its own window, such as `key escape` on a dialog, replies `window closed` instead of `Windows refused: 0x80010105`.
 - **Fixed (Windows):** a deskcrew service started on a different Windows window station no longer takes the pipe of the one on screen, even if its desktop is also called `Default`. The usual name is unchanged, so running copies keep working.
+- **Pen pressure in `draw`:** add `--pressure 0.2-0.9` (a ramp from start to end of a stroke, 0..1 or 0..1024) and/or `--taper` (fade in and out at the ends) to a stroke inside the quoted script, e.g. `draw "line 10,10 200,80 --pressure 0.2-0.9 --taper"`, for apps deskcrew draws in with the pen (WinUI apps such as covered or minimized Paint). Apps drawn in with mouse messages, which includes Krita today, ignore it. Without them nothing changes.
+- **`--fill` for ellipse and polygon:** `draw` now fills `ellipse` and `poly` shapes (even-odd rule) as it already did for `rect` and `circle`. Arcs and Beziers are open lines and stay unfilled.
+- **Docs:** typing into Qt line edits that need Enter (such as Krita's hex colour box) can show the text without the app applying it; the help and skill now suggest setting spinners and sliders instead.
 
 ## [0.1.37] - 2026-12-12
 

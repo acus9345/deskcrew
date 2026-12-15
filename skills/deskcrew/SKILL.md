@@ -19,7 +19,8 @@ Background desktop & browser automation across Windows, macOS, and Linux (X11/Xv
 - Launch browsers yourself with `--cdp`: `deskcrew launch chrome --cdp` (or `msedge --cdp`, `brave --cdp`, `code --cdp`). Already-open CDP browsers attach automatically on `see`/`do`/`shot` (`[cdp]` in replies), or target tabs directly via `deskcrew cdp tabs|use|goto|back|forward|reload` and `-w cdp` / `-w t1` / `-w cdp:<query>`. Use `deskcrew cdp <port>` to attach explicitly or `deskcrew cdp off` for OS accessibility.
 
 ## Drawing, system commands & safety
-- `drag`/`draw` take `--button right|middle`, `--with shift|ctrl|alt`, and shapes: `draw e5 "rect 10,10 80,40; circle 60,30 20 --fill; line 0,0 90,90; poly a b c --close"`.
+- `drag`/`draw` take `--button right|middle`, `--with shift|ctrl|alt`, and shapes: `draw e5 "rect 10,10 80,40; circle 60,30 20 --fill; line 0,0 90,90; poly a b c --close"`. `--fill` also covers ellipse/poly; per-stroke pen pressure goes inside the quotes: `"line a b --pressure 0.2-0.9 --taper"` (pen routes only).
+- Qt line edits (e.g. Krita hex box) ignore `set` without Enter: set spinners/sliders (R/G/B) instead, and ask before `--real`.
 - Windowless helpers: `processes`, `kill`, `run "cmd"`, `fetch URL`, `file list|read|write|find|copy|move|trash`, `reg get|set`, `notify`, `settings page`.
 - Before risky `do`, preview with `--dry` and pass `--risk high` (refused without `--force` after asking the person). `kill`/`write`/`copy` also require `--force` on risky targets.
 - Parallel agents in separate windows run concurrently; copies of one agent need `--agent "Name 2"` or `DESKCREW_AGENT`. For run recordings: `session start "name" --shots`, `session end`, `trace export`.

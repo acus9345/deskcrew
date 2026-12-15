@@ -396,18 +396,21 @@ pub enum ShapeKind {
     Line { start: Point, end: Point },
     Rect { x: f32, y: f32, w: f32, h: f32, fill: bool },
     Circle { cx: f32, cy: f32, r: f32, fill: bool },
-    Ellipse { cx: f32, cy: f32, rx: f32, ry: f32 },
+    Ellipse { cx: f32, cy: f32, rx: f32, ry: f32, fill: bool },
     Arc { cx: f32, cy: f32, r: f32, start_deg: f32, end_deg: f32 },
     Bezier { p0: Point, p1: Point, p2: Point, p3: Point },
-    Poly { points: Vec<Point>, close: bool },
+    Poly { points: Vec<Point>, close: bool, fill: bool },
 }
 
 impl ShapeKind {
-    /// Apply --fill to a rect or circle and --close to a poly given outside the shape.
+    /// Apply --fill to a rect, circle, ellipse or poly and --close to a poly given outside the shape.
     pub fn with_flags(mut self, fill: bool, close: bool) -> ShapeKind {
         match &mut self {
-            ShapeKind::Rect { fill: f, .. } | ShapeKind::Circle { fill: f, .. } => *f |= fill,
-            ShapeKind::Poly { close: c, .. } => *c |= close,
+            ShapeKind::Rect { fill: f, .. } | ShapeKind::Circle { fill: f, .. } | ShapeKind::Ellipse { fill: f, .. } => *f |= fill,
+            ShapeKind::Poly { close: c, fill: f, .. } => {
+                *c |= close;
+                *f |= fill;
+            }
             _ => {}
         }
         self
@@ -433,11 +436,12 @@ impl ShapeKind {
                 r: r * scale,
                 fill: *fill,
             },
-            ShapeKind::Ellipse { cx, cy, rx, ry } => ShapeKind::Ellipse {
+            ShapeKind::Ellipse { cx, cy, rx, ry, fill } => ShapeKind::Ellipse {
                 cx: offset.0 + cx * scale,
                 cy: offset.1 + cy * scale,
                 rx: rx * scale,
                 ry: ry * scale,
+                fill: *fill,
             },
             ShapeKind::Arc { cx, cy, r, start_deg, end_deg } => ShapeKind::Arc {
                 cx: offset.0 + cx * scale,
@@ -452,9 +456,10 @@ impl ShapeKind {
                 p2: map(*p2),
                 p3: map(*p3),
             },
-            ShapeKind::Poly { points, close } => ShapeKind::Poly {
+            ShapeKind::Poly { points, close, fill } => ShapeKind::Poly {
                 points: points.iter().copied().map(map).collect(),
                 close: *close,
+                fill: *fill,
             },
         }
     }
@@ -498,7 +503,7 @@ pub fn parse_point(s: &str) -> Result<Point, String> {
 
 pub fn parse_shape(script: &str) -> Result<Option<ShapeKind>, String> {
     let script = script.trim().trim_matches('\'').trim_matches('"').trim();
-    let raw_tokens: Vec<&str> = script.split_whitespace().collect();
+    let raw_tokens = without_pressure_tokens(script.split_whitespace().collect());
     if raw_tokens.is_empty() {
         return Ok(None);
     }
@@ -565,15 +570,17 @@ pub fn parse_shape(script: &str) -> Result<Option<ShapeKind>, String> {
             Ok(Some(ShapeKind::Circle { cx, cy, r, fill }))
         }
         "ellipse" => {
-            if raw_tokens.len() < 3 {
-                return Err("ellipse requires centre and radii: ellipse <cx,cy> <rx,ry>".into());
+            let fill = raw_tokens[1..].contains(&"--fill");
+            let args: Vec<&str> = raw_tokens[1..].iter().copied().filter(|t| *t != "--fill").collect();
+            if args.len() < 2 {
+                return Err("ellipse requires centre and radii: ellipse <cx,cy> <rx,ry> [--fill]".into());
             }
-            let (cx, cy) = parse_point(raw_tokens[1])?;
-            let (rx, ry) = parse_point(raw_tokens[2])?;
+            let (cx, cy) = parse_point(args[0])?;
+            let (rx, ry) = parse_point(args[1])?;
             if rx <= 0.0 || ry <= 0.0 {
                 return Err("radii must be positive".into());
             }
-            Ok(Some(ShapeKind::Ellipse { cx, cy, rx, ry }))
+            Ok(Some(ShapeKind::Ellipse { cx, cy, rx, ry, fill }))
         }
         "arc" => {
             if raw_tokens.len() < 5 {
@@ -604,20 +611,23 @@ pub fn parse_shape(script: &str) -> Result<Option<ShapeKind>, String> {
         }
         "poly" => {
             let mut close = false;
+            let mut fill = false;
             let mut pt_tokens = Vec::new();
             for &token in &raw_tokens[1..] {
                 if token == "--close" {
                     close = true;
+                } else if token == "--fill" {
+                    fill = true;
                 } else {
                     pt_tokens.push(token);
                 }
             }
             if pt_tokens.len() < 2 {
-                return Err("poly requires at least 2 points: poly <p1> <p2> ... [--close]".into());
+                return Err("poly requires at least 2 points: poly <p1> <p2> ... [--close] [--fill]".into());
             }
             let points: Result<Vec<Point>, String> = pt_tokens.iter().map(|&s| parse_point(s)).collect();
             let points = points?;
-            Ok(Some(ShapeKind::Poly { points, close }))
+            Ok(Some(ShapeKind::Poly { points, close, fill }))
         }
         _ => Ok(None),
     }
@@ -745,7 +755,7 @@ fn generate_circle(cx: f32, cy: f32, r: f32, fill: bool) -> Vec<Vec<Point>> {
     }
 }
 
-fn generate_ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<Vec<Point>> {
+fn generate_ellipse(cx: f32, cy: f32, rx: f32, ry: f32, fill: bool) -> Vec<Vec<Point>> {
     if !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 {
         return Vec::new();
     }
@@ -758,7 +768,23 @@ fn generate_ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<Vec<Point>> {
             (cx + rx * theta.cos(), cy + ry * theta.sin())
         })
         .collect();
-    vec![points]
+    if !fill {
+        return vec![points];
+    }
+    let mut strokes = vec![points];
+    let pitch = 4.0_f32;
+    let rows = (((2.0 * ry / pitch).ceil()).clamp(1.0, MAX_FILL_STROKES as f32) as usize).max(1);
+    let mut spans = Vec::new();
+    for row in 0..=rows {
+        let y = (cy - ry + row as f32 * pitch).min(cy + ry);
+        let k = 1.0 - ((y - cy) / ry).powi(2);
+        if k >= 0.0 {
+            let dx = rx * k.sqrt();
+            spans.push(vec![(cx - dx, cx + dx, y)]);
+        }
+    }
+    strokes.extend(join_spans(spans, |_, _| true));
+    strokes
 }
 
 fn generate_arc(cx: f32, cy: f32, r: f32, start_deg: f32, end_deg: f32) -> Vec<Vec<Point>> {
@@ -804,7 +830,107 @@ fn generate_bezier(p0: Point, p1: Point, p2: Point, p3: Point) -> Vec<Vec<Point>
     vec![points]
 }
 
-fn generate_poly(points: &[Point], close: bool) -> Vec<Vec<Point>> {
+/// Is `(x, y)` inside the polygon by the even-odd rule (a point enclosed an even number of times,
+/// as in a self-crossing star's centre, counts as outside)?
+fn inside_even_odd(points: &[Point], x: f32, y: f32) -> bool {
+    let mut inside = false;
+    for i in 0..points.len() {
+        let (a, b) = (points[i], points[(i + 1) % points.len()]);
+        if (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// Inside by the even-odd rule, or within a pixel of an edge.
+fn inside_or_on_edge(points: &[Point], x: f32, y: f32) -> bool {
+    inside_even_odd(points, x, y)
+        || (0..points.len()).any(|i| {
+            let (a, b) = (points[i], points[(i + 1) % points.len()]);
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len_sq = dx * dx + dy * dy;
+            let t = if len_sq > 0.0 { (((x - a.0) * dx + (y - a.1) * dy) / len_sq).clamp(0.0, 1.0) } else { 0.0 };
+            (a.0 + dx * t - x).hypot(a.1 + dy * t - y) <= 1.0
+        })
+}
+
+/// Horizontal spans `(x_from, x_to, y)` that lie inside the polygon on the scanline `y`, by the
+/// even-odd rule.
+fn poly_spans(points: &[Point], y: f32) -> Vec<(f32, f32, f32)> {
+    let mut xs = Vec::new();
+    for i in 0..points.len() {
+        let (a, b) = (points[i], points[(i + 1) % points.len()]);
+        if (a.1 > y) != (b.1 > y) {
+            xs.push(a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0));
+        }
+    }
+    xs.sort_by(f32::total_cmp);
+    xs.iter().step_by(2).zip(xs.iter().skip(1).step_by(2)).map(|(a, b)| (*a, *b, y)).collect()
+}
+
+/// Join scanline spans (one list per row, top to bottom) into back-and-forth strokes. A jump from
+/// the end of one span to the start of the next stays in the same stroke only when `connects`
+/// says the straight line between them is inside the shape; otherwise a new stroke begins.
+fn join_spans(rows: Vec<Vec<(f32, f32, f32)>>, connects: impl Fn(Point, Point) -> bool) -> Vec<Vec<Point>> {
+    let mut strokes: Vec<Vec<Point>> = Vec::new();
+    let mut current: Vec<Point> = Vec::new();
+    let mut leftwards = false;
+    let mut finished_points = 0usize;
+    'rows: for row in rows {
+        let ordered: Vec<(f32, f32, f32)> = if leftwards { row.into_iter().rev().collect() } else { row };
+        for (x0, x1, y) in ordered {
+            let (start, end) = if leftwards { ((x1, y), (x0, y)) } else { ((x0, y), (x1, y)) };
+            let line = generate_line(start, end);
+            match current.last().copied() {
+                Some(last) if connects(last, start) => {
+                    let conn = generate_line(last, start);
+                    current.extend_from_slice(&conn[1..]);
+                    current.extend_from_slice(&line[1..]);
+                }
+                Some(_) => {
+                    finished_points += current.len();
+                    strokes.push(std::mem::take(&mut current));
+                    current = line;
+                }
+                None => current = line,
+            }
+            if finished_points + current.len() >= MAX_STROKE_POINTS || strokes.len() >= MAX_FILL_STROKES {
+                break 'rows;
+            }
+        }
+        leftwards = !leftwards;
+    }
+    if !current.is_empty() {
+        strokes.push(current);
+    }
+    strokes.iter_mut().for_each(|s| s.truncate(MAX_STROKE_POINTS));
+    strokes
+}
+
+fn generate_poly(points: &[Point], close: bool, fill: bool) -> Vec<Vec<Point>> {
+    let close = close || (fill && points.len() >= 3);
+    let mut strokes = generate_poly_outline(points, close);
+    if fill && points.len() >= 3 && points.iter().all(|p| p.0.is_finite() && p.1.is_finite()) {
+        let (top, bottom) = points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
+        let pitch = 4.0_f32;
+        let rows = (((bottom - top) / pitch).ceil().clamp(1.0, MAX_FILL_STROKES as f32) as usize).max(1);
+        // A scanline through a vertex counts it on one side only, so shift off exact vertices.
+        let spans: Vec<_> = (0..=rows)
+            .map(|row| poly_spans(points, (top + row as f32 * pitch).min(bottom) + 0.01))
+            .filter(|row| !row.is_empty())
+            .collect();
+        // A jump to the next span stays in the stroke only if it runs inside the shape (or along
+        // its edge), or it would paint across a notch.
+        let connects = |a: Point, b: Point| {
+            [0.2_f32, 0.4, 0.6, 0.8].iter().all(|t| inside_or_on_edge(points, a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+        };
+        strokes.extend(join_spans(spans, connects));
+    }
+    strokes
+}
+
+fn generate_poly_outline(points: &[Point], close: bool) -> Vec<Vec<Point>> {
     if points.is_empty() {
         return vec![];
     }
@@ -835,11 +961,143 @@ pub fn generate_shape(shape: &ShapeKind) -> Vec<Vec<Point>> {
         ShapeKind::Line { start, end } => vec![generate_line(*start, *end)],
         ShapeKind::Rect { x, y, w, h, fill } => generate_rect(*x, *y, *w, *h, *fill),
         ShapeKind::Circle { cx, cy, r, fill } => generate_circle(*cx, *cy, *r, *fill),
-        ShapeKind::Ellipse { cx, cy, rx, ry } => generate_ellipse(*cx, *cy, *rx, *ry),
+        ShapeKind::Ellipse { cx, cy, rx, ry, fill } => generate_ellipse(*cx, *cy, *rx, *ry, *fill),
         ShapeKind::Arc { cx, cy, r, start_deg, end_deg } => generate_arc(*cx, *cy, *r, *start_deg, *end_deg),
         ShapeKind::Bezier { p0, p1, p2, p3 } => generate_bezier(*p0, *p1, *p2, *p3),
-        ShapeKind::Poly { points, close } => generate_poly(points, *close),
+        ShapeKind::Poly { points, close, fill } => generate_poly(points, *close, *fill),
     }
+}
+
+/// Pen pressure goes from 1 to this; 512 is what every draw used before pressure was settable.
+pub const MAX_PRESSURE: u32 = 1024;
+const DEFAULT_PRESSURE: f32 = 512.0;
+/// With `--taper`, the share of a stroke at each end that ramps up or down, and the pressure kept
+/// at the very tip.
+const TAPER_SHARE: f32 = 0.2;
+const TAPER_FLOOR: f32 = 0.08;
+
+/// What a stroke asked for with `--pressure a-b` and/or `--taper`. Values are 0..=1024.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pressure {
+    pub from: Option<f32>,
+    pub to: Option<f32>,
+    pub taper: bool,
+}
+
+/// A pressure given as 0..1 (a share of full) or as 1..1024 (the raw pen value).
+fn parse_pressure_value(text: &str) -> Result<f32, String> {
+    let bad = || format!("'{text}' is not a pressure: use 0..1 or 0..1024, e.g. --pressure 0.2-0.9");
+    let value: f32 = text.trim().parse().map_err(|_| bad())?;
+    if !value.is_finite() || !(0.0..=MAX_PRESSURE as f32).contains(&value) {
+        return Err(bad());
+    }
+    Ok(if value <= 1.0 { value * MAX_PRESSURE as f32 } else { value })
+}
+
+fn parse_pressure_range(text: &str) -> Result<(f32, Option<f32>), String> {
+    match text.split_once('-') {
+        Some((a, b)) => Ok((parse_pressure_value(a)?, Some(parse_pressure_value(b)?))),
+        None => Ok((parse_pressure_value(text)?, None)),
+    }
+}
+
+/// Drop `--pressure <a-b>` and `--taper` words, which shapes ignore.
+fn without_pressure_tokens(tokens: Vec<&str>) -> Vec<&str> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut skip = false;
+    for token in tokens {
+        if skip {
+            skip = false;
+        } else if token == "--pressure" {
+            skip = true;
+        } else if token != "--taper" {
+            out.push(token);
+        }
+    }
+    out
+}
+
+/// Take `--pressure a-b` and `--taper` out of one stroke of a draw script. Returns the rest of the
+/// stroke and what was asked, if anything.
+pub fn split_pressure(stroke: &str) -> Result<(String, Option<Pressure>), String> {
+    let mut rest = Vec::new();
+    let mut asked = Pressure { from: None, to: None, taper: false };
+    let mut any = false;
+    let mut words = stroke.split_whitespace();
+    while let Some(word) = words.next() {
+        match word {
+            "--taper" => {
+                asked.taper = true;
+                any = true;
+            }
+            "--pressure" => {
+                let value = words.next().ok_or("--pressure takes a value like 0.2-0.9")?;
+                let (from, to) = parse_pressure_range(value)?;
+                (asked.from, asked.to) = (Some(from), Some(to.unwrap_or(from)));
+                any = true;
+            }
+            _ => rest.push(word),
+        }
+    }
+    Ok((rest.join(" "), any.then_some(asked)))
+}
+
+/// Pen pressure at every point of `path`, by how far along the stroke the point is.
+/// `--pressure a-b` ramps from `a` to `b`; `--taper` fades in over the first fifth of the stroke
+/// and out over the last fifth. Taper alone peaks at the usual 512.
+pub fn pressure_profile(path: &[(f32, f32)], spec: &Pressure) -> Vec<u32> {
+    let mut along = vec![0.0_f32; path.len()];
+    for i in 1..path.len() {
+        along[i] = along[i - 1] + (path[i].0 - path[i - 1].0).hypot(path[i].1 - path[i - 1].1);
+    }
+    let total = along.last().copied().unwrap_or(0.0);
+    let from = spec.from.unwrap_or(DEFAULT_PRESSURE);
+    let to = spec.to.unwrap_or(from);
+    along
+        .iter()
+        .map(|&d| {
+            let t = if total > 0.0 { (d / total).clamp(0.0, 1.0) } else { 0.0 };
+            let base = from + (to - from) * t;
+            let envelope = if spec.taper {
+                let edge = (t / TAPER_SHARE).min((1.0 - t) / TAPER_SHARE).clamp(0.0, 1.0);
+                TAPER_FLOOR + (1.0 - TAPER_FLOOR) * edge
+            } else {
+                1.0
+            };
+            (base * envelope).round().clamp(1.0, MAX_PRESSURE as f32) as u32
+        })
+        .collect()
+}
+
+/// Pressure per point for each non-empty stroke; `None` for a stroke that asked for none.
+pub type PressurePlan = Vec<Option<Vec<u32>>>;
+
+thread_local! {
+    static PRESSURE_PLAN: std::cell::RefCell<Option<(Instant, PressurePlan)>> = const { std::cell::RefCell::new(None) };
+}
+/// How long a plan waits for the pen that will use it.
+const PLAN_LIFETIME: Duration = Duration::from_secs(30);
+
+/// Remember the pressure of this draw for the pen the same thread creates next. Empty strokes are
+/// skipped, as the pen skips them. Nothing is kept when no stroke asked for pressure.
+pub fn set_pressure_plan(strokes: &[Vec<(f32, f32)>], specs: &[Option<Pressure>]) {
+    let plan: PressurePlan = strokes
+        .iter()
+        .zip(specs)
+        .filter(|(path, _)| !path.is_empty())
+        .map(|(path, spec)| spec.as_ref().map(|s| pressure_profile(path, s)))
+        .collect();
+    let keep = plan.iter().any(Option::is_some).then(|| (Instant::now(), plan));
+    PRESSURE_PLAN.with(|p| *p.borrow_mut() = keep);
+}
+
+/// Take the plan `set_pressure_plan` left, if it is still fresh. Used by the pen routes only.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn take_pressure_plan() -> PressurePlan {
+    PRESSURE_PLAN.with(|p| match p.borrow_mut().take() {
+        Some((at, plan)) if at.elapsed() < PLAN_LIFETIME => plan,
+        _ => Vec::new(),
+    })
 }
 
 pub const MAX_SCROLL_NOTCHES: i32 = 200;
@@ -1202,6 +1460,152 @@ mod tests {
         assert_eq!(strokes_closed.len(), 1);
         assert_eq!(*strokes_closed[0].first().unwrap(), (10.0, 10.0));
         assert_eq!(*strokes_closed[0].last().unwrap(), (10.0, 10.0));
+    }
+
+    #[test]
+    fn pressure_is_parsed_and_removed_from_the_stroke() {
+        let (rest, p) = split_pressure("line 0,0 10,10 --pressure 0.25-1 --taper").unwrap();
+        assert_eq!(rest, "line 0,0 10,10");
+        assert_eq!(p, Some(Pressure { from: Some(256.0), to: Some(1024.0), taper: true }));
+        let (_, raw) = split_pressure("1,1 2,2 --pressure 300").unwrap();
+        assert_eq!(raw, Some(Pressure { from: Some(300.0), to: Some(300.0), taper: false }));
+        assert_eq!(split_pressure("rect 1,1 5,5 --fill").unwrap().1, None);
+        assert!(split_pressure("line a b --pressure").is_err());
+        assert!(split_pressure("line a b --pressure 2000").is_err());
+        assert!(split_pressure("line a b --pressure x-1").is_err());
+        // Shapes ignore the words if they reach parse_shape (the CDP route).
+        assert!(parse_shape("rect 1,1 5,5 --pressure 0.2-0.9 --taper --fill").unwrap().is_some());
+    }
+
+    #[test]
+    fn pressure_ramps_along_the_stroke() {
+        let path: Vec<(f32, f32)> = (0..=10).map(|i| (i as f32 * 10.0, 0.0)).collect();
+        let ramp = pressure_profile(&path, &Pressure { from: Some(100.0), to: Some(900.0), taper: false });
+        assert_eq!((ramp[0], ramp[5], ramp[10]), (100, 500, 900));
+        assert!(ramp.windows(2).all(|w| w[0] <= w[1]));
+        let flat = pressure_profile(&path, &Pressure { from: None, to: None, taper: false });
+        assert!(flat.iter().all(|&p| p == 512));
+    }
+
+    #[test]
+    fn taper_fades_both_ends_and_peaks_in_the_middle() {
+        let path: Vec<(f32, f32)> = (0..=100).map(|i| (i as f32, 0.0)).collect();
+        let curve = pressure_profile(&path, &Pressure { from: None, to: None, taper: true });
+        assert!(curve[0] < 60 && curve[100] < 60 && curve[0] >= 1);
+        assert_eq!(curve[50], 512);
+        assert!(curve[10] > curve[0] && curve[10] < curve[50]);
+        assert!(curve[90] > curve[100] && curve[90] < curve[50]);
+        assert_eq!(curve[20], curve[80]);
+        // A one-point stroke has no length: it stays inside the valid range.
+        let dot = pressure_profile(&[(5.0, 5.0)], &Pressure { from: None, to: Some(2000.0), taper: true });
+        assert!(dot[0] >= 1 && dot[0] <= MAX_PRESSURE);
+    }
+
+    #[test]
+    fn pressure_plan_is_taken_once_and_skips_empty_strokes() {
+        let strokes = vec![vec![(0.0, 0.0), (10.0, 0.0)], vec![], vec![(0.0, 0.0), (5.0, 0.0)]];
+        let want = Pressure { from: Some(100.0), to: Some(200.0), taper: false };
+        set_pressure_plan(&strokes, &[None, Some(want), Some(want)]);
+        let plan = take_pressure_plan();
+        assert_eq!(plan.len(), 2);
+        assert!(plan[0].is_none());
+        assert_eq!(plan[1].as_ref().unwrap().len(), 2);
+        assert!(take_pressure_plan().is_empty());
+        set_pressure_plan(&strokes, &[None, None, None]);
+        assert!(take_pressure_plan().is_empty());
+    }
+
+    fn area_covered(strokes: &[Vec<Point>], points: &[Point]) -> (usize, usize) {
+        // Count sample cells inside the polygon that have a fill point within 3 px.
+        let fill: Vec<Point> = strokes.iter().skip(1).flatten().copied().collect();
+        let (mut inside, mut hit) = (0, 0);
+        for gy in 0..60 {
+            for gx in 0..60 {
+                let (x, y) = (gx as f32 * 2.0 + 1.0, gy as f32 * 2.0 + 1.0);
+                if inside_even_odd(points, x, y) {
+                    inside += 1;
+                    if fill.iter().any(|p| (p.0 - x).abs() <= 3.0 && (p.1 - y).abs() <= 3.0) {
+                        hit += 1;
+                    }
+                }
+            }
+        }
+        (inside, hit)
+    }
+
+    #[test]
+    fn filled_ellipse_stays_inside_and_covers_it() {
+        let shape = parse_shape("ellipse 60,40 50,30 --fill").unwrap().unwrap();
+        assert_eq!(shape, ShapeKind::Ellipse { cx: 60.0, cy: 40.0, rx: 50.0, ry: 30.0, fill: true });
+        let strokes = generate_shape(&shape);
+        assert!(strokes.len() >= 2);
+        for p in strokes.iter().skip(1).flatten() {
+            let eq = ((p.0 - 60.0) / 50.0).powi(2) + ((p.1 - 40.0) / 30.0).powi(2);
+            assert!(eq <= 1.01, "fill point outside ellipse: {p:?}");
+        }
+        // The rows reach both the top and the bottom of the ellipse.
+        let ys: Vec<f32> = strokes.iter().skip(1).flatten().map(|p| p.1).collect();
+        assert!(ys.iter().cloned().fold(f32::MAX, f32::min) <= 10.0 + 4.0);
+        assert!(ys.iter().cloned().fold(f32::MIN, f32::max) >= 70.0 - 4.0);
+        let outline = generate_shape(&parse_shape("ellipse 60,40 50,30").unwrap().unwrap());
+        assert_eq!(outline.len(), 1);
+        assert_eq!(outline[0], strokes[0]);
+        // The --fill flag outside the script applies too.
+        let flagged = parse_shape("ellipse 60,40 50,30").unwrap().unwrap().with_flags(true, false);
+        assert_eq!(generate_shape(&flagged), strokes);
+    }
+
+    #[test]
+    fn filled_convex_polygon_is_one_back_and_forth_stroke() {
+        let tri = [(10.0, 10.0), (100.0, 20.0), (50.0, 100.0)];
+        let shape = parse_shape("poly 10,10 100,20 50,100 --fill").unwrap().unwrap();
+        let strokes = generate_shape(&shape);
+        assert_eq!(strokes.len(), 2, "outline plus one fill stroke");
+        assert_eq!(strokes[0].first(), strokes[0].last(), "fill closes the outline");
+        let ys: Vec<f32> = strokes[1].iter().map(|p| p.1).collect();
+        assert!(ys.iter().cloned().fold(f32::MIN, f32::max) >= 100.0 - 4.5, "fill reaches the bottom vertex");
+        let (inside, hit) = area_covered(&strokes, &tri);
+        assert!(inside > 500 && hit * 100 >= inside * 97, "{hit}/{inside}");
+        for p in &strokes[1] {
+            assert!(inside_or_on_edge(&tri, p.0, p.1), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn filled_concave_polygon_never_paints_across_the_notch() {
+        // A "U": the notch x 40..60, y 0..60 is outside.
+        let u = [(0.0, 0.0), (40.0, 0.0), (40.0, 60.0), (60.0, 60.0), (60.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)];
+        let strokes = generate_poly(&u, true, true);
+        assert!(strokes.len() > 2, "the arms need their own strokes");
+        for stroke in strokes.iter().skip(1) {
+            for p in stroke {
+                let in_notch = p.0 > 40.5 && p.0 < 59.5 && p.1 > 1.0 && p.1 < 59.0;
+                assert!(!in_notch, "painted the notch at {p:?}");
+            }
+        }
+        let (inside, hit) = area_covered(&strokes, &u);
+        assert!(hit * 100 >= inside * 95, "{hit}/{inside}");
+    }
+
+    #[test]
+    fn a_tall_fill_reaches_its_bottom_row() {
+        let strokes = generate_shape(&parse_shape("ellipse 500,500 250,200 --fill").unwrap().unwrap());
+        let fill_points: usize = strokes.iter().skip(1).map(Vec::len).sum();
+        assert!(fill_points < MAX_STROKE_POINTS * 2);
+        let bottom = strokes.iter().skip(1).flatten().map(|p| p.1).fold(f32::MIN, f32::max);
+        assert!(bottom > 695.0, "reached y {bottom}");
+    }
+
+    #[test]
+    fn open_shapes_and_unfilled_polys_are_unchanged() {
+        let open = generate_shape(&parse_shape("poly 10,10 50,10 50,50").unwrap().unwrap().with_flags(false, false));
+        assert_eq!(open.len(), 1);
+        assert_eq!(*open[0].last().unwrap(), (50.0, 50.0));
+        // Arcs have nothing to fill.
+        let arc = parse_shape("arc 100,100 50 0 90").unwrap().unwrap();
+        assert_eq!(generate_shape(&arc.clone().with_flags(true, false)), generate_shape(&arc));
+        // Fewer than three points cannot enclose anything.
+        assert_eq!(generate_shape(&parse_shape("poly 1,1 9,9 --fill").unwrap().unwrap()).len(), 1);
     }
 
     #[test]
