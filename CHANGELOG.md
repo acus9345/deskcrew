@@ -6,6 +6,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.38] - 2026-12-15
+
 - **Fixed (Windows):** after `shot e12` of a single control, x,y clicks on the window still mean the pixels of the window's own shot, and a plain `shot` of the window no longer says it is unchanged without restoring them. A control's picture is saved under its own name (`-w3-e12.png`) and its pixels are not for x,y clicks: use the control ref (`click e12`, `draw e12`).
 - **Fixed (Windows):** `do` no longer repeats the same unchanged controls on big windows after a long list of changes. It now reports against what it last showed, and a plain `see` after a cut-off reply lists the whole window.
 - **New (Windows):** `do --brief` replies only `ok` (or the step count) and any error, without waiting for the window to settle, listing changed controls or checking the picture. It is faster on big windows.
