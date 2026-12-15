@@ -49,7 +49,7 @@ pub struct Pen {
     observed: Cell<Option<POINT>>,
     last_sent: Cell<Option<Instant>>,
     /// Pressure per point for each stroke of a `draw` that asked for it (`--pressure`, `--taper`).
-    plan: RefCell<Vec<Option<Vec<u32>>>>,
+    plan: RefCell<motion::PressurePlan>,
     next_stroke: Cell<usize>,
     stroke_pressure: RefCell<Option<Vec<u32>>>,
 }
@@ -112,12 +112,12 @@ impl Pen {
         })
     }
 
-    /// Pick the pressure curve for the stroke that is about to touch down. A curve whose length
-    /// does not match the path is ignored, so a stale plan can never bend another stroke.
-    fn begin_stroke(&self, points: usize) {
+    /// Pick the pressure curve for the stroke that is about to touch down. A curve planned for another
+    /// path is ignored, so a stale plan can never bend another stroke.
+    fn begin_stroke(&self, path: &[(f32, f32)]) {
         let index = self.next_stroke.get();
         self.next_stroke.set(index + 1);
-        let curve = self.plan.borrow().get(index).cloned().flatten().filter(|c| c.len() == points);
+        let curve = self.plan.borrow().get(index).cloned().flatten().filter(|(planned, _)| motion::same_path_shifted(planned, path)).map(|(_, levels)| levels);
         *self.stroke_pressure.borrow_mut() = curve;
     }
 
@@ -223,7 +223,7 @@ impl Pen {
     /// sending this pen to the window it pressed until it lifts.
     pub fn put_down(&self, path: &[(f32, f32)], button: Button) -> Result<(), String> {
         let Some(first) = path.first() else { return Ok(()) };
-        self.begin_stroke(path.len());
+        self.begin_stroke(path);
         crate::real::wait_for_quiet();
         if self.sent.get().is_none() {
             self.pointer.set(pointer());
@@ -273,7 +273,7 @@ impl Pen {
         after_down: impl FnOnce(),
     ) -> Result<(), String> {
         let Some(first) = path.first() else { return Ok(()) };
-        self.begin_stroke(path.len());
+        self.begin_stroke(path);
         if self.sent.get().is_none() {
             self.pointer.set(pointer());
         }
