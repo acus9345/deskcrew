@@ -855,6 +855,26 @@ fn inside_or_on_edge(points: &[Point], x: f32, y: f32) -> bool {
         })
 }
 
+/// Which side of the line `a`-`b` the point `p` is on, as a distance in pixels (0 within half a pixel).
+fn side(a: Point, b: Point, p: Point) -> f32 {
+    let len = (b.0 - a.0).hypot(b.1 - a.1);
+    if len == 0.0 {
+        return 0.0;
+    }
+    let d = ((b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)) / len;
+    if d.abs() <= 0.5 { 0.0 } else { d }
+}
+
+/// Does the segment `a`-`b` cross an edge of the polygon (not merely touch it or run along it)?
+fn crosses_an_edge(points: &[Point], a: Point, b: Point) -> bool {
+    (0..points.len()).any(|i| {
+        let (c, d) = (points[i], points[(i + 1) % points.len()]);
+        let (s1, s2) = (side(a, b, c), side(a, b, d));
+        let (s3, s4) = (side(c, d, a), side(c, d, b));
+        s1 * s2 < 0.0 && s3 * s4 < 0.0
+    })
+}
+
 /// Horizontal spans `(x_from, x_to, y)` that lie inside the polygon on the scanline `y`, by the
 /// even-odd rule.
 fn poly_spans(points: &[Point], y: f32) -> Vec<(f32, f32, f32)> {
@@ -923,7 +943,7 @@ fn generate_poly(points: &[Point], close: bool, fill: bool) -> Vec<Vec<Point>> {
         // A jump to the next span stays in the stroke only if it runs inside the shape (or along
         // its edge), or it would paint across a notch.
         let connects = |a: Point, b: Point| {
-            [0.2_f32, 0.4, 0.6, 0.8].iter().all(|t| inside_or_on_edge(points, a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+            inside_or_on_edge(points, (a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0) && !crosses_an_edge(points, a, b)
         };
         strokes.extend(join_spans(spans, connects));
     }
@@ -1069,14 +1089,23 @@ pub fn pressure_profile(path: &[(f32, f32)], spec: &Pressure) -> Vec<u32> {
         .collect()
 }
 
-/// Pressure per point for each non-empty stroke; `None` for a stroke that asked for none.
-pub type PressurePlan = Vec<Option<Vec<u32>>>;
+/// The path of one stroke and the pressure at each of its points. The pen uses the curve only for
+/// a stroke whose path is exactly this one, so it cannot bend any other stroke.
+pub type PressureCurve = (Vec<(f32, f32)>, Vec<u32>);
+/// One entry per non-empty stroke; `None` for a stroke that asked for no pressure.
+pub type PressurePlan = Vec<Option<PressureCurve>>;
 
 thread_local! {
-    static PRESSURE_PLAN: std::cell::RefCell<Option<(Instant, PressurePlan)>> = const { std::cell::RefCell::new(None) };
+    static PRESSURE_PLAN: std::cell::RefCell<PressurePlan> = const { std::cell::RefCell::new(Vec::new()) };
 }
-/// How long a plan waits for the pen that will use it.
-const PLAN_LIFETIME: Duration = Duration::from_secs(30);
+
+/// True if `b` is `a` moved by one fixed offset (the ghost pen shifts a stroke onto the screen).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn same_path_shifted(a: &[(f32, f32)], b: &[(f32, f32)]) -> bool {
+    let (Some(a0), Some(b0)) = (a.first(), b.first()) else { return a.len() == b.len() };
+    let (dx, dy) = (b0.0 - a0.0, b0.1 - a0.1);
+    a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (q.0 - p.0 - dx).abs() < 0.01 && (q.1 - p.1 - dy).abs() < 0.01)
+}
 
 /// Remember the pressure of this draw for the pen the same thread creates next. Empty strokes are
 /// skipped, as the pen skips them. Nothing is kept when no stroke asked for pressure.
@@ -1085,19 +1114,26 @@ pub fn set_pressure_plan(strokes: &[Vec<(f32, f32)>], specs: &[Option<Pressure>]
         .iter()
         .zip(specs)
         .filter(|(path, _)| !path.is_empty())
-        .map(|(path, spec)| spec.as_ref().map(|s| pressure_profile(path, s)))
+        .map(|(path, spec)| spec.as_ref().map(|s| (path.clone(), pressure_profile(path, s))))
         .collect();
-    let keep = plan.iter().any(Option::is_some).then(|| (Instant::now(), plan));
+    let keep = if plan.iter().any(Option::is_some) { plan } else { Vec::new() };
     PRESSURE_PLAN.with(|p| *p.borrow_mut() = keep);
 }
 
-/// Take the plan `set_pressure_plan` left, if it is still fresh. Used by the pen routes only.
+/// Take the plan `set_pressure_plan` left. Used by the pen routes only.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn take_pressure_plan() -> PressurePlan {
-    PRESSURE_PLAN.with(|p| match p.borrow_mut().take() {
-        Some((at, plan)) if at.elapsed() < PLAN_LIFETIME => plan,
-        _ => Vec::new(),
-    })
+    PRESSURE_PLAN.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
+
+/// Clears any plan left over when it goes out of scope, so a draw that never reached the pen
+/// (mouse or posted-message routes, or an error) cannot hand its pressure to a later stroke.
+pub struct PlanGuard;
+
+impl Drop for PlanGuard {
+    fn drop(&mut self) {
+        PRESSURE_PLAN.with(|p| p.borrow_mut().clear());
+    }
 }
 
 pub const MAX_SCROLL_NOTCHES: i32 = 200;
@@ -1509,10 +1545,31 @@ mod tests {
         let plan = take_pressure_plan();
         assert_eq!(plan.len(), 2);
         assert!(plan[0].is_none());
-        assert_eq!(plan[1].as_ref().unwrap().len(), 2);
+        assert_eq!(plan[1].as_ref().unwrap().1.len(), 2);
+        assert_eq!(plan[1].as_ref().unwrap().0, strokes[2]);
         assert!(take_pressure_plan().is_empty());
         set_pressure_plan(&strokes, &[None, None, None]);
         assert!(take_pressure_plan().is_empty());
+    }
+
+    #[test]
+    fn a_curve_follows_its_own_path_even_shifted_but_not_another() {
+        let a = vec![(0.0, 0.0), (10.0, 5.0), (20.0, 5.0)];
+        let shifted: Vec<_> = a.iter().map(|p| (p.0 + 7.0, p.1 - 3.0)).collect();
+        assert!(same_path_shifted(&a, &a) && same_path_shifted(&a, &shifted));
+        assert!(!same_path_shifted(&a, &[(0.0, 0.0), (10.0, 5.0), (20.0, 6.0)]));
+        assert!(!same_path_shifted(&a, &a[..2]));
+    }
+
+    #[test]
+    fn a_guard_clears_a_plan_no_pen_took() {
+        let strokes = vec![vec![(0.0, 0.0), (10.0, 0.0)]];
+        let want = Pressure { from: Some(100.0), to: Some(200.0), taper: false };
+        {
+            let _guard = PlanGuard;
+            set_pressure_plan(&strokes, &[Some(want)]);
+        }
+        assert!(take_pressure_plan().is_empty(), "a later pen must start from the default");
     }
 
     fn area_covered(strokes: &[Vec<Point>], points: &[Point]) -> (usize, usize) {
@@ -1594,6 +1651,20 @@ mod tests {
         assert!(fill_points < MAX_STROKE_POINTS * 2);
         let bottom = strokes.iter().skip(1).flatten().map(|p| p.1).fold(f32::MIN, f32::max);
         assert!(bottom > 695.0, "reached y {bottom}");
+    }
+
+    #[test]
+    fn a_narrow_notch_is_never_painted_across() {
+        // A 6 px slot, 2 px of it wider than a quarter-sample would see on a 100 px jump.
+        let slot = [(0.0, 0.0), (47.0, 0.0), (47.0, 80.0), (53.0, 80.0), (53.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)];
+        assert!(crosses_an_edge(&slot, (20.0, 40.0), (80.0, 40.0)));
+        assert!(!crosses_an_edge(&slot, (20.0, 90.0), (80.0, 90.0)));
+        let strokes = generate_poly(&slot, true, true);
+        for p in strokes.iter().skip(1).flatten() {
+            assert!(!(p.0 > 47.5 && p.0 < 52.5 && p.1 > 1.0 && p.1 < 79.0), "painted the slot at {p:?}");
+        }
+        let (inside, hit) = area_covered(&strokes, &slot);
+        assert!(hit * 100 >= inside * 95, "{hit}/{inside}");
     }
 
     #[test]

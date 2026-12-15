@@ -2917,6 +2917,7 @@ impl Service {
     }
 
     fn draw(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, words: &[String]) -> Reply {
+        let _plan = motion::PlanGuard;
         if !flags.real && !flags.mouse && is_minimized_ghost_pen_target(tracked.hwnd) {
             let (button, modifiers) = (flags.mouse_button(), flags.modifiers()?);
             if self.quiet.load(Ordering::Relaxed) {
@@ -2945,6 +2946,7 @@ impl Service {
     /// Several agents drawing in one browser or Electron window. An app has one pointer, so strokes
     /// are cut into pieces short enough that turns between agents look like drawing at once.
     fn draw_together(&self, who: &str, flags: &Flags, words: &[String]) -> Reply {
+        let _plan = motion::PlanGuard;
         if self.stop.load(Ordering::Relaxed) {
             return Err(STOPPED.into());
         }
