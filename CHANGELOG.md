@@ -6,15 +6,15 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- **Fixed (Windows):** after `shot e12` of a single control, x,y clicks on the window still work and a plain `shot` of the window no longer says it is unchanged without restoring them. A picture of a control no longer changes what x,y mean in the window's own shot.
+- **Fixed (Windows):** after `shot e12` of a single control, x,y clicks on the window still mean the pixels of the window's own shot, and a plain `shot` of the window no longer says it is unchanged without restoring them. A control's picture is saved under its own name (`-w3-e12.png`) and its pixels are not for x,y clicks: use the control ref (`click e12`, `draw e12`).
 - **Fixed (Windows):** `do` no longer repeats the same unchanged controls on big windows after a long list of changes. It now reports against what it last showed, and a plain `see` after a cut-off reply lists the whole window.
 - **New (Windows):** `do --brief` replies only `ok` (or the step count) and any error, without waiting for the window to settle, listing changed controls or checking the picture. It is faster on big windows.
 - **Fixed (Windows):** `do` steps like `click Filter Blur` now click each name in turn, as `click Filter Blur` does on its own.
 - **Fixed (Windows):** `shot` of a window now includes its open popup menus and floating panels, even where they stick out past the window.
-- **Fixed (Windows):** `shot w3 --region x,y,w,h` cuts that part out of the window's picture (x,y are the pixels of a plain shot of the window) instead of copying the screen. Each region is saved under its own name, so it no longer replaces the last picture.
+- **Changed (Windows):** `shot w3 --region x,y,w,h` (or `-w X --region`) now cuts that part out of the window's picture, in the pixels of a plain shot of the window, instead of copying the screen as before; without a window `--region` still takes screen pixels. Each region is saved under its own name, so it no longer replaces the last picture.
 - **Fixed (Windows):** a `do` step that closes its own window, such as `key escape` on a dialog, replies `window closed` instead of `Windows refused: 0x80010105`.
 - **Fixed (Windows):** a deskcrew service started on a different Windows window station no longer takes the pipe of the one on screen, even if its desktop is also called `Default`. The usual name is unchanged, so running copies keep working.
-- **Pen pressure in `draw`:** add `--pressure 0.2-0.9` (a ramp from start to end of a stroke, 0..1 or 0..1024) and/or `--taper` (fade in and out at the ends) to a stroke inside the quoted script, e.g. `draw "line 10,10 200,80 --pressure 0.2-0.9 --taper"`, for apps deskcrew draws in with the pen (WinUI apps such as covered or minimized Paint). Apps drawn in with mouse messages, which includes Krita today, ignore it. Without them nothing changes.
+- **Pen pressure in `draw`:** add `--pressure 0.2-0.9` (a ramp from start to end of a stroke, 0..1 or 0..1024) and/or `--taper` (fade in and out at the ends) to a stroke inside the quoted script, e.g. `draw "line 10,10 200,80 --pressure 0.2-0.9 --taper"`. It sends pen pressure on the pen routes; whether the stroke width changes depends on the app's brush. Apps drawn in with mouse messages, including Krita, ignore it. Without them nothing changes.
 - **`--fill` for ellipse and polygon:** `draw` now fills `ellipse` and `poly` shapes (even-odd rule) as it already did for `rect` and `circle`. Arcs and Beziers are open lines and stay unfilled.
 - **Docs:** typing into Qt line edits that need Enter (such as Krita's hex colour box) can show the text without the app applying it; the help and skill now suggest setting spinners and sliders instead.
 

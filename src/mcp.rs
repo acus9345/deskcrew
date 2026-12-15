@@ -37,7 +37,7 @@ fn tools() -> Value {
                     "steps": { "type": "string" },
                     "window": { "type": "string", "description": "Window title, app, w-ref, or CDP tab (`cdp`, `t1`, `cdp:<q>`)" },
                     "dry": { "type": "boolean", "description": "Preview without running" },
-                    "brief": { "type": "boolean", "description": "Reply only ok/step count or errors: no wait for the window to settle, no list of changed controls, no picture check. Faster on big windows" }
+                    "brief": { "type": "boolean", "description": "Reply only ok/step count or errors: no wait for the window to settle, no list of changed controls, no picture check. Faster on big windows. Windows only: ignored on Linux and macOS" }
                 },
                 "required": ["steps", "window"]
             }

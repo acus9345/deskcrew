@@ -598,6 +598,8 @@ const LEAST_CHANGE: u32 = 4;
 const CARET_WATCH: Duration = Duration::from_millis(15);
 /// The longest a caret waits for a typed letter to land in its box.
 const CARET_SETTLE: Duration = Duration::from_millis(30);
+/// How far from the window a popup may be and still belong to its picture, in screen pixels.
+const POPUP_MARGIN: i32 = 100;
 const MARKED: [&str; 11] = ["button", "edit", "menuitem", "checkbox", "radio", "combobox", "tab", "item", "link", "slider", "spinner"];
 
 #[derive(Default)]
@@ -606,24 +608,54 @@ struct Step {
     words: Vec<String>,
 }
 
-/// Where x,y lie after a picture of one control: where the window's own last shot put them, when
-/// there is one, so a shot of a control never changes what a click at x,y on the window means.
-fn window_frames_after_control(kept: Option<Frames>, control: Frames) -> Frames {
-    kept.unwrap_or(control)
+/// What a failed read after the steps means. Only the window itself being gone is window closed;
+/// a call that died while the window is still there is another window of the app closing.
+fn read_failure_note(gone: bool, error: &str) -> String {
+    if gone {
+        "window closed".into()
+    } else if uia::is_server_gone(error) {
+        "a window of the app closed while it was read: run see".into()
+    } else {
+        error.to_string()
+    }
+}
+
+/// Keep what a plain shot of the window left: its fingerprint, picture and where x,y lie. A picture
+/// of one control is saved under its own name and leaves all of that alone, so x,y and `unchanged`
+/// keep following the window's own shot.
+fn record_shot(shots: &mut HashMap<Hwnd, LastShot>, hwnd: Hwnd, control: bool, hash: u64, frame: Frame, frames: Frames) {
+    if !control {
+        shots.insert(hwnd, LastShot { hash, frame, frames });
+    }
+}
+
+/// Whether a popup lies over or beside the window (within margin pixels), as menus and drop-downs do.
+/// A dialog or panel on another monitor is not part of the window's picture.
+fn near_window(popup: (i32, i32, i32, i32), window: (i32, i32, i32, i32), margin: i32) -> bool {
+    let [px, py, pw, ph] = [popup.0, popup.1, popup.2, popup.3].map(i64::from);
+    let [wx, wy, ww, wh] = [window.0, window.1, window.2, window.3].map(i64::from);
+    let m = margin as i64;
+    pw > 0 && ph > 0 && px < wx + ww + m && px + pw > wx - m && py < wy + wh + m && py + ph > wy - m
 }
 
 /// Pictures of the popups and dialogs of a window that are showing, with where each one's top
 /// left lies against the window's picture, in its pixels.
-fn popup_parts(surfaces: &[Hwnd], (left, top): (i32, i32), units: f32) -> Vec<(Frame, i32, i32)> {
+fn popup_parts(surfaces: &[Hwnd], window: (i32, i32, i32, i32), units: f32) -> Vec<(Frame, i32, i32)> {
+    let (left, top) = (window.0, window.1);
     let units = if units.is_finite() && units > 0.0 { units } else { 1.0 };
     let offset = |value: i32| (value as f32 / units).round() as i32;
     surfaces
         .iter()
         .filter(|&&surface| win::exists(surface) && win::visible(surface) && !win::minimized(surface))
         .filter_map(|&surface| {
-            let (frame, _) = shot::window(surface).ok().filter(|(frame, _)| !frame.is_blank())?;
-            let (x, y, ..) = win::rect(surface);
-            Some((frame, offset(x - left), offset(y - top)))
+            let at = win::rect(surface);
+            if !near_window(at, window, POPUP_MARGIN) {
+                return None;
+            }
+            let (frame, popup_units) = shot::window(surface).ok().filter(|(frame, _)| !frame.is_blank())?;
+            // The popup may draw in other units than the window (another monitor's scale).
+            let frame = if popup_units.is_finite() && popup_units > 0.0 && (popup_units - units).abs() > 0.01 { frame.rescaled(popup_units / units) } else { frame };
+            Some((frame, offset(at.0 - left), offset(at.1 - top)))
         })
         .collect()
 }
@@ -3255,7 +3287,7 @@ impl Service {
         match settled {
             _ if flags.brief => {}
             Ok(_) if gone => out.push("window closed".into()),
-            Err(error) if gone || uia::is_server_gone(&error) => out.push("window closed".into()),
+            Err(error) if gone || uia::is_server_gone(&error) => out.push(read_failure_note(gone, &error)),
             Ok(notes) => {
                 let (changes, complete) = lines::change_report(&before, &view.lines);
                 let title = win::title(tracked.hwnd);
@@ -3573,7 +3605,8 @@ impl Service {
         let tracked = self.pick(who, if control.is_some() { flags.window.as_deref() } else { word.map(String::as_str).or(flags.window.as_deref()) })?;
         // A covered browser window is drawn and takes input while an agent works in it.
         let _drawn = win::keep_drawn(tracked.hwnd, true);
-        let (left, top, ..) = win::rect(tracked.hwnd);
+        let window_rect = win::rect(tracked.hwnd);
+        let (left, top, ..) = window_rect;
         let mut note = "";
         let (mut frame, mut units) = shot::window(tracked.hwnd)?;
         // How far the picture grew left of and above the window, in its pixels, to hold popups.
@@ -3582,7 +3615,7 @@ impl Service {
             // The window's own picture leaves out its popup menus and floating panels: they are
             // windows of their own. Those that `see` lists are drawn in where they sit.
             let surfaces = tracked.view.try_lock().map(|view| view.surfaces.clone()).unwrap_or_default();
-            let parts = popup_parts(&surfaces, (left, top), units);
+            let parts = popup_parts(&surfaces, window_rect, units);
             if !parts.is_empty() {
                 let (joined, grown_x, grown_y) = shot::composite(frame, parts);
                 frame = joined;
@@ -3681,26 +3714,18 @@ impl Service {
         if flags.rulers {
             small.rulers();
         }
-        let path = shot::path_for(who, tracked.id);
+        let path = match control {
+            Some(id) => shot::control_path(who, tracked.id, id),
+            None => shot::path_for(who, tracked.id),
+        };
         small.save(&path)?;
         let frames = Frames { x: origin.0 - left, y: origin.1 - top, scale: scale * units };
-        if control.is_none() {
-            state.shots.insert(tracked.hwnd, LastShot { hash, frame, frames });
-        } else {
-            // A picture of one control never replaces where x,y lie in the window's own shot.
-            let kept = state.shots.get(&tracked.hwnd).filter(|last| last.frame.w > 0).map(|last| last.frames);
-            let frames = window_frames_after_control(kept, frames);
-            match state.shots.get_mut(&tracked.hwnd) {
-                Some(last) => last.frames = frames,
-                None => {
-                    state.shots.insert(tracked.hwnd, LastShot { hash: 0, frame: Frame { w: 0, h: 0, pixels: Vec::new() }, frames });
-                }
-            }
-        }
+        record_shot(&mut state.shots, tracked.hwnd, control.is_some(), hash, frame, frames);
         // An agent taking pictures of a window it has never read is pointed to the cheaper way.
         let unread = if control.is_none() && !flags.marks && !state.seen.contains_key(&tracked.hwnd) { READ_FIRST } else { "" };
         let part = if crop.is_some() { " changed part" } else { "" };
-        Ok(format!("{} {}x{} scale {scale:.2}{part}{note}", path.display(), small.w, small.h) + unread)
+        let about = if control.is_some() { " (a picture of one control: x,y still mean the pixels of the window shot; use click eN or draw eN on the control)" } else { "" };
+        Ok(format!("{} {}x{} scale {scale:.2}{part}{note}{about}", path.display(), small.w, small.h) + unread)
     }
 
     fn launch(&self, who: &str, flags: &Flags, words: &[String]) -> Reply {
@@ -4611,13 +4636,47 @@ mod tests {
     }
 
     #[test]
-    fn a_control_shot_keeps_the_window_shot_mapping() {
+    fn a_control_shot_leaves_the_window_shot_alone() {
         let window = Frames { x: 0, y: 0, scale: 1.5 };
-        let control = Frames { x: 300, y: 200, scale: 1.0 };
-        assert_eq!(window_frames_after_control(Some(window), control), window);
-        assert_eq!(window_frames_after_control(None, control), control);
+        let frame = || Frame { w: 2, h: 2, pixels: vec![7; 16] };
+        let mut shots = HashMap::new();
+        record_shot(&mut shots, 5, false, 42, frame(), window);
+        // A control shot, with its own hash and origin, changes nothing about the window's shot.
+        record_shot(&mut shots, 5, true, 99, Frame { w: 1, h: 1, pixels: vec![1; 4] }, Frames { x: 300, y: 200, scale: 1.0 });
+        let last = &shots[&5];
+        assert_eq!((last.hash, last.frames, last.frame.w), (42, window, 2));
+        // So a plain shot of the unchanged window is still `unchanged`.
+        assert!(shots.get(&5).is_some_and(|l| l.hash == 42));
+        // With no window shot yet a control shot records nothing: x,y need a window shot.
+        let mut none = HashMap::new();
+        record_shot(&mut none, 5, true, 99, frame(), window);
+        assert!(none.is_empty());
+        let a = shot::control_path("Claude", 3, 12);
+        assert_ne!(a, shot::path_for("Claude", 3));
+        assert_ne!(a, shot::control_path("Claude", 3, 13));
+        assert!(a.file_name().unwrap().to_string_lossy().ends_with("-w3-e12.png"));
     }
 
+    #[test]
+    fn only_popups_near_the_window_join_its_picture() {
+        let window = (100, 100, 800, 600);
+        assert!(near_window((150, 140, 200, 300), window, 100));
+        assert!(near_window((850, 90, 300, 200), window, 100));
+        assert!(near_window((920, 100, 50, 50), window, 100));
+        assert!(!near_window((3000, 100, 400, 300), window, 100));
+        assert!(!near_window((-2000, 100, 400, 300), window, 100));
+        assert!(!near_window((150, 140, 0, 300), window, 100));
+    }
+
+    #[test]
+    fn closed_is_said_only_when_the_window_is_gone() {
+        let fault = "Windows refused: 0x80010105 The server threw an exception.";
+        assert_eq!(read_failure_note(true, fault), "window closed");
+        assert_eq!(read_failure_note(true, "anything"), "window closed");
+        assert!(read_failure_note(false, fault).contains("run see"));
+        assert!(!read_failure_note(false, fault).contains("window closed"));
+        assert_eq!(read_failure_note(false, "blocked: the window runs as administrator"), "blocked: the window runs as administrator");
+    }
     #[test]
     fn a_truncated_report_still_moves_the_baseline_and_leaves_see_owing_the_list() {
         let mut state = AgentState::default();

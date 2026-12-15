@@ -35,7 +35,7 @@ hover e3|x,y | check|uncheck|toggle|expand|collapse|clear|show e3 | is e3 on|off
 set e3 \"val\" | type [e3] \"text\" [--paste] | key enter [--hold ms] | select e3 \"Item\" | pick-file \"/path\"
 scroll [e3] up|down|left|right [n] | wait \"text\"|ms [--gone] [--ms N] | down shift | up (30s)
 drag a b | draw e3 \"x,y x,y; line|rect|circle|ellipse|arc|bezier|poly\" [--smooth] [--fill] [--close]
-do \"click e1; set e2 hi; key enter\" [--dry] [--risk low|medium|high]  (names work as refs; replies with changes)
+do \"click e1; set e2 hi; key enter\" [--dry] [--risk low|medium|high] [--brief: Windows only, ignored here]  (names work as refs; replies with changes)
 launch app [args] [--front] [--cdp] | focus | close | place x,y,w,h|min|max|restore|left|right|monitor N
 cdp [status|on|off|port|tabs|use|goto|back|forward|reload]   (DOM control; -w cdp|t1|cdp:<q>)
 notifications [close] | apps | screens | cursor | quiet [on|off] | clip [set \"text\"|clear] | status | resume | quit | setup | mcp
@@ -460,6 +460,8 @@ fn parse_tokens(tokens: &[lines::Token]) -> (Flags, Vec<String>) {
             "--changed" => flags.changed = true,
             "--screen" => flags.screen = true,
             "--fast" => flags.fast = true,
+            // Windows only: a brief reply. Accepted so one command line works everywhere.
+            "--brief" => {}
             "--real" => flags.real = true,
             "--front" => flags.front = true,
             "--cdp" => flags.cdp = true,

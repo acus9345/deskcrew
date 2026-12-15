@@ -144,6 +144,25 @@ pub fn screen(x: i32, y: i32, w: i32, h: i32) -> Result<Frame, String> {
 }
 
 impl Frame {
+    /// This picture drawn `factor` times as big, by nearest pixel: a popup drawn in another unit.
+    #[cfg(windows)]
+    pub fn rescaled(&self, factor: f32) -> Frame {
+        let expected = (self.w as usize).checked_mul(self.h as usize).and_then(|n| n.checked_mul(4));
+        if self.w == 0 || self.h == 0 || !factor.is_finite() || factor <= 0.0 || expected.is_none_or(|len| self.pixels.len() < len) {
+            return Frame { w: self.w, h: self.h, pixels: self.pixels.clone() };
+        }
+        let (w, h) = (((self.w as f32 * factor).round() as u32).clamp(1, 8192), ((self.h as f32 * factor).round() as u32).clamp(1, 8192));
+        let mut pixels = Vec::with_capacity(w as usize * h as usize * 4);
+        for y in 0..h {
+            let sy = ((y as u64 * self.h as u64) / h as u64) as usize;
+            for x in 0..w {
+                let sx = ((x as u64 * self.w as u64) / w as u64) as usize;
+                let at = (sy * self.w as usize + sx) * 4;
+                pixels.extend_from_slice(&self.pixels[at..at + 4]);
+            }
+        }
+        Frame { w, h, pixels }
+    }
     /// One colour edge to edge: the app paints itself some way a window copy cannot see.
     pub fn is_blank(&self) -> bool {
         let Some(first) = self.pixels.get(..3) else { return true };
@@ -342,6 +361,11 @@ pub fn path_for(agent: &str, window: u32) -> PathBuf {
 /// Where a picture of one region goes, named by the region so another region, or the whole
 /// window, never replaces it.
 #[cfg(windows)]
+pub fn control_path(agent: &str, window: u32, control: u32) -> PathBuf {
+    home().join("shots").join(format!("{}-w{window}-e{control}.png", slug(agent)))
+}
+
+#[cfg(windows)]
 pub fn region_path(agent: &str, window: u32, (x, y, w, h): (i32, i32, i32, i32)) -> PathBuf {
     home().join("shots").join(format!("{}-w{window}-r{x}_{y}_{w}x{h}.png", slug(agent)))
 }
@@ -352,7 +376,7 @@ fn slug(agent: &str) -> String {
 
 /// How far a window's picture may grow past the window to take in its popups, in pixels.
 #[cfg(windows)]
-const MAX_GROW: i32 = 2048;
+const MAX_GROW: i32 = 600;
 
 /// The window's picture with its popups drawn in. Each part is a picture and where its top left
 /// sits against the window's picture, which may be left of or above it. The picture grows to hold
@@ -522,6 +546,18 @@ mod tests {
         assert_eq!(region_in_frame((900, 0, 10, 10), 1.0, 800, 600), None);
         assert_eq!(region_in_frame((0, 0, 0, 10), 1.0, 800, 600), None);
         assert_eq!(region_in_frame((i32::MAX, 0, i32::MAX, 5), 1.0, 800, 600), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_popup_in_other_units_is_resized_to_the_windows() {
+        let mut small = solid(2, 2, 0);
+        small.pixels[..4].copy_from_slice(&[9, 9, 9, 255]);
+        let big = small.rescaled(2.0);
+        assert_eq!((big.w, big.h), (4, 4));
+        assert_eq!(big.pixels[(4 + 1) * 4], 9);
+        assert_eq!(big.pixels[(2 * 4 + 2) * 4], 0);
+        assert_eq!(small.rescaled(0.0).w, 2);
     }
 
     #[test]
