@@ -6,6 +6,10 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Pen pressure in `draw`:** add `--pressure 0.2-0.9` (a ramp from start to end of a stroke, 0..1 or 0..1024) and/or `--taper` (fade in and out at the ends) to a stroke inside the quoted script, e.g. `draw "line 10,10 200,80 --pressure 0.2-0.9 --taper"`, so brush strokes in Krita and similar apps vary in width. Without them nothing changes. Only the pen routes use it; the mouse and posted-message routes ignore it.
+- **`--fill` for ellipse and polygon:** `draw` now fills `ellipse` and `poly` shapes (even-odd rule) as it already did for `rect` and `circle`. Arcs and Beziers are open lines and stay unfilled.
+- **Docs:** typing into Qt line edits that need Enter (such as Krita's hex colour box) can show the text without the app applying it; the help and skill now suggest setting spinners and sliders instead.
+
 ## [0.1.37] - 2026-12-12
 
 - **Covered, minimized and off-screen apps (Windows):** `draw`, `drag` and `click x,y` now work in WinUI apps that are fully covered, minimized or partly off-screen, without `--real` and without taking your focus. The app is made invisible for the moment the pen goes down, then put back where it was. A partly covered window can blink for a few hundredths of a second at the start of a stroke.

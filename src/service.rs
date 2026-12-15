@@ -93,8 +93,10 @@ shot [win|e3] [-f] [--marks] [--rulers] [--screen [-a]] [--region x,y,w,h] [--ch
 click e3 [e4..]|"Name"|x,y [--right|--double|--triple|--middle|--back|--forward] [--with ctrl+shift] [--hold ms]
 hover e3|x,y | check|uncheck|toggle|expand|collapse|clear|show e3 | is e3 on|off|open|closed|selected|enabled|disabled
 set e3 "val" | type [e3] "text" [--paste] | key enter [--hold ms --real] | select e3 "Item" | pick-file "path"
+  Qt line edits that need Enter (Krita hex box): set may show the text but the app ignores it. Set spinners/sliders (R/G/B) instead; ask before --real Enter.
 scroll [e3] up|down|left|right [n] | wait "text"|ms [--gone] [--ms N] | down shift --real | down left x,y --mouse | up
 drag a b | draw [e3] "x,y x,y; line a b; rect x,y w,h; circle x,y r; ellipse x,y rx,ry; arc x,y r a b; bezier a b c d; poly a b c [--close]" [--smooth] [--fill] [--button right|middle] [--with shift|ctrl|alt]
+  --fill covers rect, circle, ellipse, poly (even-odd; arc/bezier stay lines). Pen pressure per stroke, inside the quotes: "line a b --pressure 0.2-0.9 --taper" (0..1 or 0..1024; --taper fades both ends; pen routes only, mouse/posted routes ignore it)
 do "set Name Ada; select Country Japan; click Submit; click Yes" [--dry] [--risk low|medium|high]  (names work as refs; continues into dialogs; replies with changes)
 launch app [args] [--front] [--cdp] | focus | close | place x,y,w,h|min|max|restore|left|right|monitor N
 cdp [status|on|off|port|tabs|use|goto|back|forward|reload]   (DOM control; -w cdp|t1|cdp:<q>)
@@ -2970,8 +2972,10 @@ impl Service {
         };
 
         let mut strokes = Vec::new();
+        let mut pressures = Vec::new();
         for stroke in script.split(';').filter(|s| !s.trim().is_empty()) {
-            let stroke = stroke.trim();
+            let (stroke, pressure) = motion::split_pressure(stroke.trim())?;
+            let stroke = stroke.as_str();
             if let Some(shape) = motion::parse_shape(stroke)? {
                 let transformed = shape.with_flags(flags.fill, flags.close).transform(offset, scale);
                 strokes.extend(motion::generate_shape(&transformed));
@@ -2989,10 +2993,12 @@ impl Service {
                     strokes.push(real::trace(&points, flags.smooth));
                 }
             }
+            pressures.resize(strokes.len(), pressure);
         }
         if strokes.iter().map(Vec::len).sum::<usize>() == 0 {
             return Err("nothing to draw".into());
         }
+        motion::set_pressure_plan(&strokes, &pressures);
         Ok(strokes)
     }
 

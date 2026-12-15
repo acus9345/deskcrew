@@ -2,7 +2,7 @@
 // apps). Windows moves the person's pointer along with a synthetic pen, so the pen puts it back
 // where it was when it is done, unless the person has moved it since.
 use crate::{motion, real::Button};
-use std::{cell::Cell, mem::zeroed, sync::atomic::AtomicBool, thread, time::{Duration, Instant}};
+use std::{cell::{Cell, RefCell}, mem::zeroed, sync::atomic::AtomicBool, thread, time::{Duration, Instant}};
 use windows_sys::Win32::{
     Foundation::POINT,
     UI::{
@@ -48,6 +48,10 @@ pub struct Pen {
     prev_sent: Cell<Option<POINT>>,
     observed: Cell<Option<POINT>>,
     last_sent: Cell<Option<Instant>>,
+    /// Pressure per point for each stroke of a `draw` that asked for it (`--pressure`, `--taper`).
+    plan: RefCell<Vec<Option<Vec<u32>>>>,
+    next_stroke: Cell<usize>,
+    stroke_pressure: RefCell<Option<Vec<u32>>>,
 }
 
 /// How far a pointer may be from the pen's last spot and still count as left there by the pen.
@@ -102,7 +106,23 @@ impl Pen {
             prev_sent: Cell::new(None),
             observed: Cell::new(None),
             last_sent: Cell::new(None),
+            plan: RefCell::new(motion::take_pressure_plan()),
+            next_stroke: Cell::new(0),
+            stroke_pressure: RefCell::new(None),
         })
+    }
+
+    /// Pick the pressure curve for the stroke that is about to touch down. A curve whose length
+    /// does not match the path is ignored, so a stale plan can never bend another stroke.
+    fn begin_stroke(&self, points: usize) {
+        let index = self.next_stroke.get();
+        self.next_stroke.set(index + 1);
+        let curve = self.plan.borrow().get(index).cloned().flatten().filter(|c| c.len() == points);
+        *self.stroke_pressure.borrow_mut() = curve;
+    }
+
+    fn pressure_at(&self, at: usize) -> u32 {
+        self.stroke_pressure.borrow().as_ref().and_then(|c| c.get(at).copied()).unwrap_or(PRESSURE)
     }
 
     fn wait_packet_gap(&self) {
@@ -159,11 +179,11 @@ impl Pen {
     }
 
     fn press(&self, x: i32, y: i32, button: POINTER_FLAGS) -> bool {
-        self.send(x, y, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | button | POINTER_FLAG_DOWN, PRESSURE)
+        self.send(x, y, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | button | POINTER_FLAG_DOWN, self.pressure_at(0))
     }
 
-    fn slide(&self, x: i32, y: i32, button: POINTER_FLAGS) -> bool {
-        self.send(x, y, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | button | POINTER_FLAG_UPDATE, PRESSURE)
+    fn slide(&self, x: i32, y: i32, button: POINTER_FLAGS, pressure: u32) -> bool {
+        self.send(x, y, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | button | POINTER_FLAG_UPDATE, pressure)
     }
 
     fn lift(&self, x: i32, y: i32) -> bool {
@@ -203,6 +223,7 @@ impl Pen {
     /// sending this pen to the window it pressed until it lifts.
     pub fn put_down(&self, path: &[(f32, f32)], button: Button) -> Result<(), String> {
         let Some(first) = path.first() else { return Ok(()) };
+        self.begin_stroke(path.len());
         crate::real::wait_for_quiet();
         if self.sent.get().is_none() {
             self.pointer.set(pointer());
@@ -223,7 +244,7 @@ impl Pen {
         let mut last = (first.0.round() as i32, first.1.round() as i32);
         let finished = motion::pace_at(path, SPEED, stop, |at, x, y| {
             last = (x, y);
-            self.slide(x, y, pen_button(button));
+            self.slide(x, y, pen_button(button), self.pressure_at(at));
             if at % 3 == 0 {
                 moved(x, y);
             }
@@ -252,6 +273,7 @@ impl Pen {
         after_down: impl FnOnce(),
     ) -> Result<(), String> {
         let Some(first) = path.first() else { return Ok(()) };
+        self.begin_stroke(path.len());
         if self.sent.get().is_none() {
             self.pointer.set(pointer());
         }
