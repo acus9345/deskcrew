@@ -355,16 +355,19 @@ fn restore(saved: &Saved) {
     }
     let frame = saved.frame;
     let order = root_order(x);
+    dbg(format!("restore start frame={:?}", frame_origin(x, frame)));
     if let Some(above) = saved.above.filter(|a| order.contains(a)) {
         restack(x, frame, Some(above), true, &|x| is_below(&root_order(x), frame, above));
     } else if let Some(below) = saved.below.filter(|b| order.contains(b)) {
         restack(x, frame, Some(below), false, &|x| is_below(&root_order(x), below, frame));
     }
+    dbg(format!("restore after restack frame={:?}", frame_origin(x, frame)));
     if saved.iconic {
         let _ = x.message(saved.client, "WM_CHANGE_STATE", [3, 0, 0, 0, 0]);
         wait_for(MAP_WAIT, || !viewable(x, saved.client));
         set_user_time(x, saved.client, saved.user_time);
     }
+    dbg(format!("restore: before shapes frame={:?}", frame_origin(x, frame)));
     restore_shape(x, frame, SK::BOUNDING, &saved.bounding);
     restore_shape(x, frame, SK::INPUT, &saved.input);
     if saved.locked {
@@ -481,9 +484,11 @@ impl Ghost {
             x.conn.map_window(client).map_err(|e| e.to_string())?;
             let _ = x.conn.flush();
         }
+        dbg(format!("after deiconify request: viewable={} frame={:?}", viewable(x, client), frame_origin(x, frame)));
         if !wait_for(MAP_WAIT, || viewable(x, client)) {
             return Err("the window manager would not show the minimized window".into());
         }
+        dbg(format!("viewable; frame={:?} client_geom={:?}", frame_origin(x, frame), x.conn.get_geometry(client).ok().and_then(|c| c.reply().ok()).map(|g| (g.x, g.y))));
         if let Some(active) = active {
             let active_frame = wm_frame(x, active);
             if active_frame != frame {
