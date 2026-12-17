@@ -93,7 +93,6 @@ shot [win|e3] [-f] [--marks] [--rulers] [--screen [-a]] [--region x,y,w,h] [--ch
 click e3 [e4..]|"Name"|x,y [--right|--double|--triple|--middle|--back|--forward] [--with ctrl+shift] [--hold ms]
 hover e3|x,y | check|uncheck|toggle|expand|collapse|clear|show e3 | is e3 on|off|open|closed|selected|enabled|disabled
 set e3 "val" | type [e3] "text" [--paste] | key enter [--hold ms --real] | select e3 "Item" | pick-file "path"
-  Qt line edits that need Enter (Krita hex box): set may show the text but the app ignores it. Set spinners/sliders (R/G/B) instead; ask before --real Enter.
 scroll [e3] up|down|left|right [n] | wait "text"|ms [--gone] [--ms N] | down shift --real | down left x,y --mouse | up
 drag a b | draw [e3] "x,y x,y; line a b; rect x,y w,h; circle x,y r; ellipse x,y rx,ry; arc x,y r a b; bezier a b c d; poly a b c [--close]" [--smooth] [--fill] [--button right|middle] [--with shift|ctrl|alt]
   --fill covers rect, circle, ellipse, poly (even-odd; arc/bezier stay lines). Pen pressure per stroke, inside the quotes: "line a b --pressure 0.2-0.9 --taper" (0..1 or 0..1024; --taper fades both ends; pen routes only, mouse/posted routes ignore it)

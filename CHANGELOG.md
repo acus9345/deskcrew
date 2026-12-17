@@ -6,6 +6,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Fixed (Windows):** `set` (and `type` into a named box) now commits a Qt line edit such as Krita's hex colour box while its app stays in the back. Setting the text through accessibility never told Qt, so the app kept its old value. The window gets focus inside its own app for a moment (foreground lock held, the person's window stays in front), the box takes the text, Tab leaves it and Shift+Tab returns, which makes Qt send `editingFinished` and keeps the box as the app's focused one for a following `key enter`.
+
 ## [0.1.38] - 2026-12-15
 
 - **Fixed (Windows):** after `shot e12` of a single control, x,y clicks on the window still mean the pixels of the window's own shot, and a plain `shot` of the window no longer says it is unchanged without restoring them. A control's picture is saved under its own name (`-w3-e12.png`) and its pixels are not for x,y clicks: use the control ref (`click e12`, `draw e12`).
