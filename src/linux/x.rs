@@ -259,14 +259,20 @@ pub fn find_minimized(id: u32) -> Option<Window> {
     // Where an unmapped window sits cannot be asked of the server by translating its corner: add up
     // its frame's place and its own place in the frame.
     let own = x.conn.get_geometry(id).ok()?.reply().ok()?;
-    let frame = wm_frame(x, id);
-    let origin = if frame == id {
-        (own.x as i32, own.y as i32)
-    } else {
-        let outer = x.conn.get_geometry(frame).ok()?.reply().ok()?;
-        (outer.x as i32 + outer.border_width as i32 + own.x as i32, outer.y as i32 + outer.border_width as i32 + own.y as i32)
-    };
-    window.rect = (origin.0, origin.1, own.width as i32, own.height as i32);
+    // Every window up to the root adds its own place (a frame has inner windows between it and the app).
+    let (mut ox, mut oy) = (0, 0);
+    let mut at = id;
+    for _ in 0..8 {
+        let g = x.conn.get_geometry(at).ok()?.reply().ok()?;
+        ox += g.x as i32 + g.border_width as i32;
+        oy += g.y as i32 + g.border_width as i32;
+        let parent = x.conn.query_tree(at).ok()?.reply().ok()?.parent;
+        if parent == x.root || parent == x11rb::NONE {
+            break;
+        }
+        at = parent;
+    }
+    window.rect = (ox, oy, own.width as i32, own.height as i32);
     Some(window)
 }
 

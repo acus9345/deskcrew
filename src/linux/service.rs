@@ -881,7 +881,7 @@ impl Service {
             let (px, py) = frames.to_screen(px, py);
             let (left, top, w, h) = self.window_or_hidden(tracked)?.rect;
             if w > 0 && h > 0 && (px < left || py < top || px >= left + w || py >= top + h) {
-                return Err("refused: that point is not on the window".into());
+                return Err(format!("refused: that point is not on the window ({px},{py} is outside {w}x{h} at {left},{top})"));
             }
             return Ok(Target::Point(px, py));
         }
@@ -1206,7 +1206,7 @@ impl Service {
                 Pen::Done((), route) => return Ok(route),
                 Pen::Unavailable(why) => why,
             };
-            self.no_synthetic_for_hidden(xid)?;
+            self.no_synthetic_for_hidden(xid, &why)?;
             self.keep_behind(tracked, flags, || x::send_click(xid, px, py, button, count, hold, &with))?;
             return Ok(event_reply(&why));
         }
@@ -1273,9 +1273,9 @@ impl Service {
     }
 
     /// A minimized window cannot take synthetic events, and saying it did would be false.
-    fn no_synthetic_for_hidden(&self, xid: u32) -> Result<(), String> {
+    fn no_synthetic_for_hidden(&self, xid: u32, why: &str) -> Result<(), String> {
         if x::is_minimized(xid) {
-            return Err("refused: that window is minimized and could not be shown without taking your focus (nothing was sent): restore it, or use --real".into());
+            return Err(format!("refused: that window is minimized and could not be shown without taking your focus ({why}); nothing was sent: restore it, or use --real"));
         }
         Ok(())
     }
@@ -1335,7 +1335,7 @@ impl Service {
                 Pen::Done((), route) => return Ok(route),
                 Pen::Unavailable(why) => why,
             };
-            self.no_synthetic_for_hidden(xid)?;
+            self.no_synthetic_for_hidden(xid, &why)?;
             self.keep_behind(tracked, flags, || x::send_hover(xid, px, py))?;
             return Ok(event_reply(&why));
         }
@@ -1866,7 +1866,7 @@ impl Service {
                 Pen::Done((), route) => return Ok(route),
                 Pen::Unavailable(why) => why,
             };
-            self.no_synthetic_for_hidden(xid)?;
+            self.no_synthetic_for_hidden(xid, &why)?;
             self.keep_behind(tracked, flags, || x::send_wheel(xid, px, py, notches, sideways))?;
             return Ok(event_reply(&why));
         }
@@ -1959,7 +1959,7 @@ impl Service {
                 Pen::Done(None, _) => return Err(STOPPED.into()),
                 Pen::Unavailable(why) => why,
             };
-            self.no_synthetic_for_hidden(xid)?;
+            self.no_synthetic_for_hidden(xid, &why)?;
             let mut held = self.held_keys(who);
             held.extend_from_slice(modifiers);
             let finished = self.keep_behind(tracked, flags, || -> Result<bool, String> {
