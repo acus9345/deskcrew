@@ -20,7 +20,7 @@ Background desktop & browser automation across Windows, macOS, and Linux (X11/Xv
 
 ## Drawing, system commands & safety
 - `drag`/`draw` take `--button right|middle`, `--with shift|ctrl|alt`, and shapes: `draw e5 "rect 10,10 80,40; circle 60,30 20 --fill; line 0,0 90,90; poly a b c --close"`. `--fill` also covers ellipse/poly; per-stroke pen pressure goes inside the quotes: `"line a b --pressure 0.2-0.9 --taper"` (pen routes only).
-- Qt line edits (e.g. Krita hex box) ignore `set` without Enter: set spinners/sliders (R/G/B) instead, and ask before `--real`.
+- Qt line edits (e.g. Krita hex box): `set` also commits them in the background (the app gets focus inside itself for a moment, Tab and Shift+Tab leave and re-enter the box), so no Enter is needed. If the app is in front it only sets the text: press Enter.
 - Windowless helpers: `processes`, `kill`, `run "cmd"`, `fetch URL`, `file list|read|write|find|copy|move|trash`, `reg get|set`, `notify`, `settings page`.
 - Before risky `do`, preview with `--dry` and pass `--risk high` (refused without `--force` after asking the person). `kill`/`write`/`copy` also require `--force` on risky targets.
 - Parallel agents in separate windows run concurrently; copies of one agent need `--agent "Name 2"` or `DESKCREW_AGENT`. For run recordings: `session start "name" --shots`, `session end`, `trace export`.

@@ -1062,6 +1062,10 @@ impl Element {
         unsafe { self.0.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId).and_then(|p| if sideways { p.Scroll(amount, ScrollAmount_NoAmount) } else { p.Scroll(ScrollAmount_NoAmount, amount) }).map_err(say) }
     }
 
+    pub fn class_name(&self) -> String {
+        unsafe { self.0.CurrentClassName() }.map(|s| s.to_string()).unwrap_or_default()
+    }
+
     pub fn set_focus(&self) -> Result<(), String> {
         unsafe { self.0.SetFocus().map_err(say) }
     }

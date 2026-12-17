@@ -929,6 +929,14 @@ fn replace_rich_text(hwnd: Hwnd, value: &str) -> Result<String, String> {
 }
 
 pub fn set(node: &Node, root: Hwnd, value: &str) -> Result<String, String> {
+    if win::is_qt(root)
+        && node.can.value
+        && !node.element.value_read_only()
+        && is_qt_line_edit(&node.element.class_name())
+        && let Some(done) = set_qt_line_edit(root, node, value)
+    {
+        return done;
+    }
     if is_rich_text(node.native) && !win::draws_itself(root) {
         return replace_rich_text(node.native, value);
     }
@@ -946,6 +954,40 @@ pub fn set(node: &Node, root: Hwnd, value: &str) -> Result<String, String> {
         return behind(root, || node.element.set_value(value)).map(|_| "value".into());
     }
     Err(NEEDS_REAL.into())
+}
+
+/// A single-line Qt text box, such as a QLineEdit or the one inside a spin box.
+fn is_qt_line_edit(class: &str) -> bool {
+    class.starts_with('Q') && class.ends_with("LineEdit")
+}
+
+/// Text for a Qt line edit in the back, applied as typing it and leaving the box would. Setting the
+/// value through accessibility changes the text but Qt tells no one (no `editingFinished`), so a
+/// box such as Krita's hex colour keeps the old colour. Qt sends that on leaving the box, and only
+/// for a key it reads while it thinks its window is active, so the window gets focus inside its own
+/// app for a moment with the foreground lock held, the box takes the text, Tab moves on and Shift+Tab
+/// returns, which leaves the box the app's focused one for the keys that follow. None where this
+/// cannot be done quietly (the app is in front, or its input will not join ours): the caller then
+/// sets the value alone.
+fn set_qt_line_edit(root: Hwnd, node: &Node, value: &str) -> Option<Result<String, String>> {
+    if !win::is_background(root) {
+        return None;
+    }
+    let _keep = KeepBehind::new(root);
+    let window = win::key_window(root);
+    let put = attached(window, "set", true, || {
+        node.element.set_focus()?;
+        node.element.set_value(value).map(|_| ())
+    });
+    if put.is_err() {
+        return None;
+    }
+    let keys = real::chord("tab").and_then(|tab| real::chord("shift+tab").map(|back| (tab, back)));
+    let Ok((tab, back)) = keys else { return None };
+    let left = post_chord(window, &tab, "tab", true);
+    // Back into the box even if Tab failed, so the next key still goes where the agent set text.
+    let returned = post_chord(window, &back, "shift+tab", true);
+    Some(left.and(returned).map(|_| "message".into()))
 }
 
 /// Characters as window messages, one at a time, where the app's own text handling picks them up.
@@ -1717,6 +1759,17 @@ mod tests {
     fn centre_saturates_extreme_bounds_without_overflow() {
         assert_eq!(centre((10, 20, 100, 40)), (60, 40));
         assert_eq!(centre((i32::MAX, i32::MIN, 100, -100)), (i32::MAX, i32::MIN));
+    }
+
+    #[test]
+    fn qt_line_edits_are_found_by_class() {
+        assert!(is_qt_line_edit("QLineEdit"));
+        assert!(is_qt_line_edit("QDoubleSpinBoxLineEdit"));
+        assert!(!is_qt_line_edit("QTextEdit"));
+        assert!(!is_qt_line_edit("QPlainTextEdit"));
+        assert!(!is_qt_line_edit("Edit"));
+        assert!(!is_qt_line_edit("MyLineEdit"));
+        assert!(!is_qt_line_edit(""));
     }
 
     #[test]
