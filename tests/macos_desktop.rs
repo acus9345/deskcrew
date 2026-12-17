@@ -45,6 +45,7 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFBooleanTrue: *const c_void;
+    static kCFBooleanFalse: *const c_void;
     fn CFRelease(cf: *const c_void);
     fn CFStringCreateWithBytes(alloc: *const c_void, bytes: *const u8, num_bytes: isize, encoding: u32, is_external: u8) -> *const c_void;
     fn CFArrayGetCount(array: *const c_void) -> isize;
@@ -125,8 +126,8 @@ fn cf_str(s: &[u8]) -> *const c_void {
     unsafe { CFStringCreateWithBytes(std::ptr::null(), s.as_ptr(), s.len() as isize, 0x0800_0100, 0) }
 }
 
-/// Whether the app's first window is minimized, read through accessibility.
-fn ax_minimized(pid: i32) -> Option<bool> {
+/// Whether the app's first window is minimized, read through accessibility; `set` changes it first.
+fn ax_minimized(pid: i32, set: Option<bool>) -> Option<bool> {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
@@ -148,6 +149,9 @@ fn ax_minimized(pid: i32) -> Option<bool> {
             if AXUIElementCopyAttributeValue(window, name, &mut value) == 0 && !value.is_null() {
                 out = Some(CFBooleanGetValue(value) != 0);
                 CFRelease(value);
+            }
+            if let Some(on) = set {
+                let _ = AXUIElementSetAttributeValue(window, name, if on { kCFBooleanTrue } else { kCFBooleanFalse });
             }
             CFRelease(name);
         }
@@ -615,18 +619,18 @@ fn macos_desktop_suite() {
     let _ = dc(a, &["see", &title]);
     let (ok, reply) = dc(a, &["place", "min", "-w", &title]);
     thread::sleep(Duration::from_millis(500));
-    let was_minimized = ax_minimized(form.pid() as i32);
+    let was_minimized = ax_minimized(form.pid() as i32, None);
     let _ = activate_pid(cover_pid);
     thread::sleep(Duration::from_millis(200));
     if ok && was_minimized == Some(true) {
         let (front_before, ups_before) = (frontmost_pid(), form.count("up Left"));
-        let (ok, reply) = dc(a, &["draw", "Pad", "40,60 200,60 220,90", "-w", &title]);
+        let (ok, reply) = dc(a, &["draw", "Pad", "40,60 200,60 220,90"]);
         let got = form.wait_for_count("up Left", ups_before + 1, Duration::from_secs(3));
         let started = Instant::now();
-        while ax_minimized(form.pid() as i32) != Some(true) && started.elapsed() < Duration::from_secs(2) {
+        while ax_minimized(form.pid() as i32, None) != Some(true) && started.elapsed() < Duration::from_secs(2) {
             thread::sleep(Duration::from_millis(100));
         }
-        let (still_min, front_after) = (ax_minimized(form.pid() as i32), frontmost_pid());
+        let (still_min, front_after) = (ax_minimized(form.pid() as i32, None), frontmost_pid());
         r.check(
             "a minimized window takes the stroke and ends minimized, or is refused honestly",
             front_after == front_before
@@ -634,7 +638,9 @@ fn macos_desktop_suite() {
                 && if ok { got && reply.contains("event") } else { !got && reply.contains("window is minimized") },
             format!("ok={ok} stroke={got} minimized={still_min:?} front={front_before:?}->{front_after:?} | {reply}"),
         );
-        let _ = dc(a, &["place", "restore", "-w", &title]);
+        let _ = dc(a, &["place", "restore"]);
+        // Whatever deskcrew did, the rest of the suite needs the form back on screen.
+        let _ = ax_minimized(form.pid() as i32, Some(false));
         thread::sleep(Duration::from_millis(400));
         let _ = activate_pid(cover_pid);
         thread::sleep(Duration::from_millis(300));
