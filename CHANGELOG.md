@@ -6,6 +6,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Covered and minimized Store apps, and self-transparent windows (Windows):** `draw`, `drag` and `click x,y` now also work without `--real` in older Store apps (`ApplicationFrameWindow`, such as Calculator) and in windows that draw their own transparency with `UpdateLayeredWindow`, when they are covered. Store apps also work minimized. A self-transparent window is never made see-through, so it is not un-minimized or moved on screen: those still need `--real`, as does a spot covered by an elevated always-on-top window.
+
 ## [0.1.38] - 2026-12-15
 
 - **Fixed (Windows):** after `shot e12` of a single control, x,y clicks on the window still mean the pixels of the window's own shot, and a plain `shot` of the window no longer says it is unchanged without restoring them. A control's picture is saved under its own name (`-w3-e12.png`) and its pixels are not for x,y clicks: use the control ref (`click e12`, `draw e12`).
