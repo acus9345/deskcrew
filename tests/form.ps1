@@ -1,11 +1,17 @@
 ﻿# A throwaway window for the desktop tests. It records everything that reaches it.
-param([string]$Title, [string]$Log, [int]$X = 200, [int]$Y = 120)
+param([string]$Title, [string]$Log, [int]$X = 200, [int]$Y = 120, [switch]$Quiet)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 function Note([string]$text) { [System.IO.File]::AppendAllText($Log, "$text`n") }
 
-$form = New-Object System.Windows.Forms.Form
+# -Quiet: shown without taking the keyboard, for tests that must not disturb whoever is at the PC.
+if ($Quiet) {
+    Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition 'public class QuietForm : System.Windows.Forms.Form { protected override bool ShowWithoutActivation { get { return true; } } }'
+    $form = New-Object QuietForm
+} else {
+    $form = New-Object System.Windows.Forms.Form
+}
 $form.Text = $Title
 $form.StartPosition = 'Manual'
 $form.Location = New-Object System.Drawing.Point($X, $Y)

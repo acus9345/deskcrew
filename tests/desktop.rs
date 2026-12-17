@@ -1,5 +1,5 @@
 // Drives real windows, so it only runs when asked:
-//   cargo test --release --test desktop -- --ignored --nocapture
+//   cargo test --release --test desktop -- --ignored --nocapture --test-threads=1
 // Every window it touches is a throwaway it opened itself.
 #![cfg(windows)]
 
@@ -19,8 +19,9 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, VK_CONTROL, VK_ESCAPE, VK_MENU, keybd_event},
         WindowsAndMessaging::{
-            CallNextHookEx, DispatchMessageW, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowDisplayAffinity, GetWindowRect,
-            IsWindowVisible, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW,
+            CallNextHookEx, DispatchMessageW, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowDisplayAffinity,
+            GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, WS_EX_LAYERED,
         },
     },
 };
@@ -56,6 +57,16 @@ impl Form {
     }
 
     fn open_script(work: &Path, name: &str, title: &str, x: i32, y: i32) -> ThrowawayWindow {
+        Form::open_script_as(work, name, title, x, y, false)
+    }
+
+    /// A window that is shown without taking the keyboard, for checks that run while someone
+    /// uses the PC (form.ps1 and layered.ps1 only).
+    fn open_quiet(work: &Path, name: &str, title: &str, x: i32, y: i32) -> ThrowawayWindow {
+        Form::open_script_as(work, name, title, x, y, true)
+    }
+
+    fn open_script_as(work: &Path, name: &str, title: &str, x: i32, y: i32, quiet: bool) -> ThrowawayWindow {
         let log = work.join(format!("{title}.log"));
         let script = test_script(name);
         let mut cmd = Command::new("powershell.exe");
@@ -64,7 +75,11 @@ impl Form {
             .args(["-Title", title])
             .arg("-Log")
             .arg(&log)
-            .args(["-X", &x.to_string(), "-Y", &y.to_string()])
+            .args(["-X", &x.to_string(), "-Y", &y.to_string()]);
+        if quiet {
+            cmd.arg("-Quiet");
+        }
+        cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -111,6 +126,7 @@ fn press_stop_hotkey() {
 #[test]
 #[ignore = "drives real windows"]
 fn everything_on_a_real_desktop() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let work = WorkDir::new("deskcrew-e2e");
     let stamp = work.stamp().to_string();
     let mut r = Report::new();
@@ -423,4 +439,411 @@ fn everything_on_a_real_desktop() {
     form_b.close();
     let _ = dc(a, &["quit"]);
     r.finish();
+}
+
+// ---------------------------------------------------------------------------------------------
+// The behaviours added after the first suite: a Qt box that commits in the back, new windows that
+// stay behind the person's window, and the pen for Store frames and self-transparent windows.
+// Run with the other test (`--test-threads=1`); both start and quit the same service.
+// ---------------------------------------------------------------------------------------------
+
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn title_of(hwnd: usize) -> String {
+    let mut text = [0u16; 256];
+    let got = unsafe { GetWindowTextW(hwnd as HWND, text.as_mut_ptr(), 256) };
+    String::from_utf16_lossy(&text[..got.max(0) as usize])
+}
+
+fn class_of(hwnd: usize) -> String {
+    let mut name = [0u16; 128];
+    let got = unsafe { GetClassNameW(hwnd as HWND, name.as_mut_ptr(), 128) };
+    String::from_utf16_lossy(&name[..got.max(0) as usize])
+}
+
+fn process_of(hwnd: usize) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd as HWND, &mut pid) };
+    pid
+}
+
+unsafe extern "system" fn collect_all(hwnd: HWND, list: LPARAM) -> i32 {
+    unsafe { (*(list as *mut Vec<usize>)).push(hwnd as usize) };
+    1
+}
+
+/// Every top-level window, topmost first.
+fn z_order() -> Vec<usize> {
+    let mut list: Vec<usize> = Vec::new();
+    unsafe { EnumWindows(Some(collect_all), &mut list as *mut _ as LPARAM) };
+    list
+}
+
+fn visible(hwnd: usize) -> bool {
+    unsafe { IsWindowVisible(hwnd as HWND) != 0 }
+}
+
+fn minimized(hwnd: usize) -> bool {
+    unsafe { IsIconic(hwnd as HWND) != 0 }
+}
+
+fn foreground() -> usize {
+    unsafe { GetForegroundWindow() as usize }
+}
+
+fn rect_of(hwnd: usize) -> (i32, i32, i32, i32) {
+    let mut rect = unsafe { std::mem::zeroed() };
+    unsafe { GetWindowRect(hwnd as HWND, &mut rect) };
+    (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
+}
+
+fn is_layered(hwnd: usize) -> bool {
+    unsafe { GetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE) as u32 & WS_EX_LAYERED != 0 }
+}
+
+/// Windows that exist now and did not in `before`.
+fn fresh_windows(before: &[usize]) -> Vec<usize> {
+    z_order().into_iter().filter(|h| !before.contains(h)).collect()
+}
+
+fn find_window(title: &str) -> Option<usize> {
+    for _ in 0..40 {
+        if let Some(found) = z_order().into_iter().find(|h| title_of(*h) == title) {
+            return Some(found);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+/// A window the person could be working in: an ordinary titled app window, in front, not ours.
+fn plausible_person_window(hwnd: usize) -> bool {
+    const SHELL: [&str; 6] = ["Shell_TrayWnd", "Progman", "WorkerW", "Shell_SecondaryTrayWnd", "XamlExplorerHostIslandWindow", "Windows.UI.Core.CoreWindow"];
+    hwnd != 0 && visible(hwnd) && !minimized(hwnd) && !title_of(hwnd).is_empty() && !SHELL.contains(&class_of(hwnd).as_str()) && process_of(hwnd) != std::process::id()
+}
+
+/// Puts a window of the test's own directly behind `below` (or at the very bottom), without
+/// activating it: a window it opened must never end up over what someone is working in.
+fn put_below(hwnd: usize, below: Option<usize>) {
+    let after = below.map_or(1 as HWND, |h| h as HWND);
+    unsafe { SetWindowPos(hwnd as HWND, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+}
+
+/// Brings one of the test's own windows to the front. Only used on a machine nobody is working on.
+fn make_foreground(hwnd: usize) -> bool {
+    for _ in 0..5 {
+        unsafe {
+            // A tap on Alt lets this process take the foreground, as the person's own input would.
+            keybd_event(VK_MENU as u8, 0, 0, 0);
+            keybd_event(VK_MENU as u8, 0, KEYEVENTF_KEYUP, 0);
+            SetForegroundWindow(hwnd as HWND);
+        }
+        thread::sleep(Duration::from_millis(250));
+        if foreground() == hwnd {
+            return true;
+        }
+    }
+    false
+}
+
+/// The window standing in for the person's: their real one in front when nobody has asked for a
+/// dedicated desktop (it is only read, never touched), or, with DESKCREW_TEST_FOREGROUND set (CI,
+/// a machine nobody is using), a window of the test's own that is brought to the front.
+struct Person {
+    hwnd: usize,
+    _own: Option<ThrowawayWindow>,
+}
+
+fn person_window(work: &Path, stamp: &str) -> Result<Person, String> {
+    if std::env::var_os("DESKCREW_TEST_FOREGROUND").is_some() {
+        let title = format!("deskcrew-person-{stamp}");
+        let own = Form::open(work, &title, 40, 40);
+        let hwnd = find_window(&title).ok_or("the stand-in window did not appear")?;
+        if !make_foreground(hwnd) {
+            return Err("this session would not give a test window the foreground".into());
+        }
+        return Ok(Person { hwnd, _own: Some(own) });
+    }
+    let hwnd = foreground();
+    if plausible_person_window(hwnd) {
+        Ok(Person { hwnd, _own: None })
+    } else {
+        Err(format!("no ordinary window is in front to stand in for yours (front is '{}' {}); set DESKCREW_TEST_FOREGROUND=1 on a machine nobody is using", title_of(hwnd), class_of(hwnd)))
+    }
+}
+
+/// A Python that has Qt, looked for without starting the Microsoft Store's python.exe stub.
+fn python_with_qt() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(chosen) = std::env::var_os("DESKCREW_PYTHON") {
+        candidates.push(chosen.into());
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if dir.to_string_lossy().to_lowercase().contains("windowsapps") {
+                continue;
+            }
+            candidates.push(dir.join("python.exe"));
+        }
+    }
+    for python in candidates.into_iter().filter(|p| p.is_file()) {
+        let mut probe = Command::new(&python)
+            .args(["-I", "-c", "import PyQt6.QtWidgets"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let started = Instant::now();
+        loop {
+            match probe.try_wait() {
+                Ok(Some(status)) if status.success() => return Some(python),
+                Ok(Some(_)) => break,
+                Ok(None) if started.elapsed() < Duration::from_secs(20) => thread::sleep(Duration::from_millis(100)),
+                _ => {
+                    let _ = probe.kill();
+                    let _ = probe.wait();
+                    break;
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+#[ignore = "drives real windows"]
+fn new_behaviours_on_a_real_desktop() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let work = WorkDir::new("deskcrew-e2e-new");
+    let stamp = work.stamp().to_string();
+    let mut r = Report::new();
+    let _ = dc("t", &["quit"]);
+    thread::sleep(Duration::from_millis(300));
+    let a = "gaps";
+
+    // A Qt line edit is committed while its app stays in the back.
+    match python_with_qt() {
+        None => r.skip("a Qt line edit commits in the back", "no Python with PyQt6 on this machine (pip install PyQt6, or set DESKCREW_PYTHON)"),
+        Some(python) => {
+            let title = format!("deskcrew-qt-{stamp}");
+            let log = work.path().join("qt.log");
+            let mut cmd = Command::new(&python);
+            cmd.arg("-I").arg(test_script("linux_qt_form.py")).args(["--title", &title, "--log"]).arg(&log).stdin(Stdio::null());
+            match ThrowawayWindow::try_spawn_capturing_output(cmd, log, "ready", Duration::from_secs(40)) {
+                Err(why) => r.skip("a Qt line edit commits in the back", why),
+                Ok(qt) => {
+                    let _ = dc(a, &["see", "-w", &title]);
+                    let qt_window = find_window(&title).unwrap_or(0);
+                    let front = foreground();
+                    let (ok, reply) = dc(a, &["set", "Field", "qt committed", "-w", &title]);
+                    let committed = qt.wait_for("finished qt committed");
+                    r.check("set on a Qt line edit commits it, as Enter would", ok && qt.wait_for("field qt committed") && committed, format!("{reply} | {}", qt.text().lines().rev().take(3).collect::<Vec<_>>().join(" / ")));
+                    let (_, value) = dc(a, &["get", "Field", "-w", &title]);
+                    r.check("and the box reads back what was set", value == "qt committed", &value);
+                    if qt_window == 0 || front == qt_window {
+                        r.skip("a Qt commit leaves the person's window in front", "the Qt window was in front already");
+                    } else {
+                        r.check("a Qt commit leaves the person's window in front", foreground() == front, format!("{front:#x} then {:#x}", foreground()));
+                    }
+                    let finished_before = qt.line_count("finished");
+                    let (ok, reply) = dc(a, &["do", "set Field 'second'; key enter", "-w", &title]);
+                    r.check("a following key enter still reaches the same box", ok && qt.wait_for("finished second") && qt.line_count("finished") > finished_before, &reply);
+                    qt.close();
+                }
+            }
+        }
+    }
+
+    // New windows open behind the person's window.
+    let stand_in = person_window(work.path(), &stamp);
+    match &stand_in {
+        Err(why) => {
+            for name in ["launch keeps the person's window in front", "a launched window opens behind the person's", "a dialog opened by a background click stays behind"] {
+                r.skip(name, why);
+            }
+        }
+        Ok(person) => {
+            let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+            let apps = [
+                ("mspaint", vec![r"C:\Windows\System32\mspaint.exe".to_string(), format!(r"{local}\Microsoft\WindowsApps\mspaint.exe")]),
+                ("notepad", vec![r"C:\Windows\System32\notepad.exe".to_string()]),
+            ];
+            for (name, paths) in apps {
+                let Some(exe) = paths.iter().find(|p| Path::new(p).is_file()) else {
+                    r.skip(&format!("launch {name} behind the person's window"), format!("no {name}.exe in {paths:?}"));
+                    continue;
+                };
+                // The new Notepad reopens the tabs of the person's own session, and closing it can ask about them.
+                if name == "notepad" && std::env::var_os("DESKCREW_TEST_FOREGROUND").is_none() {
+                    r.skip("launch notepad behind the person's window", "the new Notepad restores the person's own tabs: run with DESKCREW_TEST_FOREGROUND=1 on a spare machine");
+                    continue;
+                }
+                if foreground() != person.hwnd {
+                    r.skip(&format!("launch {name} behind the person's window"), "the front window changed before the launch");
+                    continue;
+                }
+                let before = z_order();
+                let (ok, reply) = dc(a, &["launch", exe.as_str()]);
+                thread::sleep(Duration::from_millis(500));
+                let front_after = foreground();
+                let order = z_order();
+                let person_at = order.iter().position(|h| *h == person.hwnd);
+                let fresh: Vec<usize> = fresh_windows(&before).into_iter().filter(|h| visible(*h) && !title_of(*h).is_empty()).collect();
+                let above: Vec<String> = fresh.iter().filter(|h| order.iter().position(|o| o == *h) < person_at).map(|h| format!("{:#x} {} '{}'", h, class_of(*h), title_of(*h))).collect();
+                r.check(&format!("launch {name} opens a window"), ok && reply.starts_with("opened") && !fresh.is_empty(), &reply);
+                r.check(&format!("launch {name} keeps the person's window in front"), front_after == person.hwnd, format!("front {:#x} then {front_after:#x} ({} '{}')", person.hwnd, class_of(front_after), title_of(front_after)));
+                r.check(&format!("and the new {name} window is below it in the stack"), !fresh.is_empty() && above.is_empty(), format!("{} new windows, above the person's: {above:?}", fresh.len()));
+                if let Some(id) = reply.split_whitespace().nth(1).filter(|w| w.starts_with('w')) {
+                    let _ = dc(a, &["close", "-w", id]);
+                }
+                thread::sleep(Duration::from_millis(600));
+            }
+
+            // A dialog a background click opens.
+            let title = format!("deskcrew-dlg-{stamp}");
+            let form = Form::open_quiet(work.path(), "form.ps1", &title, 300, 200);
+            if let Some(window) = find_window(&title) {
+                put_below(window, Some(person.hwnd));
+            }
+            let _ = dc(a, &["see", &title]);
+            if foreground() != person.hwnd {
+                r.skip("a dialog opened by a background click stays behind", "the front window changed when the test window opened");
+            } else {
+                let (ok, reply) = dc(a, &["click", "Dialog", "-w", &title]);
+                thread::sleep(Duration::from_millis(500));
+                let order = z_order();
+                let person_at = order.iter().position(|h| *h == person.hwnd);
+                let dialogs: Vec<usize> = order.iter().copied().filter(|h| visible(*h) && process_of(*h) == form.pid() && class_of(*h) == "#32770").collect();
+                r.check("a click that opens a dialog opens it", ok && form.wait_for("dialog open") && !dialogs.is_empty(), &reply);
+                let above: Vec<usize> = dialogs.iter().copied().filter(|d| order.iter().position(|o| o == d) < person_at).collect();
+                r.check("the dialog is below the person's window", !dialogs.is_empty() && above.is_empty(), format!("{} dialogs, {} above", dialogs.len(), above.len()));
+                r.check("and the person's window keeps the front", foreground() == person.hwnd, format!("front is {:#x} '{}'", foreground(), title_of(foreground())));
+                let button = reply.lines().find(|l| l.contains("button")).and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
+                let (ok, reply) = dc(a, &["click", &button, "-w", &title]);
+                r.check("the dialog still answers from the back", ok && form.wait_for("dialog closed"), &reply);
+            }
+            form.close();
+        }
+    }
+    drop(stand_in);
+
+    // The pen in a Store frame app (Calculator), covered and minimized.
+    store_frame_pen(&mut r, work.path(), &stamp, a);
+
+    // A self-transparent classic window gets posted messages, never the pen.
+    let title = format!("deskcrew-layered-{stamp}");
+    let pad = Form::open_quiet(work.path(), "layered.ps1", &title, 420, 260);
+    let pad_window = find_window(&title);
+    if let Some(window) = pad_window {
+        put_below(window, Some(foreground()).filter(|h| plausible_person_window(*h)));
+    }
+    if !pad.logged("layered") || pad.logged("layered failed") {
+        r.skip("a per-pixel-alpha window gets posted messages", format!("the test window could not draw itself layered: {}", pad.text().trim()));
+    } else {
+        r.check("the test window is layered", pad_window.is_some_and(is_layered), format!("{pad_window:?}"));
+        let _ = dc(a, &["see", "-w", &title]);
+        let _ = dc(a, &["shot", "-f", "-w", &title]);
+        let before = pointer_and_focus();
+        let (ok, reply) = dc(a, &["draw", "60,150 300,180", "-w", &title]);
+        thread::sleep(Duration::from_millis(150));
+        r.check("a drag in a per-pixel-alpha window goes by posted message", ok && reply.starts_with("ok message") && pad.wait_for("down Left") && pad.wait_for("up Left"), &reply);
+        r.check("and neither the pen nor the person's window or pointer is involved", !reply.contains("pen") && pointer_and_focus() == before, format!("{before:?} became {:?}", pointer_and_focus()));
+        let (ok, reply) = dc(a, &["click", "100,100", "-w", &title]);
+        r.check("so is a click", ok && reply.starts_with("ok message") && pad.line_count("down Left") >= 2, &reply);
+    }
+    pad.close();
+
+    let _ = dc(a, &["quit"]);
+    r.finish();
+}
+
+/// Calculator is a Store app in an `ApplicationFrameWindow`. Its buttons take pointer input only,
+/// so a pen tap on one proves the ghost pen reached it: the display shows the digit.
+fn store_frame_pen(r: &mut Report, work: &Path, stamp: &str, a: &str) {
+    const NAME: &str = "the ghost pen reaches a Store frame app";
+    let exe = r"C:\Windows\System32\calc.exe";
+    if !Path::new(exe).is_file() {
+        r.skip(NAME, "no calc.exe on this machine");
+        return;
+    }
+    let before = z_order();
+    let (ok, reply) = dc(a, &["launch", exe]);
+    let Some(id) = reply.split_whitespace().nth(1).filter(|w| ok && w.starts_with('w')).map(str::to_string) else {
+        r.skip(NAME, format!("Calculator did not open: {reply}"));
+        return;
+    };
+    let frame = fresh_windows(&before).into_iter().find(|h| visible(*h) && class_of(*h) == "ApplicationFrameWindow");
+    let (_, seen) = dc(a, &["see", "-w", &id]);
+    let Some(frame) = frame.filter(|_| seen.contains("Standard Calculator mode") && seen.contains("\"Seven\"")) else {
+        r.skip(NAME, format!("this Calculator is not the Store app in standard mode: {}", seen.lines().next().unwrap_or("")));
+        let _ = dc(a, &["close", "-w", &id]);
+        return;
+    };
+    let (_, shot) = dc(a, &["shot", "-f", "-w", &id]);
+    let size = shot.split_whitespace().find(|w| w.contains('x') && w.chars().next().is_some_and(|c| c.is_ascii_digit()));
+    let Some((width, height)) = size.and_then(|s| s.split_once('x')).and_then(|(w, h)| Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?))) else {
+        r.skip(NAME, format!("no picture size in '{shot}'"));
+        let _ = dc(a, &["close", "-w", &id]);
+        return;
+    };
+    // The "Seven" key, in the pixels of the picture.
+    let (kx, ky) = (width / 8, height * 637 / 1000);
+    let stroke = format!("{kx},{ky} {},{}", kx + 4, ky + 2);
+    let display = || dc(a, &["see", "--find", "Display is", "-w", &id]).1;
+    let _ = dc(a, &["click", "Clear", "-w", &id]);
+
+    // Covered: a window of ours stands directly above it, over all of it.
+    let cover_title = format!("deskcrew-cover-calc-{stamp}");
+    let cover = Form::open_quiet(work, "form.ps1", &cover_title, 100, 100);
+    if let Some(cover_window) = find_window(&cover_title) {
+        let (l, t, w, h) = rect_of(frame);
+        // Over Calculator and its edges, and directly behind whatever the person has in front.
+        let person = Some(foreground()).filter(|h| plausible_person_window(*h));
+        let after = person.map_or(1 as HWND, |h| h as HWND);
+        unsafe { SetWindowPos(cover_window as HWND, after, l - 30, t - 30, w + 60, h + 60, SWP_NOACTIVATE) };
+        put_below(frame, Some(cover_window));
+        thread::sleep(Duration::from_millis(300));
+        let order = z_order();
+        let covered = order.iter().position(|h| *h == cover_window) < order.iter().position(|h| *h == frame) && {
+            let (cl, ct, cw, ch) = rect_of(cover_window);
+            let (l, t, w, h) = rect_of(frame);
+            cl <= l && ct <= t && cl + cw >= l + w && ct + ch >= t + h
+        };
+        if !covered {
+            r.skip("the ghost pen reaches a covered Store frame app", "could not put a window over Calculator");
+        } else {
+            let before = pointer_and_focus();
+            let (ok, reply) = dc(a, &["draw", &stroke, "-w", &id]);
+            thread::sleep(Duration::from_millis(150));
+            let shown = display();
+            r.check("the ghost pen taps a button of a covered Store frame app (Calculator)", ok && reply.starts_with("ok ghost-pen") && shown.contains("Display is 7"), format!("{reply} | {shown}"));
+            r.check("and the front and the pointer stay as they were", pointer_and_focus() == before, format!("{before:?} became {:?}", pointer_and_focus()));
+            r.check("and nothing covering it moved", rect_of(frame) == (l, t, w, h) && !minimized(frame), format!("{:?}", rect_of(frame)));
+        }
+    } else {
+        r.skip("the ghost pen reaches a covered Store frame app", "the cover window did not appear");
+    }
+    cover.close();
+
+    // Minimized: pressed with the window still in the Taskbar.
+    let _ = dc(a, &["click", "Clear", "-w", &id]);
+    let (ok, reply) = dc(a, &["place", "min", "-w", &id]);
+    thread::sleep(Duration::from_millis(500));
+    if !ok || !minimized(frame) {
+        r.skip("the ghost pen reaches a minimized Store frame app", format!("could not minimize Calculator: {reply}"));
+    } else {
+        let before = pointer_and_focus();
+        let (ok, reply) = dc(a, &["draw", &stroke, "-w", &id]);
+        thread::sleep(Duration::from_millis(300));
+        let still = minimized(frame) && pointer_and_focus() == before;
+        let detail = format!("{before:?} became {:?}, minimized {}", pointer_and_focus(), minimized(frame));
+        // A minimized window has no controls to read: it is brought back, behind, to see the display.
+        let (_, restored) = dc(a, &["place", "restore", "-w", &id]);
+        thread::sleep(Duration::from_millis(500));
+        let shown = display();
+        r.check("the ghost pen taps a button of a minimized Store frame app (Calculator)", ok && reply.starts_with("ok ghost-pen") && shown.contains("Display is 7"), format!("{reply} | {restored} | {shown}"));
+        r.check("and it was still minimized after, with the front and the pointer as they were", still, detail);
+    }
+    let _ = dc(a, &["close", "-w", &id]);
 }

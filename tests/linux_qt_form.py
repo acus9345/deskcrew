@@ -219,6 +219,8 @@ def main():
     field = QLineEdit("start")
     field.setAccessibleName("Field")
     field.textChanged.connect(lambda text: note(f"field {text}"))
+    # What a real edit ends with: Qt sends this when the box loses focus or Enter is pressed.
+    field.editingFinished.connect(lambda: note(f"finished {field.text()}"))
     ctrl_row.addWidget(field)
 
     colour = QComboBox()

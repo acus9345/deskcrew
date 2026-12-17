@@ -31,6 +31,22 @@ jobs:
         run: |
           target/release/deskcrew --version
           python scripts/mcp-smoke.py target/release/deskcrew.exe
+      # Hosted Windows runners have an interactive desktop, so the live suite runs here too. The
+      # runner's own session is the "person": DESKCREW_TEST_FOREGROUND lets the tests put a window of
+      # their own in front to stand in for the person's, then check that nothing takes it.
+      - name: Qt for the Qt line-edit check
+        run: python -m pip install --disable-pip-version-check PyQt6
+      - name: Windows live (new behaviours)
+        timeout-minutes: 10
+        env:
+          DESKCREW_TEST_FOREGROUND: "1"
+        run: cargo test --release --locked --test desktop new_behaviours -- --ignored --nocapture --test-threads=1
+      - name: Windows live (whole desktop suite)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        env:
+          DESKCREW_TEST_FOREGROUND: "1"
+        run: cargo test --release --locked --test desktop -- --ignored --nocapture --test-threads=1
 
   linux:
     name: Linux (X11 / Xvfb)

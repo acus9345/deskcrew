@@ -69,6 +69,8 @@ const KEYS_SETTLE: Duration = Duration::from_millis(40);
 const PASTE_SETTLE: Duration = Duration::from_millis(150);
 const MENU_OPEN: Duration = Duration::from_millis(250);
 const MENU_DEPTH: usize = 4;
+/// How long a combo box's list is waited for after it was opened.
+const MENU_LIST_WAIT: Duration = Duration::from_millis(3000);
 const LEAST_CHANGE: u32 = 4;
 const STOP_WATCH: Duration = Duration::from_millis(50);
 const STOPPED: &str = "stopped by the person with Ctrl+Alt+Esc: ask them before doing more (deskcrew resume clears it)";
@@ -1450,15 +1452,37 @@ impl Service {
         // A combo box may build its list only once it opens (inside the box or in a popup frame,
         // as Qt QComboBox does).
         if combo {
-            self.keep_behind(tracked, flags, || atspi::press(&element)).map_err(|_| "that dropdown did not answer".to_string())?;
-            thread::sleep(MENU_OPEN);
-            let popup_entry = atspi::find_named(&element, item, MENU_DEPTH).or_else(|| {
-                let window = self.window_of(tracked).ok()?;
-                let main = view.element.as_ref()?;
-                atspi::popup_frames(window.pid, main)
-                    .into_iter()
-                    .find_map(|popup| atspi::find_named(&popup, item, MENU_DEPTH))
-            });
+            // A busy app can miss the first press: try again a few times, but only while the call
+            // itself fails (a press that went through is never repeated, as that would close the list).
+            let mut pressed = Err(String::new());
+            for attempt in 0..4 {
+                pressed = self.keep_behind(tracked, flags, || atspi::press(&element));
+                if pressed.is_ok() {
+                    break;
+                }
+                if attempt < 3 {
+                    thread::sleep(MENU_OPEN);
+                }
+            }
+            pressed.map_err(|_| "that dropdown did not answer".to_string())?;
+            // The list is built when the box opens, and a busy app takes a while to do it: look
+            // again until it shows up or the wait is over, so a list that never has the entry still fails.
+            let opened = Instant::now();
+            let mut first = true;
+            let popup_entry = loop {
+                thread::sleep(if first { MENU_OPEN } else { Duration::from_millis(120) });
+                first = false;
+                let found = atspi::find_named(&element, item, MENU_DEPTH).or_else(|| {
+                    let window = self.window_of(tracked).ok()?;
+                    let main = view.element.as_ref()?;
+                    atspi::popup_frames(window.pid, main)
+                        .into_iter()
+                        .find_map(|popup| atspi::find_named(&popup, item, MENU_DEPTH))
+                });
+                if found.is_some() || opened.elapsed() >= MENU_LIST_WAIT {
+                    break found;
+                }
+            };
             if let Some(entry) = popup_entry
                 && self.keep_behind(tracked, flags, || atspi::select_child(&element, &entry).is_ok() || atspi::press(&entry).is_ok())
             {
@@ -1593,17 +1617,17 @@ impl Service {
         // Standard X11 path: `keyboard()` sets X input focus briefly without raising the window.
         let person = x::front();
         let ptr_before = x::pointer_state();
-        let started = Instant::now();
         if let Some((_, field)) = &field
             && !atspi::focused(field)
         {
             let _ = atspi::focus(field);
         }
+        // The toolkit can move the front to the target (or to another window of its app) while the
+        // field takes focus or the keys go in, and again a moment later: hold the person's window
+        // in front until it stays, however long the typing took.
         let restore_person = |person: Option<u32>| {
-            if let Some(prev) = person
-                && should_restore_behind(xid, prev, x::front(), ptr_before, x::pointer_state(), started.elapsed())
-            {
-                let _ = x::activate(prev);
+            if let Some(prev) = person {
+                give_focus_back(xid, prev, ptr_before);
             }
         };
         if flags.paste {
@@ -3205,14 +3229,27 @@ fn give_focus_back(xid: u32, prev: u32, ptr_before: Option<(i32, i32, u16)>) {
     thread::sleep(Duration::from_millis(80));
     let started = Instant::now();
     let mut sent = false;
-    while started.elapsed() < Duration::from_millis(600) {
+    // The window manager (or the toolkit, a moment after a focus change) can hand the target the
+    // front again right after it was given back, so "back" must be seen on two polls in a row.
+    let mut back_seen = 0;
+    while started.elapsed() < GIVE_BACK_FOR {
         let now = x::front();
         let on_target = now.is_some_and(|n| x::same_window_or_app(xid, n));
         let back = now.is_some_and(|n| x::same_window_or_app(prev, n));
         if back {
+            back_seen += 1;
+            if back_seen >= 2 {
+                return;
+            }
+            thread::sleep(Duration::from_millis(70));
+            continue;
+        }
+        back_seen = 0;
+        if !sent && !should_give_focus_back(x::same_window_or_app(xid, prev), on_target, ptr_before, x::pointer_state()) {
             return;
         }
-        if !sent && !should_give_focus_back(x::same_window_or_app(xid, prev), on_target, ptr_before, x::pointer_state()) {
+        // Neither the target nor the person's window: they switched to a third one meanwhile.
+        if sent && !on_target {
             return;
         }
         x::lower_behind(xid, prev);
@@ -3221,6 +3258,9 @@ fn give_focus_back(xid: u32, prev: u32, ptr_before: Option<(i32, i32, u16)>) {
         thread::sleep(Duration::from_millis(60));
     }
 }
+
+/// How long the front is given back, repeatedly, before giving up.
+const GIVE_BACK_FOR: Duration = Duration::from_millis(1500);
 
 fn should_restore_active_after_keyboard(prev_is_target: bool, now_is_target: bool) -> bool {
     !prev_is_target && now_is_target
