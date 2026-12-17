@@ -557,18 +557,67 @@ fn make_foreground(hwnd: usize) -> bool {
 /// a machine nobody is using), a window of the test's own that is brought to the front.
 struct Person {
     hwnd: usize,
-    _own: Option<ThrowawayWindow>,
+    _own: Option<OwnWindow>,
 }
 
-fn person_window(work: &Path, stamp: &str) -> Result<Person, String> {
+/// A plain window of this very process, with its own message loop. The services deskcrew starts
+/// are children of the test process, so while this window is in front they can do what an agent
+/// running under the person's front app can: hold the foreground lock against other apps.
+struct OwnWindow {
+    hwnd: usize,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl OwnWindow {
+    fn open(title: &str) -> Option<OwnWindow> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, DispatchMessageW, PM_REMOVE, PeekMessageW, TranslateMessage, WS_OVERLAPPEDWINDOW, WS_VISIBLE};
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (flag, name) = (stop.clone(), title.encode_utf16().chain([0]).collect::<Vec<u16>>());
+        let thread = thread::spawn(move || unsafe {
+            let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+            let hwnd = CreateWindowExW(0, class.as_ptr(), name.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 360, 240, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            let _ = sender.send(hwnd as usize);
+            let mut message: MSG = std::mem::zeroed();
+            while !flag.load(Ordering::SeqCst) {
+                while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !hwnd.is_null() {
+                DestroyWindow(hwnd);
+            }
+        });
+        let hwnd = receiver.recv_timeout(Duration::from_secs(5)).unwrap_or(0);
+        if hwnd == 0 {
+            stop.store(true, Ordering::SeqCst);
+            let _ = thread.join();
+            return None;
+        }
+        Some(OwnWindow { hwnd, stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for OwnWindow {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn person_window(stamp: &str) -> Result<Person, String> {
     if std::env::var_os("DESKCREW_TEST_FOREGROUND").is_some() {
         let title = format!("deskcrew-person-{stamp}");
-        let own = Form::open(work, &title, 40, 40);
-        let hwnd = find_window(&title).ok_or("the stand-in window did not appear")?;
-        if !make_foreground(hwnd) {
+        let own = OwnWindow::open(&title).ok_or("the stand-in window did not appear")?;
+        if !make_foreground(own.hwnd) {
             return Err("this session would not give a test window the foreground".into());
         }
-        return Ok(Person { hwnd, _own: Some(own) });
+        return Ok(Person { hwnd: own.hwnd, _own: Some(own) });
     }
     let hwnd = foreground();
     if plausible_person_window(hwnd) {
@@ -629,7 +678,7 @@ fn new_behaviours_on_a_real_desktop() {
     let a = "gaps";
 
     // The window standing in for the person's, for the checks that need something in front.
-    let stand_in = person_window(work.path(), &stamp);
+    let stand_in = person_window(&stamp);
 
     // A Qt line edit is committed while its app stays in the back.
     match python_with_qt() {
