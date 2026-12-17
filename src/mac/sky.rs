@@ -102,6 +102,8 @@ pub fn focus_record(window: u32, focus: bool) -> [u8; 248] {
     bytes
 }
 
+/// Unused: the record layout is unverified and posting it made the hosted test form vanish.
+#[allow(dead_code)]
 /// Make `window` key in its app (or not) without raising it. Silent no-op without SkyLight.
 pub fn focus_without_raise(pid: i32, window: u32, focus: bool) {
     let Some((record, psn_for)) = sky().and_then(|s| s.record) else { return };

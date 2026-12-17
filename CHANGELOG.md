@@ -6,7 +6,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- **New (macOS):** strokes to a background window now go out through the system's SkyLight route when it is there (falling back to the old one), which Chromium, Electron and GTK windows accept; `draw` takes `--pressure`/`--taper` as tablet pressure; and a minimized window is drawn in while covered and minimized again, or refused with "window is minimized" instead of a false `event`.
+- **New (macOS):** strokes to Chromium and Electron windows go out through the system's SkyLight route when it is there (every other app keeps the old one); `draw` takes `--pressure`/`--taper` as tablet pressure; and a minimized window is drawn in while covered and minimized again, or refused with "window is minimized" instead of a false `event`.
 
 ## [0.1.38] - 2026-12-15
 

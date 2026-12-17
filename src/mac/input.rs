@@ -212,7 +212,9 @@ pub fn stroke(
     let Some(&first) = points.first() else { return Ok(true) };
     let found = super::apps::find(window);
     let window_rect = found.as_ref().map(|w| w.rect);
-    let sky = super::sky::available();
+    // SkyLight only for Chromium and Electron family apps, which drop ordinary posted events; every
+    // other app keeps the public CGEventPostToPid route.
+    let sky = super::sky::available() && found.as_ref().is_some_and(|w| super::sky::needs_decoy(&w.app));
     // The route: SkyLight when the system has it, the ordinary post to the app otherwise.
     let send = |event: CGEventRef| -> Result<(), String> {
         if event.is_null() {
@@ -235,14 +237,10 @@ pub fn stroke(
     let pen_at = |at: usize, lift: bool| pen.and_then(|p| p.get(at)).map(|&p| if lift { 0.0 } else { pressure_unit(p) });
     let make = |kind: u32, pt: (f64, f64), tablet: Option<f64>| make_mouse_event(kind, pt, code, number, 1, flags, window, window_rect, tablet);
     if sky {
-        // Key without raising, so apps that ignore events for an inactive window take these.
-        super::sky::focus_without_raise(pid, window, true);
-        if found.as_ref().is_some_and(|w| super::sky::needs_decoy(&w.app)) {
-            let off = (-1.0, -1.0);
-            let decoy = |kind| make_mouse_event(kind, off, code, number, 1, flags, 0, None, None);
-            send(decoy(down))?;
-            send(decoy(up))?;
-        }
+        let off = (-1.0, -1.0);
+        let decoy = |kind| make_mouse_event(kind, off, code, number, 1, flags, 0, None, None);
+        send(decoy(down))?;
+        send(decoy(up))?;
     }
     send(make(down, first, pen_at(0, false)))?;
     let mut last = first;
@@ -273,9 +271,6 @@ pub fn stroke(
         last_at = at;
     }
     let up_res = send(make(up, last, pen_at(last_at, true)));
-    if sky {
-        super::sky::focus_without_raise(pid, window, false);
-    }
     if let Some(err) = drag_err {
         return Err(err);
     }
