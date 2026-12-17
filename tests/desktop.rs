@@ -724,6 +724,7 @@ fn new_behaviours_on_a_real_desktop() {
                     // be true, and the person's window stays in front in every case: where Windows
                     // withholds the foreground lock, `set` only sets the text and says so ("value").
                     let mut all_applied = true;
+                    let mut any_applied = false;
                     for round in 1..=3 {
                         let text = if round == 1 { "qt committed".to_string() } else { format!("qt committed {round}") };
                         let (ok, reply) = dc(a, &["set", "Field", &text, "-w", &title]);
@@ -742,11 +743,14 @@ fn new_behaviours_on_a_real_desktop() {
                         } else {
                             r.check(&format!("a Qt commit leaves the person's window in front (round {round})"), foreground() == front, format!("{front:#x} then {:#x}", foreground()));
                         }
-                        if !applied {
+                        if applied {
+                            any_applied = true;
+                        } else {
                             all_applied = false;
-                            r.skip(&format!("the Qt box was committed in the background (round {round})"), format!("Windows withheld the foreground lock, so only the text was set: {reply}"));
+                            r.skip(&format!("the Qt box was committed in the background (round {round})"), format!("only the text was set, or the app came forward and the reply said so: {reply}"));
                         }
                     }
+                    r.check("at least one round commits the Qt box in the background", any_applied, "every round was only set or refused");
                     let finished_before = qt.line_count("finished");
                     let (ok, reply) = dc(a, &["do", "set Field 'second'; key enter", "-w", &title]);
                     if all_applied {
