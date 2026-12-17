@@ -92,7 +92,7 @@ pub fn app(hwnd: Hwnd) -> String {
     image_name(content_pid(hwnd))
 }
 
-fn image_name(pid: u32) -> String {
+pub fn image_name(pid: u32) -> String {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
@@ -1356,6 +1356,12 @@ pub fn belongs(hwnd: Hwnd, family: &[Hwnd]) -> bool {
 /// Put an overlay window directly above this window, or above the highest of its menus and popups,
 /// and under whatever else covers them. Only overlay windows may sit in between.
 pub fn stack_above(layer: Hwnd, root: Hwnd, force: bool) {
+    stack_above_with(layer, root, force, 0);
+}
+
+/// `stack_above`, with more `SetWindowPos` flags (`SWP_SHOWWINDOW` shows a hidden layer already in
+/// place, so no frame is composed in front). True if the window was positioned.
+pub fn stack_above_with(layer: Hwnd, root: Hwnd, force: bool, flags: u32) -> bool {
     use windows_sys::Win32::{
         System::Threading::GetCurrentProcessId,
         UI::WindowsAndMessaging::{HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOOLWINDOW, WS_EX_TOPMOST},
@@ -1363,7 +1369,7 @@ pub fn stack_above(layer: Hwnd, root: Hwnd, force: bool) {
     unsafe {
         let (layer, root) = (raw(layer), raw(root));
         if IsWindow(root) == 0 {
-            return;
+            return false;
         }
         let process = |window: HWND| {
             let mut id = 0;
@@ -1395,7 +1401,7 @@ pub fn stack_above(layer: Hwnd, root: Hwnd, force: bool) {
         let mut above = GetWindow(top, GW_HWNDPREV);
         while !above.is_null() && process(above) == me {
             if above == layer && !force {
-                return;
+                return false;
             }
             above = GetWindow(above, GW_HWNDPREV);
         }
@@ -1405,7 +1411,8 @@ pub fn stack_above(layer: Hwnd, root: Hwnd, force: bool) {
             (false, false) if topmost(above) => HWND_NOTOPMOST,
             _ => above,
         };
-        SetWindowPos(layer, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(layer, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | flags);
+        true
     }
 }
 
