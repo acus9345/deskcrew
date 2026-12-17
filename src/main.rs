@@ -7,6 +7,8 @@ mod act;
 #[cfg(windows)]
 mod apps;
 #[cfg(windows)]
+mod behind;
+#[cfg(windows)]
 mod borrow;
 mod cdp;
 mod client;
