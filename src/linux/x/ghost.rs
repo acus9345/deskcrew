@@ -341,6 +341,13 @@ fn unlock_focus(x: &X, saved: &Saved) {
 
 /// Put back what `saved` says was changed: the place in the stack first (so the whole window never
 /// shows on top), then the minimized state, then the shapes.
+fn dbg(msg: String) {
+    use std::io::Write as _;
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open("/tmp/ghost.dbg") {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
 fn restore(saved: &Saved) {
     let Ok(x) = x() else { return };
     if x.conn.get_geometry(saved.frame).ok().and_then(|c| c.reply().ok()).is_none() {
@@ -438,7 +445,10 @@ impl Ghost {
         };
         let (origin, border) = frame_origin(x, frame)?;
         remember(&saved);
-        lock_focus(x, &saved);
+        if std::env::var_os("DC_NOLOCK").is_none() {
+            lock_focus(x, &saved);
+        }
+        dbg(format!("begin frame={frame} client={window} origin={origin:?} min={minimized}"));
         thread::sleep(Duration::from_millis(40));
         // From here on dropping it puts everything back, whichever step fails.
         let mut ghost = Ghost { saved, origin, border, hole: first, minimized };
@@ -449,6 +459,7 @@ impl Ghost {
         if !shows_at(window, first.0, first.1) {
             restack(x, frame, None, false, &|_| shows_at(window, first.0, first.1));
         }
+        dbg(format!("shows_at after restack: {} first={first:?} origin={:?}", shows_at(window, first.0, first.1), frame_origin(x, frame)));
         if !shows_at(window, first.0, first.1) {
             return Err("the window manager would not put the window under the pen".into());
         }
@@ -476,6 +487,7 @@ impl Ghost {
                 wait_for(Duration::from_millis(200), || front() == Some(active));
             }
         }
+        dbg(format!("mapped; frame now {:?} order_above={:?}", frame_origin(x, frame), self.saved.above));
         // The window manager may have placed the frame again.
         if let Ok((origin, border)) = frame_origin(x, frame) {
             (self.origin, self.border) = (origin, border);
