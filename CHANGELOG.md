@@ -6,6 +6,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Covered and minimized windows (Linux X11):** `draw`, `drag`, `click x,y`, `hover` and `scroll` now use the agents' own pointer in a window another one covers, or that is minimized, without moving your pointer or taking your focus. The window is shown only at the pen point (a small hole in its shape) for the moment of the stroke, then put back in the stack, whole again, and minimized again if it was; a crash in the middle is repaired at the next start. Input that has to go by XSendEvent now replies `event (unverified: some apps ignore synthetic events)`, and a minimized window is refused instead of reported done. `--pressure` and `--taper` work on X11 through a virtual pen (needs write access to `/dev/uinput` and an X server that takes new input devices; otherwise the stroke draws without pressure and says so). On pure Wayland a pointer action without `--real` is refused, because the portal would move your real pointer.
+
+
 ## [0.1.38] - 2026-12-15
 
 - **Fixed (Windows):** after `shot e12` of a single control, x,y clicks on the window still mean the pixels of the window's own shot, and a plain `shot` of the window no longer says it is unchanged without restoring them. A control's picture is saved under its own name (`-w3-e12.png`) and its pixels are not for x,y clicks: use the control ref (`click e12`, `draw e12`).

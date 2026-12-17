@@ -72,6 +72,8 @@ const MENU_DEPTH: usize = 4;
 const LEAST_CHANGE: u32 = 4;
 const STOP_WATCH: Duration = Duration::from_millis(50);
 const STOPPED: &str = "stopped by the person with Ctrl+Alt+Esc: ask them before doing more (deskcrew resume clears it)";
+/// What a reply says when a point or key went by XSendEvent: GTK 4, menus, SDL and others drop those.
+const EVENT_REPLY: &str = "event (unverified: some apps ignore synthetic events)";
 const NO_WINDOW: &str = "no window yet: run deskcrew windows, then deskcrew see <name>";
 const MARKED: [&str; 11] = ["button", "edit", "menuitem", "checkbox", "radio", "combobox", "tab", "item", "link", "slider", "spinner"];
 
@@ -525,6 +527,21 @@ fn env_quiet() -> bool {
         .unwrap_or(false)
 }
 
+/// How a pointer job went: done with this route in the reply, or why the agents' own pointer could not be used.
+enum Pen<T> {
+    Done(T, String),
+    Unavailable(String),
+}
+
+/// The reply for input sent by XSendEvent, which nothing confirms the app took.
+fn event_reply(why: &str) -> String {
+    format!("{EVENT_REPLY}; the ghost pen could not be used: {why}")
+}
+
+fn wayland_pointer_refusal(what: &str) -> String {
+    format!("refused: on Wayland {what} would move your real pointer (the portal has no pointer of its own): run it again with --real to allow that")
+}
+
 fn quiet_blocked(verb: &str, flags: &Flags, steps: Option<&[Step]>) -> Option<&'static str> {
     if verb == "focus" {
         return Some("refused: quiet mode is on (focus is disabled; run 'deskcrew quiet off' to allow)");
@@ -763,6 +780,15 @@ impl Service {
         }
     }
 
+    /// The window as `window_of` has it, or where a minimized one was: points on it can still be checked
+    /// and the ghost pen can draw in it.
+    fn window_or_hidden(&self, tracked: &Tracked) -> Result<WindowInfo, String> {
+        self.window_of(tracked).or_else(|closed| match &tracked.key {
+            WindowKey::X11(id) => x::find_minimized(*id).map(WindowInfo::from_x).ok_or(closed),
+            WindowKey::AtSpi(_) => Err(closed),
+        })
+    }
+
     fn read(&self, tracked: &Tracked, view: &mut View, all: bool) -> Result<(), String> {
         let window = self.window_of(tracked)?;
         let bus_result = atspi::bus();
@@ -853,7 +879,7 @@ impl Service {
             let frames = self.agents.lock().unwrap().get(who).and_then(|a| a.shots.get(&tracked.key).map(|s| s.frames));
             let frames = frames.ok_or("x,y are pixels in a shot: take one first")?;
             let (px, py) = frames.to_screen(px, py);
-            let (left, top, w, h) = self.window_of(tracked)?.rect;
+            let (left, top, w, h) = self.window_or_hidden(tracked)?.rect;
             if w > 0 && h > 0 && (px < left || py < top || px >= left + w || py >= top + h) {
                 return Err("refused: that point is not on the window".into());
             }
@@ -1152,6 +1178,7 @@ impl Service {
             if self.quiet.load(Ordering::Relaxed) {
                 return Err("refused: quiet mode is on (Wayland portal input uses the shared desktop seat; run 'deskcrew quiet off' to allow)".into());
             }
+            self.wayland_pointer_gate(flags, tracked, "a click")?;
             return match portal::click(px, py, button, count, hold, &with) {
                 Ok(()) => Ok("portal".into()),
                 Err(portal_err) => Err(match atspi_error {
@@ -1164,15 +1191,17 @@ impl Service {
         // which works on GTK/Qt/Chromium/Firefox without raising the window or moving the person's
         // cursor. Fall back to background XSendEvent when covered or in quiet mode.
         if !flags.real && !flags.mouse {
-            if !self.quiet.load(Ordering::Relaxed) && self.pointer_for(&with) == By::Agent {
-                let _turn = self.real_input.lock().unwrap();
-                if x::shows_at(xid, px, py) {
-                    x::click(By::Agent, px, py, button, count, hold)?;
-                    return Ok("own pointer".into());
-                }
-            }
+            let pen = self.agent_pointer_work(xid, &with, &[(px, py)], |before| {
+                before(px, py);
+                x::click(By::Agent, px, py, button, count, hold)
+            })?;
+            let why = match pen {
+                Pen::Done((), route) => return Ok(route),
+                Pen::Unavailable(why) => why,
+            };
+            self.no_synthetic_for_hidden(xid)?;
             self.keep_behind(tracked, flags, || x::send_click(xid, px, py, button, count, hold, &with))?;
-            return Ok("event".into());
+            return Ok(event_reply(&why));
         }
         let by = if flags.mouse { By::Person } else { self.pointer_for(&with) };
         self.with_pointer(by, tracked, (px, py), || {
@@ -1186,6 +1215,78 @@ impl Service {
     /// The agents' own pointer where there is one and no keys are held with it.
     fn pointer_for(&self, held: &[u32]) -> By {
         if held.is_empty() && x::own_pointer() { By::Agent } else { By::Person }
+    }
+
+    /// Pointer work by the agents' own pointer with the person's pointer and focus left alone. Where
+    /// another window covers the points, or the window is minimized, the ghost pen shows the window
+    /// at the pen point only for the moment of the work and puts everything back. `work` gets a
+    /// function to call before each move of the pointer. Agents take turns on the pointer.
+    /// `Pen::Unavailable` says why the work could not be done this way, and nothing was done.
+    fn agent_pointer_work<T>(
+        &self,
+        xid: u32,
+        held: &[u32],
+        points: &[(i32, i32)],
+        work: impl FnOnce(&mut dyn FnMut(i32, i32)) -> Result<T, String>,
+    ) -> Result<Pen<T>, String> {
+        if self.quiet.load(Ordering::Relaxed) {
+            return Ok(Pen::Unavailable("quiet mode is on".into()));
+        }
+        if self.pointer_for(held) != By::Agent {
+            return Ok(Pen::Unavailable("no pointer of their own here".into()));
+        }
+        let _turn = self.real_input.lock().unwrap();
+        let minimized = x::is_minimized(xid);
+        if !minimized && points.iter().all(|p| x::shows_at(xid, p.0, p.1)) {
+            return work(&mut |_, _| {}).map(|value| Pen::Done(value, "own pointer".into()));
+        }
+        let Some(&first) = points.first() else { return Ok(Pen::Unavailable("nowhere to point".into())) };
+        // The window manager may focus the window on the pen's press: give the keyboard back unless the
+        // person moved the pointer or switched windows meanwhile (no time limit: strokes take a while).
+        let before = x::front();
+        let ptr_before = x::pointer_state();
+        match x::Ghost::begin(xid, first, minimized) {
+            Ok(mut ghost) => {
+                let label = ghost.label();
+                let outcome = work(&mut |px, py| ghost.follow(px, py));
+                // The window goes back where it was before anything else is checked.
+                drop(ghost);
+                let label = if minimized {
+                    format!("{label}; {}", if x::is_minimized(xid) { "minimized again" } else { "it could not be minimized again" })
+                } else {
+                    label.to_string()
+                };
+                if let Some(prev) = before
+                    && should_restore_behind(xid, prev, x::front(), ptr_before, x::pointer_state(), Duration::ZERO)
+                {
+                    x::lower_behind(xid, prev);
+                    let _ = x::activate(prev);
+                }
+                outcome.map(|value| Pen::Done(value, label))
+            }
+            Err(reason) => Ok(Pen::Unavailable(reason)),
+        }
+    }
+
+    /// A minimized window cannot take synthetic events, and saying it did would be false.
+    fn no_synthetic_for_hidden(&self, xid: u32) -> Result<(), String> {
+        if x::is_minimized(xid) {
+            return Err("refused: that window is minimized and could not be shown without taking your focus (nothing was sent): restore it, or use --real".into());
+        }
+        Ok(())
+    }
+
+    /// Pointer input on pure Wayland goes through the RemoteDesktop portal, which moves the real
+    /// pointer. That is only done when `--real` or `--mouse` asks for it, and never for a window
+    /// that is not shown (the input would land on whatever is shown there).
+    fn wayland_pointer_gate(&self, flags: &Flags, tracked: &Tracked, what: &str) -> Result<(), String> {
+        if self.window_of(tracked).is_err() {
+            return Err(format!("refused: that window is minimized or hidden, so {what} would land on whatever is shown there"));
+        }
+        if flags.real || flags.mouse {
+            return Ok(());
+        }
+        Err(wayland_pointer_refusal(what))
     }
 
     /// Run pointer work: with the agents' own pointer where the window shows at the point, with
@@ -1218,19 +1319,21 @@ impl Service {
             if self.quiet.load(Ordering::Relaxed) {
                 return Err("refused: quiet mode is on (Wayland portal hover moves the real pointer; run 'deskcrew quiet off' to allow)".into());
             }
+            self.wayland_pointer_gate(flags, tracked, "a hover")?;
             portal::hover(px, py)?;
             return Ok("portal".into());
         };
         if !flags.real && !flags.mouse {
-            if !self.quiet.load(Ordering::Relaxed) && self.pointer_for(&[]) == By::Agent {
-                let _turn = self.real_input.lock().unwrap();
-                if x::shows_at(xid, px, py) {
-                    x::move_by(By::Agent, px, py)?;
-                    return Ok("own pointer".into());
-                }
-            }
+            let why = match self.agent_pointer_work(xid, &[], &[(px, py)], |before| {
+                before(px, py);
+                x::move_by(By::Agent, px, py)
+            })? {
+                Pen::Done((), route) => return Ok(route),
+                Pen::Unavailable(why) => why,
+            };
+            self.no_synthetic_for_hidden(xid)?;
             self.keep_behind(tracked, flags, || x::send_hover(xid, px, py))?;
-            return Ok("event".into());
+            return Ok(event_reply(&why));
         }
         let by = if flags.mouse { By::Person } else { self.pointer_for(&[]) };
         self.with_pointer(by, tracked, (px, py), || x::move_by(by, px, py))
@@ -1274,7 +1377,7 @@ impl Service {
                 }
                 Ok(())
             })?;
-            return Ok("event".into());
+            return Ok(EVENT_REPLY.into());
         }
         Err("that control's text can't be set: try type".into())
     }
@@ -1481,7 +1584,7 @@ impl Service {
             if typed < text.chars().count() {
                 return Err(format!("{STOPPED} (typed {typed} of {} characters)", text.chars().count()));
             }
-            return Ok("event".into());
+            return Ok(EVENT_REPLY.into());
         }
         // Standard X11 path: `keyboard()` sets X input focus briefly without raising the window.
         let person = x::front();
@@ -1651,7 +1754,7 @@ impl Service {
                     _ => {}
                 }
             }
-            return Ok("event".into());
+            return Ok(EVENT_REPLY.into());
         }
         self.keyboard(tracked, || {
             let mut chord = x::Chord { modifiers: chord.modifiers.clone(), key: chord.key };
@@ -1747,19 +1850,21 @@ impl Service {
             if self.quiet.load(Ordering::Relaxed) {
                 return Err("refused: quiet mode is on (Wayland portal scroll moves the real pointer; run 'deskcrew quiet off' to allow)".into());
             }
+            self.wayland_pointer_gate(flags, tracked, "scrolling")?;
             portal::wheel(px, py, notches, sideways)?;
             return Ok("portal".into());
         };
         if !flags.real && !flags.mouse {
-            if !self.quiet.load(Ordering::Relaxed) && self.pointer_for(&[]) == By::Agent {
-                let _turn = self.real_input.lock().unwrap();
-                if x::shows_at(xid, px, py) {
-                    x::wheel(By::Agent, px, py, notches, sideways)?;
-                    return Ok("own pointer".into());
-                }
-            }
+            let why = match self.agent_pointer_work(xid, &[], &[(px, py)], |before| {
+                before(px, py);
+                x::wheel(By::Agent, px, py, notches, sideways)
+            })? {
+                Pen::Done((), route) => return Ok(route),
+                Pen::Unavailable(why) => why,
+            };
+            self.no_synthetic_for_hidden(xid)?;
             self.keep_behind(tracked, flags, || x::send_wheel(xid, px, py, notches, sideways))?;
-            return Ok("event".into());
+            return Ok(event_reply(&why));
         }
         let by = if flags.mouse { By::Person } else { self.pointer_for(&[]) };
         self.with_pointer(by, tracked, (px, py), || x::wheel(by, px, py, notches, sideways))
@@ -1767,10 +1872,14 @@ impl Service {
 
     fn strokes(&self, who: &str, flags: &Flags, tracked: &Tracked, strokes: &[Vec<(f32, f32)>], button: Button, modifiers: &[u32]) -> Reply {
         let stop = || STOP.load(Ordering::Relaxed);
+        // The pressure `draw --pressure/--taper` asked for, one entry per non-empty stroke.
+        let plan = motion::take_pressure_plan();
+        let wants_pressure = plan.iter().any(Option::is_some);
         let Some(xid) = tracked.x11 else {
             if self.quiet.load(Ordering::Relaxed) {
                 return Err("refused: quiet mode is on (Wayland portal drawing moves the real pointer; run 'deskcrew quiet off' to allow)".into());
             }
+            self.wayland_pointer_gate(flags, tracked, "drawing")?;
             for stroke in strokes {
                 if !portal::stroke(stroke, button, modifiers, &stop)? {
                     return Err(STOPPED.into());
@@ -1778,32 +1887,75 @@ impl Service {
             }
             return Ok("portal".into());
         };
-        let window = self.window_of(tracked)?.rect;
-        if !strokes.iter().flatten().all(|p| motion::point_in_rect(*p, window)) {
-            return Err("refused: that stroke leaves the window".into());
+        let minimized = x::is_minimized(xid);
+        // A minimized window has no place on the screen to check against until it is shown.
+        let inside = |tracked: &Tracked| -> Result<(), String> {
+            let window = self.window_or_hidden(tracked)?.rect;
+            if strokes.iter().flatten().all(|p| motion::point_in_rect(*p, window)) { Ok(()) } else { Err("refused: that stroke leaves the window".into()) }
+        };
+        if !minimized {
+            inside(tracked)?;
         }
         if let Some(&(px, py)) = strokes.first().and_then(|s| s.first()) {
             self.cursor_on(who, flags, tracked, (px as i32, py as i32, 0, 0), false);
         }
-        // When uncovered on X11, prefer deskcrew's dedicated XI2 agent pointer (`By::Agent`),
-        // which works in Krita/GIMP/GTK/Qt/Chromium without raising the window or touching the
-        // person's cursor. Fall back to background XSendEvent when covered or in quiet mode.
+        // On X11 the agents' own XInput 2 pointer draws without raising the window or touching the
+        // person's pointer: where the window shows at every point as it is, and where another window
+        // covers it or it is minimized, through the ghost pen. Only when neither can be done does
+        // the stroke go by XSendEvent, which nothing confirms the app took.
         if !flags.real && !flags.mouse {
-            if !self.quiet.load(Ordering::Relaxed) && self.pointer_for(modifiers) == By::Agent {
-                let _turn = self.real_input.lock().unwrap();
-                if strokes.iter().flatten().all(|p| x::shows_at(xid, p.0 as i32, p.1 as i32)) {
-                    for stroke in strokes {
-                        if !x::stroke(By::Agent, stroke, button, &stop, &mut |at, px, py| {
-                            if at.is_multiple_of(3) {
-                                self.overlay.jump(who, px, py);
-                            }
-                        })? {
-                            return Err(STOPPED.into());
-                        }
-                    }
-                    return Ok("own pointer".into());
+            let points: Vec<(i32, i32)> = strokes.iter().flatten().map(|p| (p.0 as i32, p.1 as i32)).collect();
+            let first = points.first().copied().into_iter().collect::<Vec<_>>();
+            // Where it shows already, every point is checked; under the ghost pen only the first.
+            let visible = !minimized && points.iter().all(|p| x::shows_at(xid, p.0, p.1));
+            let pen = self.agent_pointer_work(xid, modifiers, if visible { &points } else { &first }, |follow| {
+                if minimized {
+                    inside(tracked)?;
                 }
-            }
+                let mut note: Option<String> = None;
+                let mut at_stroke = 0;
+                for stroke in strokes {
+                    let curve = if stroke.is_empty() {
+                        None
+                    } else {
+                        at_stroke += 1;
+                        plan.get(at_stroke - 1).cloned().flatten()
+                    };
+                    let mut moved = |at: usize, px: i32, py: i32| {
+                        if at.is_multiple_of(3) {
+                            self.overlay.jump(who, px, py);
+                        }
+                    };
+                    let pressure = match (&curve, button) {
+                        (Some((_, profile)), Button::Left) => match x::pen_available() {
+                            Ok(()) => Some(profile),
+                            Err(why) => {
+                                note = Some(format!("no pen pressure: {why}"));
+                                None
+                            }
+                        },
+                        (Some(_), _) => {
+                            note = Some("no pen pressure: only the left button is a pen".into());
+                            None
+                        }
+                        _ => None,
+                    };
+                    let finished = match pressure {
+                        Some(profile) => x::pen_stroke(stroke, profile, &stop, follow, &mut moved)?,
+                        None => x::stroke_with(By::Agent, stroke, button, &stop, follow, &mut moved)?,
+                    };
+                    if !finished {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(note))
+            })?;
+            let why = match pen {
+                Pen::Done(Some(note), route) => return Ok(note.map_or(route.clone(), |note| format!("{route}; {note}"))),
+                Pen::Done(None, _) => return Err(STOPPED.into()),
+                Pen::Unavailable(why) => why,
+            };
+            self.no_synthetic_for_hidden(xid)?;
             let mut held = self.held_keys(who);
             held.extend_from_slice(modifiers);
             let finished = self.keep_behind(tracked, flags, || -> Result<bool, String> {
@@ -1819,7 +1971,8 @@ impl Service {
                 }
                 Ok(true)
             })?;
-            return if finished { Ok("event".into()) } else { Err(STOPPED.into()) };
+            let reply = event_reply(&why);
+            return if finished { Ok(if wants_pressure { format!("{reply}; no pen pressure on this route") } else { reply }) } else { Err(STOPPED.into()) };
         }
         // Explicit --real / --mouse path.
         let by = if flags.mouse { By::Person } else { self.pointer_for(modifiers) };
@@ -1863,6 +2016,7 @@ impl Service {
                 if by == By::Agent { "own pointer, window brought forward" } else { "pointer" }.to_string()
             }
         };
+        let route = if wants_pressure { format!("{route}; no pen pressure on this route") } else { route };
         if finished.get() { Ok(route) } else { Err(STOPPED.into()) }
     }
 
@@ -1923,6 +2077,8 @@ impl Service {
 
     /// Strokes of x,y points in the last shot, or from a control's top left.
     fn draw(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, words: &[String]) -> Reply {
+        // Drops any pressure plan this draw leaves, so a later stroke cannot pick it up.
+        let _plan = motion::PlanGuard;
         let strokes = self.plan_draw(who, flags, tracked, view, words)?;
         let button = flags.mouse_button()?;
         let mut modifiers = flags.modifiers()?;
@@ -2118,7 +2274,9 @@ impl Service {
         let tracked = self.pick(who, flags.window.as_deref())?;
         let mut guard = tracked.view.lock().unwrap();
         let view = &mut *guard;
-        if !view.read_once {
+        // A minimized window has nothing on screen to read; the ghost pen shows it only for its stroke.
+        let minimized = || tracked.x11.is_some_and(x::is_minimized);
+        if !view.read_once && !minimized() {
             self.read(&tracked, view, false)?;
         }
         let before = self.seen(who, &tracked.key).unwrap_or_else(|| view.lines.clone());
@@ -2140,9 +2298,11 @@ impl Service {
             thread::sleep(BETWEEN_STEPS);
         }
         let waited_only = !routes.is_empty() && routes.iter().all(|r| r == "found" || r == "waited");
-        let settled = if waited_only { Ok(()) } else { self.settle(&tracked, view) };
+        let hidden = minimized();
+        let settled = if waited_only || hidden { Ok(()) } else { self.settle(&tracked, view) };
         let mut out = vec![if routes.len() > 1 { format!("ok {} steps", routes.len()) } else { format!("ok {}", routes.first().map_or("", String::as_str)) }];
         match settled {
+            Ok(()) if hidden => out.push("the window is minimized, so its controls were not read".into()),
             Ok(()) => {
                 let (changes, complete) = lines::change_report(&before, &view.lines);
                 let nothing = changes.is_empty();
@@ -2975,6 +3135,10 @@ pub fn run() {
             });
         }
     });
+    // A crash in the middle of a ghost pen stroke leaves a window raised or holed: put it back.
+    if x::has_display() {
+        x::ghost_recover();
+    }
     // Ctrl+Alt+Esc, read from the key state: nothing is grabbed, so the person's keys are untouched.
     if x::has_display() {
         thread::spawn(|| {
@@ -3048,6 +3212,19 @@ fn should_restore_behind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_events_are_never_reported_as_confirmed() {
+        assert!(EVENT_REPLY.starts_with("event (unverified"));
+        let reply = event_reply("no Shape extension");
+        assert!(reply.starts_with(EVENT_REPLY) && reply.contains("no Shape extension"));
+    }
+
+    #[test]
+    fn wayland_pointer_refusal_names_the_real_pointer_and_the_way_out() {
+        let text = wayland_pointer_refusal("drawing");
+        assert!(text.starts_with("refused:") && text.contains("real pointer") && text.contains("--real"), "{text}");
+    }
 
     #[test]
     fn quiet_mode_blocks_focus_and_real_input() {

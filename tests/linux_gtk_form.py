@@ -342,6 +342,10 @@ def main():
         if (event.state & btn_mask) and active_stroke[0] is not None:
             moves[0] += 1
             active_stroke[0].append((event.x, event.y))
+            # A pen (a tablet attached to the agents' pointer) reports pressure; a mouse does not.
+            has_pressure, pressure = event.get_axis(Gdk.AxisUse.PRESSURE)
+            if has_pressure:
+                note(f"pressure {pressure:.2f}")
             pad.queue_draw()
         return True
 
