@@ -7,8 +7,8 @@
 // person's own window switches always win (nothing is moved while they hold a button or Alt/Win).
 use crate::win::{self, Hwnd};
 use std::{
-    collections::HashSet,
-    mem::zeroed,
+    collections::{HashMap, HashSet},
+    mem::{size_of, zeroed},
     ptr::null_mut,
     sync::{
         Mutex, OnceLock,
@@ -48,14 +48,107 @@ enum Rule {
     Pids(Vec<u32>),
     /// Any window that was not there before a launch, whatever process opens it (single-instance
     /// apps hand the window to a running process; Store apps open it inside another one's frame).
-    Fresh(HashSet<Hwnd>),
+    Fresh(HashSet<Hwnd>, Family),
+}
+
+/// One process as the system lists them: who started it and its program's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proc {
+    pub parent: u32,
+    /// Lower case, without `.exe`.
+    pub name: String,
+}
+
+/// The processes a launch can open windows in: the program started (by name), what that program
+/// started, and Store apps that appeared inside a frame while it ran. A window of any other
+/// process is not the launch's, however new it is: it may be one the person opened themselves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Family {
+    /// The program started, as its file name without `.exe`, when known.
+    pub name: Option<String>,
+    /// Every process running before the launch.
+    pub before: HashSet<u32>,
+}
+
+const ANCESTOR_STEPS: usize = 16;
+
+/// True if a window of `target` (the process that owns the window, or for a Store frame the app
+/// inside it) belongs to the launch.
+pub fn family_has(family: &Family, procs: &HashMap<u32, Proc>, target: u32, store_frame: bool) -> bool {
+    if target == 0 {
+        return false;
+    }
+    let is_new = !family.before.contains(&target);
+    // A Store app opens inside a frame of Windows' own, with a name unrelated to the one asked for.
+    if store_frame {
+        return is_new;
+    }
+    let Some(name) = &family.name else { return is_new };
+    // The program itself, started now or running already (a single-instance app forwards to it).
+    if procs.get(&target).is_some_and(|p| &p.name == name) {
+        return true;
+    }
+    if !is_new {
+        return false;
+    }
+    let mut at = target;
+    for _ in 0..ANCESTOR_STEPS {
+        let Some(proc) = procs.get(&at) else { return false };
+        if &proc.name == name {
+            return true;
+        }
+        if proc.parent == at || proc.parent == 0 {
+            return false;
+        }
+        at = proc.parent;
+    }
+    false
+}
+
+/// Every running process, by id.
+fn processes() -> HashMap<u32, Proc> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
+    };
+    let mut out = HashMap::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut entry: PROCESSENTRY32W = zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+            let file = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+            let name = file.strip_suffix(".exe").unwrap_or(&file).to_string();
+            out.insert(entry.th32ProcessID, Proc { parent: entry.th32ParentProcessID, name });
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    out
+}
+
+/// The ids of every running process: what a launch starts from.
+pub fn process_ids() -> HashSet<u32> {
+    processes().into_keys().collect()
 }
 
 impl Rule {
-    fn hits(&self, root: Hwnd, pid: u32, content_pid: u32) -> bool {
+    fn hits(&self, root: Hwnd, pid: u32, content_pid: u32, store_frame: bool) -> bool {
         match self {
             Rule::Pids(pids) => pids.contains(&pid) || pids.contains(&content_pid),
-            Rule::Fresh(before) => !before.contains(&root),
+            Rule::Fresh(before, family) => {
+                !before.contains(&root) && {
+                    let target = if store_frame { content_pid } else { pid };
+                    // The program's own window is known by name without reading the process list.
+                    let by_name = !store_frame && family.name.as_ref().is_some_and(|n| win::image_name(target).eq_ignore_ascii_case(n));
+                    by_name || family_has(family, &processes(), target, store_frame)
+                }
+            }
         }
     }
 }
@@ -123,9 +216,30 @@ fn above(hwnd: HWND, person: HWND) -> bool {
     false
 }
 
+/// A window's process ids: its own, and the app's inside it when it is a Store app's frame.
+#[derive(Clone, Copy, Debug)]
+pub struct AppIds {
+    pub own: u32,
+    pub content: u32,
+    pub store_frame: bool,
+}
+
+/// True if two windows belong to one app. Every Store app sits in a frame of one shared process,
+/// so frames are told apart by the app inside, and a frame whose app is not known yet is nobody's.
+pub fn same_app_ids(a: AppIds, b: AppIds) -> bool {
+    let unknown = |x: AppIds| x.store_frame && x.content == x.own;
+    if unknown(a) || unknown(b) {
+        return false;
+    }
+    a.content == b.content
+}
+
+fn app_ids(hwnd: Hwnd) -> AppIds {
+    AppIds { own: win::pid(hwnd), content: win::content_pid(hwnd), store_frame: win::class(hwnd) == "ApplicationFrameWindow" }
+}
+
 fn same_app(a: Hwnd, b: Hwnd) -> bool {
-    let (pa, pb) = (win::pid(a), win::pid(b));
-    pa == pb || win::content_pid(a) == win::content_pid(b)
+    same_app_ids(app_ids(a), app_ids(b))
 }
 
 fn handle(hwnd: HWND) {
@@ -148,15 +262,20 @@ fn handle(hwnd: HWND) {
         // it is in front too; otherwise the dialog goes right behind the person's window, still
         // above its owner.
         let owner = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
-        let facts_for = |window: HWND| Facts {
-            targeted: watch.rule.hits(window as Hwnd, win::pid(window as Hwnd), win::content_pid(window as Hwnd)),
+        let facts_for = |window: HWND| {
+            let above_person = above(window, person);
+            Facts {
+            // Behind the person's window already: nothing more to look at.
+            targeted: above_person
+                && watch.rule.hits(window as Hwnd, win::pid(window as Hwnd), win::content_pid(window as Hwnd), win::class(window as Hwnd) == "ApplicationFrameWindow"),
             is_person: window == person,
-            person_app: same_app(window as Hwnd, watch.person),
+            person_app: above_person && same_app(window as Hwnd, watch.person),
             owned_by_person: owner == person && window != person,
             topmost: unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST != 0,
-            above_person: above(window, person),
+            above_person,
             person_usable: usable,
             switching: false,
+            }
         };
         let mut moving = hwnd;
         let mut facts = facts_for(hwnd);
@@ -220,21 +339,32 @@ fn hook_thread() -> u32 {
     })
 }
 
+/// The state last asked of the hook thread. Held across a whole sync, so a request cannot be
+/// judged against a hook switch still in flight, and requests reach the thread in order.
+static REQUESTED: Mutex<bool> = Mutex::new(false);
+
+/// What to ask of the hook thread, if anything.
+fn switch_needed(requested: bool, wanted: bool) -> Option<bool> {
+    (requested != wanted).then_some(wanted)
+}
+
 /// Hooks are on while something is watched, and only then: every window event in the system
 /// would otherwise wake the service.
 fn sync_hooks() {
+    let mut requested = REQUESTED.lock().unwrap_or_else(|e| e.into_inner());
     let wanted = {
         let held = lock();
         held.keeper.is_some() || !held.launches.is_empty()
     };
-    if wanted == HOOKED.load(Ordering::Acquire) {
-        return;
+    if let Some(next) = switch_needed(*requested, wanted) {
+        let id = hook_thread();
+        if id == 0 {
+            return;
+        }
+        if unsafe { PostThreadMessageW(id, if next { WM_HOOK_ON } else { WM_HOOK_OFF }, 0 as WPARAM, 0 as LPARAM) } != 0 {
+            *requested = next;
+        }
     }
-    let id = hook_thread();
-    if id == 0 {
-        return;
-    }
-    unsafe { PostThreadMessageW(id, if wanted { WM_HOOK_ON } else { WM_HOOK_OFF }, 0 as WPARAM, 0 as LPARAM) };
     if wanted {
         // A launch is about to start a window: the hook must be in before it does.
         let started = Instant::now();
@@ -266,9 +396,12 @@ pub fn follow(guarded: Option<(Hwnd, &[u32])>) {
 /// While alive, every window that was not in `before` is slotted behind `person`.
 pub struct LaunchWatch(u64);
 
-pub fn launch_watch(person: Hwnd, before: &HashSet<Hwnd>) -> LaunchWatch {
+/// `name` is the program being started (file name without `.exe`), `processes_before` every
+/// process running before it starts.
+pub fn launch_watch(person: Hwnd, before: &HashSet<Hwnd>, name: Option<String>, processes_before: HashSet<u32>) -> LaunchWatch {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    lock().launches.push((id, Watch { person, rule: Rule::Fresh(before.clone()) }));
+    let family = Family { name: name.filter(|n| !n.is_empty()), before: processes_before };
+    lock().launches.push((id, Watch { person, rule: Rule::Fresh(before.clone(), family) }));
     sync_hooks();
     LaunchWatch(id)
 }
@@ -313,16 +446,69 @@ mod tests {
     #[test]
     fn pid_rule_matches_the_app_and_its_store_content() {
         let rule = Rule::Pids(vec![10, 20]);
-        assert!(rule.hits(1, 10, 10));
-        assert!(rule.hits(1, 99, 20));
-        assert!(!rule.hits(1, 99, 98));
+        assert!(rule.hits(1, 10, 10, false));
+        assert!(rule.hits(1, 99, 20, true));
+        assert!(!rule.hits(1, 99, 98, false));
+    }
+
+    fn procs(list: &[(u32, u32, &str)]) -> HashMap<u32, Proc> {
+        list.iter().map(|(pid, parent, name)| (*pid, Proc { parent: *parent, name: name.to_string() })).collect()
+    }
+
+    fn family(name: Option<&str>, before: &[u32]) -> Family {
+        Family { name: name.map(String::from), before: before.iter().copied().collect() }
     }
 
     #[test]
-    fn fresh_rule_matches_only_windows_not_there_before() {
-        let rule = Rule::Fresh([1, 2].into_iter().collect());
-        assert!(!rule.hits(1, 5, 5));
-        assert!(rule.hits(3, 5, 5));
+    fn launch_family_is_the_program_its_children_and_new_store_apps() {
+        let all = procs(&[(1, 0, "explorer"), (5, 1, "krita"), (6, 5, "krita"), (7, 5, "helper"), (8, 1, "chrome"), (9, 8, "chrome"), (10, 1, "calculatorapp")]);
+        let f = family(Some("krita"), &[1, 5, 8]);
+        // A running copy that the launch forwards to, a new copy, and a child of it.
+        assert!(family_has(&f, &all, 5, false));
+        assert!(family_has(&f, &all, 6, false));
+        assert!(family_has(&f, &all, 7, false));
+        // A window the person opened themselves, new or old, is not the launch's.
+        assert!(!family_has(&f, &all, 9, false));
+        assert!(!family_has(&f, &all, 8, false));
+        // A Store app inside a frame counts if it is new, not if it was running before.
+        assert!(family_has(&f, &all, 10, true));
+        assert!(!family_has(&family(Some("krita"), &[10]), &all, 10, true));
+        assert!(!family_has(&f, &all, 0, false));
+    }
+
+    #[test]
+    fn launch_family_without_a_name_is_any_new_process() {
+        let all = procs(&[(8, 1, "chrome"), (9, 1, "other")]);
+        let f = family(None, &[8]);
+        assert!(family_has(&f, &all, 9, false));
+        assert!(!family_has(&f, &all, 8, false));
+    }
+
+    #[test]
+    fn ancestor_loops_end() {
+        let all = procs(&[(2, 3, "a"), (3, 2, "b")]);
+        assert!(!family_has(&family(Some("zzz"), &[]), &all, 2, false));
+    }
+
+    #[test]
+    fn two_store_frames_are_two_apps() {
+        let frame = |own, content| AppIds { own, content, store_frame: true };
+        let plain = |pid| AppIds { own: pid, content: pid, store_frame: false };
+        assert!(!same_app_ids(frame(4, 20), frame(4, 30)));
+        assert!(same_app_ids(frame(4, 20), frame(4, 20)));
+        assert!(same_app_ids(frame(4, 20), plain(20)));
+        assert!(same_app_ids(plain(7), plain(7)));
+        assert!(!same_app_ids(plain(7), plain(8)));
+        // An app not seen inside its frame yet is not mistaken for another one.
+        assert!(!same_app_ids(frame(4, 4), frame(4, 4)));
+    }
+
+    #[test]
+    fn hooks_switch_only_when_the_wanted_state_differs_from_the_last_request() {
+        assert_eq!(switch_needed(false, true), Some(true));
+        assert_eq!(switch_needed(true, false), Some(false));
+        assert_eq!(switch_needed(true, true), None);
+        assert_eq!(switch_needed(false, false), None);
     }
 
     #[test]

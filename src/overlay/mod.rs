@@ -312,9 +312,8 @@ impl Agent {
     /// the cursor over a window that covers its target.
     fn reveal(&mut self) {
         if !self.visible {
-            self.layer.show();
+            self.layer.show_above_or_raise(self.over);
             self.visible = true;
-            self.stack(true);
         }
     }
 
@@ -442,8 +441,7 @@ impl Flash {
         let settled = !animated;
         let flash = Flash { layer, x: target.x - margin, y: target.y - margin, started: Instant::now(), aside: false, colour, target, scale, animated, settled, over };
         flash.layer.present(flash.x, flash.y, 0);
-        flash.layer.show();
-        flash.layer.above_or_raise(over, true);
+        flash.layer.show_above_or_raise(over);
         Some(flash)
     }
 

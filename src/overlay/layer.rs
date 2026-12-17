@@ -14,7 +14,7 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW,
         WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
     },
 };
@@ -236,6 +236,24 @@ impl Layer {
     pub fn show(&self) {
         if !self.hwnd.is_null() {
             unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+        }
+    }
+
+    /// Show the window already in its place in the stack: shown first and stacked after, one frame
+    /// can be composed in front of a window that covers the target.
+    pub fn show_above_or_raise(&self, window: Option<Hwnd>) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let placed = match window {
+            Some(window) => win::stack_above_with(self.hwnd as Hwnd, window, true, SWP_SHOWWINDOW),
+            None => {
+                unsafe { SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) };
+                true
+            }
+        };
+        if !placed {
+            self.show();
         }
     }
 

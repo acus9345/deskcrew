@@ -15,7 +15,7 @@ use std::{
 };
 use x11rb::{connection::Connection as _, protocol::xinput::{self, ConnectionExt as _}};
 
-const NAME: &str = "deskcrew pen";
+const NAME_PREFIX: &str = "deskcrew pen";
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_ABS: u16 = 3;
@@ -49,10 +49,22 @@ pub fn tablet() -> Result<&'static Tablet, String> {
     TABLET.get_or_init(make).as_ref().map_err(Clone::clone)
 }
 
+/// The pen's name: one per process, so two services on one display each find only their own.
+fn pen_name(pid: u32) -> String {
+    format!("{NAME_PREFIX} {pid}")
+}
+
+/// True if an input device of the X server is this process's pen, by its whole name.
+fn is_this_pen(device_name: &[u8], name: &str) -> bool {
+    device_name == name.as_bytes()
+}
+
 /// The legacy `uinput_user_dev` the kernel reads before the device is created.
-fn user_dev(width: i32, height: i32) -> Vec<u8> {
+fn user_dev(name: &str, width: i32, height: i32) -> Vec<u8> {
     let mut bytes = vec![0u8; 80 + 8 + 4 + 4 * 4 * ABS_COUNT];
-    bytes[..NAME.len()].copy_from_slice(NAME.as_bytes());
+    // The kernel keeps 80 bytes, the last for the end of the name.
+    let name = &name.as_bytes()[..name.len().min(79)];
+    bytes[..name.len()].copy_from_slice(name);
     for (at, value) in [BUS_USB, 0x1209, 0xdc01, 1].into_iter().enumerate() {
         bytes[80 + at * 2..82 + at * 2].copy_from_slice(&value.to_ne_bytes());
     }
@@ -96,7 +108,8 @@ fn make() -> Result<Tablet, String> {
     for axis in [ABS_X, ABS_Y, ABS_PRESSURE] {
         set(UI_SET_ABSBIT, axis)?;
     }
-    (&file).write_all(&user_dev(width, height)).map_err(|e| format!("uinput refused the device: {e}"))?;
+    let name = pen_name(std::process::id());
+    (&file).write_all(&user_dev(&name, width, height)).map_err(|e| format!("uinput refused the device: {e}"))?;
     // SAFETY: as above; this request takes no argument.
     if unsafe { ioctl(fd, UI_DEV_CREATE) } < 0 {
         return Err("uinput would not create the pen".into());
@@ -110,7 +123,7 @@ fn make() -> Result<Tablet, String> {
             .xinput_xi_query_device(0u16)
             .ok()
             .and_then(|c| c.reply().ok())
-            .and_then(|r| r.infos.iter().find(|d| d.type_ == xinput::DeviceType::SLAVE_POINTER && d.name.starts_with(NAME.as_bytes())).map(|d| d.deviceid));
+            .and_then(|r| r.infos.iter().find(|d| d.type_ == xinput::DeviceType::SLAVE_POINTER && is_this_pen(&d.name, &name)).map(|d| d.deviceid));
         if found.is_some() || started.elapsed() > Duration::from_millis(2000) {
             break found;
         }
@@ -240,15 +253,29 @@ mod tests {
 
     #[test]
     fn the_device_description_names_the_pen_and_sizes_its_axes() {
-        let bytes = user_dev(1280, 800);
+        let name = pen_name(4242);
+        let bytes = user_dev(&name, 1280, 800);
         assert_eq!(bytes.len(), 1116);
-        assert_eq!(&bytes[..NAME.len()], NAME.as_bytes());
-        assert_eq!(bytes[NAME.len()], 0);
+        assert_eq!(&bytes[..name.len()], name.as_bytes());
+        assert_eq!(bytes[name.len()], 0);
         let max = |axis: usize| i32::from_ne_bytes(bytes[92 + axis * 4..96 + axis * 4].try_into().unwrap());
         assert_eq!(max(ABS_X as usize), 1279);
         assert_eq!(max(ABS_Y as usize), 799);
         assert_eq!(max(ABS_PRESSURE as usize), 1024);
         assert_eq!(u16::from_ne_bytes([bytes[80], bytes[81]]), BUS_USB);
+    }
+
+    #[test]
+    fn a_service_finds_only_its_own_pen() {
+        assert_eq!(pen_name(4242), "deskcrew pen 4242");
+        assert!(is_this_pen(b"deskcrew pen 4242", &pen_name(4242)));
+        assert!(!is_this_pen(b"deskcrew pen 42420", &pen_name(4242)));
+        assert!(!is_this_pen(b"deskcrew pen 4243", &pen_name(4242)));
+        assert!(!is_this_pen(b"deskcrew pen", &pen_name(4242)));
+        // A name that cannot fit is cut with room for the end.
+        let long = user_dev(&"x".repeat(200), 10, 10);
+        assert_eq!(long[78], b'x');
+        assert_eq!(long[79], 0);
     }
 
     #[test]

@@ -137,6 +137,14 @@ fn taking_input_covered(args: &str) -> String {
     }
 }
 
+/// The program a launch starts, as its file name without `.exe`: only known when `app` names a
+/// program or a path to one, not a Start Menu name.
+fn program_name(app: &str) -> Option<String> {
+    let lower = app.to_lowercase();
+    let stem = std::path::Path::new(&lower).file_stem()?.to_string_lossy().to_string();
+    (!stem.is_empty() && !stem.contains(' ')).then_some(stem)
+}
+
 pub fn launch(app: &str, args: &str, front: bool) -> Result<Option<Hwnd>, String> {
     let browser = is_chromium_browser(app);
     let args = if browser { taking_input_covered(args) } else { args.to_string() };
@@ -149,7 +157,7 @@ pub fn launch(app: &str, args: &str, front: bool) -> Result<Option<Hwnd>, String
     // and Windows lifts the lock by itself the moment the person switches windows.
     let _lock = (!front).then(win::ForegroundLock::take);
     // Hooked before the process starts, so its window goes behind the person's the moment it exists.
-    let _behind = (!front && person.front() != 0).then(|| crate::behind::launch_watch(person.front(), &before));
+    let _behind = (!front && person.front() != 0).then(|| crate::behind::launch_watch(person.front(), &before, program_name(app), crate::behind::process_ids()));
     start(app, args)?;
     let started = Instant::now();
     // Another app can open a window at the same moment: a new window of the program started is
