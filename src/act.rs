@@ -988,10 +988,10 @@ fn set_qt_line_edit(root: Hwnd, node: &Node, value: &str) -> Option<Result<Strin
     let now = win::foreground();
     if now != front && win::same_app(now, root) {
         restore_if_stole(root, front, keep.input_before);
-        // Only pull the person's window back when they did nothing in the meantime: a click into the
-        // app, or a switch of their own, wins (ADR-008), and a shell surface is never brought forward.
-        let untouched = crate::real::last_input_tick() == keep.input_before && !win::person_switching();
-        if win::foreground() != front && untouched && !win::is_shell_switch_window(front) {
+        // Pull the person's window back unless they are switching right now (a held button, Alt or
+        // Win: their own click into the app wins, ADR-008); a shell surface is never brought forward.
+        // The input-tick test is left out here: the app's own activation moves it on some machines.
+        if win::foreground() != front && !win::person_switching() && !win::is_shell_switch_window(front) {
             win::bring_forward(front);
         }
         return Some(Err("the app came forward when its box was focused, so the text may be set without being applied: press Enter in the box, or use a spinner or slider; the person's window was put back in front".into()));
