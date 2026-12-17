@@ -472,8 +472,15 @@ impl Ghost {
         let active = front();
         // A user time of 0 asks the window manager not to focus the window when it is mapped.
         set_user_time(x, client, Some(0));
-        x.conn.map_window(client).map_err(|e| e.to_string())?;
-        let _ = x.conn.flush();
+        // Ask the window manager to un-iconify (ICCCM NormalState): mapping the window itself makes some
+        // window managers place it again as a new window. Without one (or if it does not answer) map it.
+        if x.has_wm() {
+            let _ = x.message(client, "WM_CHANGE_STATE", [1, 0, 0, 0, 0]);
+        }
+        if !x.has_wm() || !wait_for(Duration::from_millis(500), || viewable(x, client)) {
+            x.conn.map_window(client).map_err(|e| e.to_string())?;
+            let _ = x.conn.flush();
+        }
         if !wait_for(MAP_WAIT, || viewable(x, client)) {
             return Err("the window manager would not show the minimized window".into());
         }

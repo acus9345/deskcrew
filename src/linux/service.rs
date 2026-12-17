@@ -1164,7 +1164,7 @@ impl Service {
         }
         // A click at x,y lands on whatever is drawn there: a button, check box, tab, link or list
         // item there is pressed by its own action, which needs neither the pointer nor the front.
-        if element.is_none() && plain {
+        if element.is_none() && plain && !tracked.x11.is_some_and(x::is_minimized) {
             let (px, py) = centre(rect);
             self.read(tracked, view, false)?;
             let inside = |&(left, top, width, height): &Bounds| width > 0 && height > 0 && px >= left && px < left + width && py >= top && py < top + height;
