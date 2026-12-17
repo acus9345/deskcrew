@@ -21,15 +21,16 @@ const PRESSURE: u32 = 512;
 const SPEED: f32 = 4000.0;
 const SETTLE: Duration = Duration::from_millis(30);
 const PRESS: Duration = Duration::from_millis(40);
-/// Brief topmost settle for Ghost-Target pen down (after `raise_topmost`'s `DwmFlush`, ~8 ms of
-/// pointer settle while topmost behind a 9x9 `SetWindowRgn` pinhole before lowering, using
-/// `precise_wait` to avoid Windows' 15.6 ms `thread::sleep` quantum). If win32k's input thread is
-/// momentarily busy and has not yet moved the pointer to the touchdown spot after
-/// `GHOST_DOWN_SETTLE`, wait up to `GHOST_DOWN_MAX_SETTLE` so `POINTER_DOWN` cannot land on the
-/// person's window after lowering.
+/// How long Ghost-Target keeps the target raised after POINTER_DOWN before lowering it. Windows
+/// takes the down through its input queue and picks the window under the spot when it gets to it,
+/// not when it is injected: measured 16 to 25 ms later, also with the CPU busy. Lowering sooner
+/// (the old 6 to 8 ms plus the lowering itself) let the down land on the covering window about one
+/// stroke in 15 under load, which clicked and activated it. The pen never moves the cursor, so the
+/// cursor cannot show the down has arrived; the wait is a fixed 2x margin over the slowest delivery
+/// measured, behind the 9x9 SetWindowRgn pinhole so almost nothing of the window is covered meanwhile.
 const GHOST_HOVER_SETTLE: Duration = Duration::from_millis(2);
-const GHOST_DOWN_SETTLE: Duration = Duration::from_millis(6);
-const GHOST_DOWN_MAX_SETTLE: Duration = Duration::from_millis(8);
+const GHOST_DOWN_SETTLE: Duration = Duration::from_millis(50);
+const GHOST_DOWN_MAX_SETTLE: Duration = GHOST_DOWN_SETTLE;
 const GHOST_POST_LOWER_PRESS: Duration = Duration::from_millis(20);
 /// Recheck delay after `SetCursorPos` in `Pen::drop` to catch a late-arriving synthetic `POINTER_UP`
 /// cursor update from win32k without fighting real cursor motion by the person.
@@ -391,6 +392,14 @@ impl Drop for Pen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ghost_down_settle_covers_measured_pointer_delivery_latency_twice_over() {
+        // Synthetic pen down reached the target 16 to 25 ms after injection (3 busy loops running);
+        // the target must stay raised for at least twice the slowest, or the down lands on the cover.
+        assert!(GHOST_DOWN_SETTLE >= Duration::from_millis(50));
+        assert!(GHOST_DOWN_MAX_SETTLE >= GHOST_DOWN_SETTLE);
+    }
 
     fn pt(x: i32, y: i32) -> POINT {
         POINT { x, y }
