@@ -1161,6 +1161,7 @@ impl Service {
                 let pen_loan = home.pen_loan.as_ref().filter(|l| !l.saw_switch).cloned();
                 (held, pen_loan, expire)
             };
+            crate::behind::follow(held.as_ref().map(|(guard, pids)| (guard.front(), pids.as_slice())));
             if let Some((guard, pids)) = held {
                 // A window of the app the person picks themself becomes theirs; anything the
                 // app pulls forward on its own goes back behind.

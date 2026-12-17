@@ -148,6 +148,8 @@ pub fn launch(app: &str, args: &str, front: bool) -> Result<Option<Hwnd>, String
     // the service would pass that on to the first app it opens. A lock stops it ever happening,
     // and Windows lifts the lock by itself the moment the person switches windows.
     let _lock = (!front).then(win::ForegroundLock::take);
+    // Hooked before the process starts, so its window goes behind the person's the moment it exists.
+    let _behind = (!front && person.front() != 0).then(|| crate::behind::launch_watch(person.front(), &before));
     start(app, args)?;
     let started = Instant::now();
     // Another app can open a window at the same moment: a new window of the program started is
