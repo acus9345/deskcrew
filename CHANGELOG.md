@@ -6,6 +6,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **New (macOS):** strokes to a background window now go out through the system's SkyLight route when it is there (falling back to the old one), which Chromium, Electron and GTK windows accept; `draw` takes `--pressure`/`--taper` as tablet pressure; and a minimized window is drawn in while covered and minimized again, or refused with "window is minimized" instead of a false `event`.
+
 ## [0.1.38] - 2026-12-15
 
 - **Fixed (Windows):** after `shot e12` of a single control, x,y clicks on the window still mean the pixels of the window's own shot, and a plain `shot` of the window no longer says it is unchanged without restoring them. A control's picture is saved under its own name (`-w3-e12.png`) and its pixels are not for x,y clicks: use the control ref (`click e12`, `draw e12`).

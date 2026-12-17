@@ -47,6 +47,9 @@ unsafe extern "C" {
     static kCFBooleanTrue: *const c_void;
     fn CFRelease(cf: *const c_void);
     fn CFStringCreateWithBytes(alloc: *const c_void, bytes: *const u8, num_bytes: isize, encoding: u32, is_external: u8) -> *const c_void;
+    fn CFArrayGetCount(array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+    fn CFBooleanGetValue(value: *const c_void) -> u8;
 }
 
 #[link(name = "AppKit", kind = "framework")]
@@ -120,6 +123,44 @@ fn pointer_and_focus() -> ((i32, i32), Option<i32>) {
 
 fn cf_str(s: &[u8]) -> *const c_void {
     unsafe { CFStringCreateWithBytes(std::ptr::null(), s.as_ptr(), s.len() as isize, 0x0800_0100, 0) }
+}
+
+/// Whether the app's first window is minimized, read through accessibility.
+fn ax_minimized(pid: i32) -> Option<bool> {
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return None;
+        }
+        let key = cf_str(b"AXWindows");
+        let mut list: *const c_void = std::ptr::null();
+        let err = AXUIElementCopyAttributeValue(app, key, &mut list);
+        CFRelease(key);
+        CFRelease(app);
+        if err != 0 || list.is_null() {
+            return None;
+        }
+        let mut out = None;
+        if CFArrayGetCount(list) > 0 {
+            let window = CFArrayGetValueAtIndex(list, 0);
+            let name = cf_str(b"AXMinimized");
+            let mut value: *const c_void = std::ptr::null();
+            if AXUIElementCopyAttributeValue(window, name, &mut value) == 0 && !value.is_null() {
+                out = Some(CFBooleanGetValue(value) != 0);
+                CFRelease(value);
+            }
+            CFRelease(name);
+        }
+        CFRelease(list);
+        out
+    }
+}
+
+/// `min=0.20 max=0.90 tablet=1` from the form's last `pressure` line.
+fn last_pressure(log: &str) -> Option<(f64, f64, bool)> {
+    let line = log.lines().rev().find(|l| l.starts_with("pressure "))?;
+    let field = |key: &str| line.split_whitespace().find_map(|w| w.strip_prefix(key));
+    Some((field("min=")?.parse().ok()?, field("max=")?.parse().ok()?, field("tablet=")? == "1"))
 }
 
 fn activate_pid(pid: i32) -> bool {
@@ -541,6 +582,65 @@ fn macos_desktop_suite() {
         same && form.wait_for("down Right") && form.wait_for("up Right"),
         &reply,
     );
+
+    // A covered window takes a stroke while the front app stays the front app.
+    let ups_before = form.count("up Left");
+    let (same, reply) = unmoved(&["draw", "Pad", "40,150 200,150 220,170"]);
+    r.check(
+        "a covered window receives a stroke and the front app stays in front",
+        same && form.wait_for_count("up Left", ups_before + 1, Duration::from_secs(3)) && frontmost_pid() == Some(cover_pid),
+        &reply,
+    );
+
+    // Pen pressure: the form reads back the pressure it was sent.
+    let before_pen = form.line_count("pressure ");
+    let (same, reply) = unmoved(&["draw", "Pad", "40,170 220,170 --pressure 0.2-0.9"]);
+    let got_pressure = form.wait_for_line_count("pressure ", before_pen + 1, Duration::from_secs(3));
+    let pen = last_pressure(&form.text());
+    r.check(
+        "draw --pressure reaches the app as tablet pressure",
+        same && got_pressure && pen.is_some_and(|(lo, hi, tablet)| tablet && lo < 0.4 && hi > 0.7),
+        format!("{pen:?} | {reply}"),
+    );
+    let before_plain = form.line_count("pressure ");
+    let (same, reply) = unmoved(&["draw", "Pad", "40,190 220,190"]);
+    let _ = form.wait_for_line_count("pressure ", before_plain + 1, Duration::from_secs(3));
+    r.check(
+        "a draw without --pressure sends no tablet events",
+        same && last_pressure(&form.text()).is_some_and(|(_, _, tablet)| !tablet),
+        &reply,
+    );
+
+    // Minimized window: it is drawn in while covered and minimized again, or refused honestly.
+    let _ = dc(a, &["see", &title]);
+    let (ok, reply) = dc(a, &["place", "min", "-w", &title]);
+    thread::sleep(Duration::from_millis(500));
+    let was_minimized = ax_minimized(form.pid() as i32);
+    let _ = activate_pid(cover_pid);
+    thread::sleep(Duration::from_millis(200));
+    if ok && was_minimized == Some(true) {
+        let (front_before, ups_before) = (frontmost_pid(), form.count("up Left"));
+        let (ok, reply) = dc(a, &["draw", "Pad", "40,60 200,60 220,90", "-w", &title]);
+        let got = form.wait_for_count("up Left", ups_before + 1, Duration::from_secs(3));
+        let started = Instant::now();
+        while ax_minimized(form.pid() as i32) != Some(true) && started.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let (still_min, front_after) = (ax_minimized(form.pid() as i32), frontmost_pid());
+        r.check(
+            "a minimized window takes the stroke and ends minimized, or is refused honestly",
+            front_after == front_before
+                && still_min == Some(true)
+                && if ok { got && reply.contains("event") } else { !got && reply.contains("window is minimized") },
+            format!("ok={ok} stroke={got} minimized={still_min:?} front={front_before:?}->{front_after:?} | {reply}"),
+        );
+        let _ = dc(a, &["place", "restore", "-w", &title]);
+        thread::sleep(Duration::from_millis(400));
+        let _ = activate_pid(cover_pid);
+        thread::sleep(Duration::from_millis(300));
+    } else {
+        r.skip("a minimized window takes the stroke and ends minimized, or is refused honestly", format!("could not minimize the form: {ok} {was_minimized:?} {reply}"));
+    }
 
     let before_outside = form.count("down ");
     let (ok, reply) = dc(a, &["draw", "Pad", "40,40 4000,40"]);

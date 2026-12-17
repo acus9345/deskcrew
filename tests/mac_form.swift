@@ -61,6 +61,8 @@ final class PadView: NSView {
     private var leftMoves = 0
     private var rightMoves = 0
     private var otherMoves = 0
+    private var pens: [Double] = []
+    private var tablet = false
 
     init(frame: NSRect, log: EventLog) {
         self.log = log
@@ -111,6 +113,8 @@ final class PadView: NSView {
         let (x, y, pt) = local(event)
         leftMoves = 0
         currentStroke = [pt]
+        pens = [Double(event.pressure)]
+        tablet = event.subtype == .tabletPoint
         log.note("down Left \(x),\(y) mods=\(modsString(event.modifierFlags))")
         if event.clickCount == 2 {
             log.note("double \(x),\(y)")
@@ -121,6 +125,8 @@ final class PadView: NSView {
         let (_, _, pt) = local(event)
         leftMoves += 1
         currentStroke.append(pt)
+        pens.append(Double(event.pressure))
+        if event.subtype == .tabletPoint { tablet = true }
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -132,6 +138,9 @@ final class PadView: NSView {
         }
         currentStroke = []
         log.note("up Left \(x),\(y) moves=\(leftMoves)")
+        if let lo = pens.min(), let hi = pens.max() {
+            log.note(String(format: "pressure min=%.2f max=%.2f tablet=%d", lo, hi, tablet ? 1 : 0))
+        }
     }
 
     override func rightMouseDown(with event: NSEvent) {

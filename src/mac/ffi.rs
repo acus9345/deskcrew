@@ -105,6 +105,12 @@ pub const kCGHIDEventTap: u32 = 0;
 pub const kCGMouseButtonLeft: u32 = 0;
 pub const kCGMouseButtonRight: u32 = 1;
 pub const kCGMouseEventClickState: u32 = 1;
+/// Pen pressure of a mouse event, 0..1.
+pub const kCGMouseEventPressure: u32 = 2;
+pub const kCGMouseEventSubtype: u32 = 7;
+/// The subtype that makes AppKit hand the app a tablet-point event.
+pub const kCGEventMouseSubtypeTabletPoint: i64 = 1;
+pub const kCGTabletEventPointPressure: u32 = 21;
 pub const kCGKeyboardEventKeycode: u32 = 9;
 pub const kCGMouseEventWindowUnderMousePointer: u32 = 91;
 pub const kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent: u32 = 92;
@@ -260,6 +266,7 @@ unsafe extern "C" {
     pub fn CGEventSourceCreate(state_id: i32) -> CFTypeRef;
     pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     pub fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+    pub fn CGEventSetDoubleValueField(event: CGEventRef, field: u32, value: f64);
     pub fn CGEventPostToPid(pid: i32, event: CGEventRef);
     pub fn CGEventPost(tap: u32, event: CGEventRef);
     pub fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;

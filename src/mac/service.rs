@@ -34,7 +34,7 @@ click e3 [e4..]|\"Name\"|x,y [--right|--double|--triple|--middle|--back|--forwar
 hover e3|x,y | check|uncheck|toggle|expand|collapse|clear|show e3 | is e3 on|off|open|closed|selected|enabled|disabled
 set e3 \"val\" | type [e3] \"text\" [--paste] | key enter [--hold ms] | select e3 \"Item\" | pick-file \"path\"
 scroll [e3] up|down|left|right [n] | wait \"text\"|ms [--gone] [--ms N] | down shift | up (30s)
-drag a b | draw e3 \"x,y x,y; line|rect|circle|ellipse|arc|bezier|poly\" [--smooth] [--fill] [--close]
+drag a b | draw e3 \"x,y x,y; line|rect|circle|ellipse|arc|bezier|poly\" [--smooth] [--fill] [--close] (per stroke: --pressure 0.2-0.9 --taper)
 do \"click e1; set e2 hi; key enter\" [--dry] [--risk low|medium|high] [--brief: Windows only, ignored here]  (names work as refs; replies with changes)
 launch app [args] [--front] [--cdp] | focus | close | place x,y,w,h|min|max|restore|left|right|monitor N
 cdp [status|on|off|port|tabs|use|goto|back|forward|reload]   (DOM control; -w cdp|t1|cdp:<q>)
@@ -70,6 +70,7 @@ const ROW_UP: usize = 3;
 const LEAST_CHANGE: u32 = 4;
 const STOPPED: &str = "stopped by the person with Ctrl+Option+Esc: ask them before doing more (deskcrew resume clears it)";
 const NO_WINDOW: &str = "no window yet: run deskcrew windows, then deskcrew see <name>";
+const MINIMIZED: &str = "window is minimized: restore it (place restore) or use --real";
 const NO_ACCESS: &str = "deskcrew needs Accessibility permission: System Settings > Privacy & Security > Accessibility, allow the app running your agent (Terminal, iTerm, Cursor...), then try again";
 const MARKED: [&str; 11] = ["button", "edit", "menuitem", "checkbox", "radio", "combobox", "tab", "item", "link", "slider", "spinner"];
 // Roles that hold other controls, and so may be a canvas rather than something covering its space.
@@ -795,6 +796,45 @@ impl Service {
         result
     }
 
+    /// Draw in a minimized window by drawing in the covered one: take it out of the Dock without
+    /// activating its app, check it came back behind the person's front window, run `work`, and
+    /// minimize it again. If it cannot be kept behind, put it back at once and say so.
+    fn while_unminimized<T>(&self, tracked: &Tracked, flags: &Flags, element: &Owned, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let minimize_again = || {
+            let _ = self.keep_behind(tracked, flags, || ax::set_bool(element, "AXMinimized", true));
+        };
+        let restore = || self.keep_behind(tracked, flags, || ax::set_bool(element, "AXMinimized", false));
+        if flags.real {
+            restore().map_err(|_| MINIMIZED.to_string())?;
+            let result = work();
+            minimize_again();
+            return result;
+        }
+        // The front app is the one being covered for. Without one, or when it is this very app,
+        // the window would show on its own.
+        let front = apps::front_pid().filter(|&pid| pid != tracked.pid).ok_or(MINIMIZED)?;
+        restore().map_err(|_| MINIMIZED.to_string())?;
+        let order = || apps::list().iter().map(|w| (w.id, w.pid)).collect::<Vec<_>>();
+        let started = Instant::now();
+        while !order().iter().any(|w| w.0 == tracked.window) && started.elapsed() < Duration::from_millis(1200) {
+            thread::sleep(Duration::from_millis(30));
+        }
+        if !stays_behind(&order(), tracked.window, front)
+            && let Some(over) = order().iter().find(|w| w.1 == front).map(|w| w.0)
+        {
+            // Only works for windows the system lets us order; the check below says if it did.
+            super::sky::order_below(tracked.window, over);
+            thread::sleep(Duration::from_millis(80));
+        }
+        if !stays_behind(&order(), tracked.window, front) {
+            minimize_again();
+            return Err(MINIMIZED.into());
+        }
+        let result = work();
+        minimize_again();
+        result
+    }
+
     /// Bring the app forward for `work`, then give the front back to whatever had it. Agents take
     /// turns here, because only one app can be in front.
     fn front<T>(&self, tracked: &Tracked, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -1411,26 +1451,34 @@ impl Service {
             return Err("refused: that stroke leaves the window".into());
         }
         let first = strokes.iter().flatten().next().ok_or("nothing to draw")?;
+        // The pen pressure this draw asked for, if any: one entry per non-empty stroke.
+        let plan = motion::take_pressure_plan();
+        let element = apps::element(&self.window_of(tracked)?);
+        let minimized = element.as_ref().and_then(ax::minimized).unwrap_or(false);
         self.cursor_on(who, flags, tracked, first.0 as i32, first.1 as i32);
         let stop = || STOP.load(Ordering::Relaxed);
         let draw_all = || -> Result<bool, String> {
-            for stroke in strokes {
+            if minimized && apps::find(tracked.window).map(|w| w.rect) != Some(window) {
+                return Err("the window moved while it was minimized: take a new shot".into());
+            }
+            for (nth, stroke) in strokes.iter().filter(|s| !s.is_empty()).enumerate() {
                 let points: Vec<(f64, f64)> = stroke.iter().map(|p| (p.0 as f64, p.1 as f64)).collect();
                 let mut moved = |at: usize, x: f64, y: f64| {
                     if at.is_multiple_of(3) {
                         self.overlay.jump(who, x as i32, y as i32);
                     }
                 };
-                if !input::stroke(tracked.pid, tracked.window, &points, button, with, &stop, &mut moved)? {
+                let pen = pen_for(&plan, nth, stroke);
+                if !input::stroke(tracked.pid, tracked.window, &points, button, with, pen, &stop, &mut moved)? {
                     return Ok(false);
                 }
             }
             Ok(true)
         };
-        let finished = if flags.real {
-            self.front(tracked, draw_all)?
-        } else {
-            self.keep_behind(tracked, flags, draw_all)?
+        let run = || if flags.real { self.front(tracked, draw_all) } else { self.keep_behind(tracked, flags, draw_all) };
+        let finished = match (minimized, &element) {
+            (true, Some(element)) => self.while_unminimized(tracked, flags, element, run)?,
+            _ => run()?,
         };
         if !finished {
             return Err(STOPPED.into());
@@ -1469,8 +1517,10 @@ impl Service {
         };
 
         let mut strokes = Vec::new();
+        let mut pressures = Vec::new();
         for stroke in script.split(';').filter(|s| !s.trim().is_empty()) {
-            let stroke = stroke.trim();
+            let (stroke, pressure) = motion::split_pressure(stroke.trim())?;
+            let stroke = stroke.as_str();
             if let Some(shape) = motion::parse_shape(stroke)? {
                 let transformed = shape.with_flags(flags.fill, flags.close).transform(offset, scale);
                 strokes.extend(motion::generate_shape(&transformed));
@@ -1488,15 +1538,18 @@ impl Service {
                     strokes.push(motion::trace(&points, flags.smooth));
                 }
             }
+            pressures.resize(strokes.len(), pressure);
         }
         if strokes.is_empty() || strokes.iter().map(Vec::len).sum::<usize>() == 0 {
             return Err("nothing to draw".into());
         }
+        motion::set_pressure_plan(&strokes, &pressures);
         Ok(strokes)
     }
 
     /// Strokes of x,y points in the last shot, or from a control's top left.
     fn draw(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, words: &[String]) -> Reply {
+        let _plan = motion::PlanGuard;
         let strokes = self.plan_draw(who, flags, tracked, view, words)?;
         let button = flags.mouse_button()?;
         let with = match &flags.with {
@@ -2502,6 +2555,20 @@ fn fill(field: &Owned, mut value: String, wanted: &str, stop: &dyn Fn() -> bool)
 const MAC_SWITCH_GRACE_SECS: f64 = 0.60;
 
 /// True when the target app pushed forward after a background action with no recent switch input.
+/// The pen pressure of the `nth` non-empty stroke, when the draw asked for it for exactly this path.
+fn pen_for<'a>(plan: &'a motion::PressurePlan, nth: usize, path: &[(f32, f32)]) -> Option<&'a [u32]> {
+    plan.get(nth)?.as_ref().filter(|(planned, _)| planned.as_slice() == path).map(|(_, curve)| curve.as_slice())
+}
+
+/// True when `target` is on screen below the front app's first window, so it is covered.
+/// `order` is (window, pid), front first.
+fn stays_behind(order: &[(u32, i32)], target: u32, front: i32) -> bool {
+    let (Some(at), Some(over)) = (order.iter().position(|w| w.0 == target), order.iter().position(|w| w.1 == front)) else {
+        return false;
+    };
+    over < at
+}
+
 fn should_restore_behind(prev: i32, target_pid: i32, front_after: Option<i32>, idle_seconds: f64, switch_idle_seconds: f64, elapsed: f64) -> bool {
     prev != target_pid
         && front_after == Some(target_pid)
@@ -2613,6 +2680,30 @@ mod tests {
         assert_eq!(should_restore_front(Some(200), 200, Some(200)), None);
         // No previous front app recorded.
         assert_eq!(should_restore_front(None, 200, Some(200)), None);
+    }
+
+    #[test]
+    fn a_restored_window_counts_as_covered_only_below_the_front_apps_window() {
+        // (window, pid), front first: pid 1 is the person's app.
+        let order = [(10, 1), (11, 1), (20, 2)];
+        assert!(stays_behind(&order, 20, 1));
+        // On top of the person's window: not covered.
+        assert!(!stays_behind(&[(20, 2), (10, 1)], 20, 1));
+        // Not on screen at all, or nothing of the front app to be behind.
+        assert!(!stays_behind(&[(10, 1)], 20, 1));
+        assert!(!stays_behind(&[(20, 2)], 20, 1));
+    }
+
+    #[test]
+    fn pen_pressure_follows_a_stroke_only_for_its_own_path() {
+        let a = vec![(0.0, 0.0), (10.0, 0.0)];
+        let b = vec![(0.0, 5.0), (10.0, 5.0)];
+        let plan: motion::PressurePlan = vec![None, Some((b.clone(), vec![100, 900]))];
+        assert_eq!(pen_for(&plan, 0, &a), None);
+        assert_eq!(pen_for(&plan, 1, &b), Some(&[100u32, 900][..]));
+        // A plan for another path never bends this one.
+        assert_eq!(pen_for(&plan, 1, &a), None);
+        assert_eq!(pen_for(&plan, 5, &a), None);
     }
 
     #[test]

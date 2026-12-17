@@ -98,6 +98,7 @@ fn make_mouse_event(
     flags: u64,
     window: u32,
     window_rect: Option<(i32, i32, i32, i32)>,
+    tablet: Option<f64>,
 ) -> CGEventRef {
     let mut event: CGEventRef = std::ptr::null_mut();
     if window != 0
@@ -105,7 +106,9 @@ fn make_mouse_event(
         && let Some(ns_type) = ns_mouse_event_type(kind)
     {
         let local = screen_to_window_local(at, rect);
-        let pressure: f32 = if matches!(
+        let pressure: f32 = if let Some(pen) = tablet {
+            pen as f32
+        } else if matches!(
             kind,
             kCGEventLeftMouseDown
                 | kCGEventRightMouseDown
@@ -155,6 +158,12 @@ fn make_mouse_event(
             CGEventSetIntegerValueField(event, kCGMouseEventClickState, click_count as i64);
             CGEventSetIntegerValueField(event, kCGMouseEventButtonNumber, number);
             CGEventSetFlags(event, flags);
+            if let Some(pen) = tablet {
+                // A pen: the pressure the app reads, and the subtype that says it is a tablet point.
+                CGEventSetIntegerValueField(event, kCGMouseEventSubtype, kCGEventMouseSubtypeTabletPoint);
+                CGEventSetDoubleValueField(event, kCGMouseEventPressure, pen);
+                CGEventSetDoubleValueField(event, kCGTabletEventPointPressure, pen);
+            }
         }
         aim(event, window);
     }
@@ -173,7 +182,7 @@ pub fn click(pid: i32, window: u32, at: (f64, f64), button: Button, count: u32, 
     };
     for click in 1..=count {
         for (idx, kind) in [down, up].into_iter().enumerate() {
-            let event = make_mouse_event(kind, at, code, number, click as isize, flags, window, window_rect);
+            let event = make_mouse_event(kind, at, code, number, click as isize, flags, window, window_rect, None);
             post(To::App(pid), event)?;
             thread::sleep(if idx == 0 { hold.max(CLICK_GAP) } else { CLICK_GAP });
         }
@@ -184,22 +193,37 @@ pub fn click(pid: i32, window: u32, at: (f64, f64), button: Button, count: u32, 
 /// The pointer passing over a point, so hover effects and tooltips show.
 pub fn hover(pid: i32, window: u32, x: f64, y: f64) -> Result<(), String> {
     let window_rect = super::apps::find(window).map(|w| w.rect);
-    let event = make_mouse_event(kCGEventMouseMoved, (x, y), kCGMouseButtonLeft, 0, 0, 0, window, window_rect);
+    let event = make_mouse_event(kCGEventMouseMoved, (x, y), kCGMouseButtonLeft, 0, 0, 0, window, window_rect, None);
     post(To::App(pid), event)
 }
 
 /// A press, a path of drags and a release, for drawing and dragging. `moved` hears each point.
+#[allow(clippy::too_many_arguments)]
 pub fn stroke(
     pid: i32,
     window: u32,
     points: &[(f64, f64)],
     button: Button,
     flags: u64,
+    pen: Option<&[u32]>,
     stop: &dyn Fn() -> bool,
     moved: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<bool, String> {
     let Some(&first) = points.first() else { return Ok(true) };
-    let window_rect = super::apps::find(window).map(|w| w.rect);
+    let found = super::apps::find(window);
+    let window_rect = found.as_ref().map(|w| w.rect);
+    let sky = super::sky::available();
+    // The route: SkyLight when the system has it, the ordinary post to the app otherwise.
+    let send = |event: CGEventRef| -> Result<(), String> {
+        if event.is_null() {
+            return Err("macOS would not make that event".into());
+        }
+        if sky && super::sky::post_to_pid(pid, event) {
+            unsafe { CFRelease(event as CFTypeRef) };
+            return Ok(());
+        }
+        post(To::App(pid), event)
+    };
     let (down, up, drag, code, number) = match button {
         Button::Left => (kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGEventLeftMouseDragged, kCGMouseButtonLeft, 0),
         Button::Right => (kCGEventRightMouseDown, kCGEventRightMouseUp, kCGEventRightMouseDragged, kCGMouseButtonRight, 1),
@@ -207,9 +231,22 @@ pub fn stroke(
         Button::Back => (kCGEventOtherMouseDown, kCGEventOtherMouseUp, kCGEventOtherMouseDragged, 3, 3),
         Button::Forward => (kCGEventOtherMouseDown, kCGEventOtherMouseUp, kCGEventOtherMouseDragged, 4, 4),
     };
-    let make = |kind: u32, pt: (f64, f64)| make_mouse_event(kind, pt, code, number, 1, flags, window, window_rect);
-    post(To::App(pid), make(down, first))?;
+    // Pen pressure per point, 0..1, only when the stroke asked for it. The lift carries none.
+    let pen_at = |at: usize, lift: bool| pen.and_then(|p| p.get(at)).map(|&p| if lift { 0.0 } else { pressure_unit(p) });
+    let make = |kind: u32, pt: (f64, f64), tablet: Option<f64>| make_mouse_event(kind, pt, code, number, 1, flags, window, window_rect, tablet);
+    if sky {
+        // Key without raising, so apps that ignore events for an inactive window take these.
+        super::sky::focus_without_raise(pid, window, true);
+        if found.as_ref().is_some_and(|w| super::sky::needs_decoy(&w.app)) {
+            let off = (-1.0, -1.0);
+            let decoy = |kind| make_mouse_event(kind, off, code, number, 1, flags, 0, None, None);
+            send(decoy(down))?;
+            send(decoy(up))?;
+        }
+    }
+    send(make(down, first, pen_at(0, false)))?;
     let mut last = first;
+    let mut last_at = 0;
     let mut finished = true;
     // The handwriting rhythm the Windows and Linux strokes keep too.
     let path: Vec<(f32, f32)> = points.iter().map(|p| (p.0 as f32, p.1 as f32)).collect();
@@ -227,19 +264,28 @@ pub fn stroke(
         {
             thread::sleep(wait);
         }
-        if let Err(err) = post(To::App(pid), make(drag, *point)) {
+        if let Err(err) = send(make(drag, *point, pen_at(at, false))) {
             drag_err = Some(err);
             break;
         }
         moved(at, point.0, point.1);
         last = *point;
+        last_at = at;
     }
-    let up_res = post(To::App(pid), make(up, last));
+    let up_res = send(make(up, last, pen_at(last_at, true)));
+    if sky {
+        super::sky::focus_without_raise(pid, window, false);
+    }
     if let Some(err) = drag_err {
         return Err(err);
     }
     up_res?;
     Ok(finished)
+}
+
+/// A pen value, 1..=1024 as `--pressure` gives it, as the 0..1 share of full that macOS wants.
+pub fn pressure_unit(value: u32) -> f64 {
+    (value as f64 / crate::motion::MAX_PRESSURE as f64).clamp(0.0, 1.0)
 }
 
 pub fn scroll(pid: i32, window: u32, x: f64, y: f64, lines: i32, sideways: bool) -> Result<(), String> {
@@ -501,6 +547,14 @@ mod tests {
         let pieces = pieces(&text);
         assert!(pieces.iter().all(|piece| piece.len() <= TYPE_PIECE && String::from_utf16(piece).is_ok()), "{pieces:?}");
         assert_eq!(pieces.concat(), text.encode_utf16().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn pen_pressure_is_a_share_of_full() {
+        assert_eq!(pressure_unit(512), 0.5);
+        assert_eq!(pressure_unit(1024), 1.0);
+        assert_eq!(pressure_unit(5000), 1.0);
+        assert!(pressure_unit(1) > 0.0);
     }
 
     #[test]
