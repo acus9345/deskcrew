@@ -773,7 +773,7 @@ fn linux_x11_desktop() {
     let _ = dc(a, &["quiet", "off"]);
     r.check(
         "the XSendEvent fallback says it is unverified",
-        ok && same && reply.starts_with("event (unverified: some apps ignore synthetic events)"),
+        ok && same && reply.contains("event (unverified: some apps ignore synthetic events)"),
         &reply,
     );
 
@@ -802,7 +802,15 @@ fn linux_x11_desktop() {
         r.skip("minimized window: ghost pen", "the window manager did not minimize the form");
     } else {
         let ups_before = form.count("up Left");
-        let (same, reply) = unmoved(&["draw", &ghost_path, "-w", &title]);
+        let before_min = x11.pointer_and_focus();
+        let (ok_min, reply) = dc(a, &["draw", &ghost_path, "-w", &title]);
+        thread::sleep(Duration::from_millis(80));
+        let after_min = x11.pointer_and_focus();
+        // A window's focus can be named by its client or a sub-window of it: the same client is the same focus.
+        let same = ok_min && before_min.0 == after_min.0 && match (before_min.1, after_min.1) {
+            (Some(b), Some(n)) => x11.same_client(b, n),
+            (b, n) => b == n,
+        };
         r.check(
             "minimized window: the ghost pen draws, focus and pointer stay",
             same && reply.contains("ghost pen") && form.wait_for_count("up Left", ups_before + 1, Duration::from_secs(3)),

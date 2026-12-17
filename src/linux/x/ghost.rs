@@ -48,6 +48,11 @@ pub struct Saved {
     iconic: bool,
     /// A minimized window's `_NET_WM_USER_TIME` before it was set to 0, if it had one.
     user_time: Option<u32>,
+    /// Whether the window was made unfocusable (so the window manager does not focus it on the pen's
+    /// press), and its `WM_HINTS` and `WM_PROTOCOLS` before that (None where it had none).
+    locked: bool,
+    hints: Option<Vec<u32>>,
+    protocols: Option<Vec<u32>>,
 }
 
 fn id_text(id: Option<u32>) -> String {
@@ -56,6 +61,22 @@ fn id_text(id: Option<u32>) -> String {
 
 fn id_of(text: &str) -> Option<Option<u32>> {
     if text == "-" { Some(None) } else { text.parse().ok().map(Some) }
+}
+
+fn list_text(list: &Option<Vec<u32>>) -> String {
+    match list {
+        None => "-".into(),
+        Some(v) if v.is_empty() => "empty".into(),
+        Some(v) => v.iter().map(u32::to_string).collect::<Vec<_>>().join(";"),
+    }
+}
+
+fn list_of(text: &str) -> Option<Option<Vec<u32>>> {
+    match text {
+        "-" => Some(None),
+        "empty" => Some(Some(Vec::new())),
+        list => list.split(';').map(|n| n.parse().ok()).collect::<Option<Vec<u32>>>().map(Some),
+    }
 }
 
 fn shape_text(shape: &Option<Vec<Rect>>) -> String {
@@ -85,7 +106,7 @@ fn shape_of(text: &str) -> Option<Option<Vec<Rect>>> {
 impl Saved {
     fn to_line(&self) -> String {
         format!(
-            "frame={} client={} above={} below={} iconic={} user_time={} bounding={} input={}",
+            "frame={} client={} above={} below={} iconic={} user_time={} bounding={} input={} locked={} hints={} protocols={}",
             self.frame,
             self.client,
             id_text(self.above),
@@ -93,7 +114,10 @@ impl Saved {
             u8::from(self.iconic),
             id_text(self.user_time),
             shape_text(&self.bounding),
-            shape_text(&self.input)
+            shape_text(&self.input),
+            u8::from(self.locked),
+            list_text(&self.hints),
+            list_text(&self.protocols)
         )
     }
 
@@ -108,6 +132,9 @@ impl Saved {
             user_time: id_of(get("user_time")?)?,
             bounding: shape_of(get("bounding")?)?,
             input: shape_of(get("input")?)?,
+            locked: get("locked")? == "1",
+            hints: list_of(get("hints")?)?,
+            protocols: list_of(get("protocols")?)?,
         })
     }
 }
@@ -267,6 +294,51 @@ fn set_user_time(x: &X, client: u32, time: Option<u32>) {
     let _ = x.conn.flush();
 }
 
+fn property_words(x: &X, window: u32, name: &'static str) -> Option<Vec<u32>> {
+    let atom = x.atom(name);
+    let reply = x.conn.get_property(false, window, atom, AtomEnum::ANY, 0, 256).ok()?.reply().ok()?;
+    if reply.type_ == 0 {
+        return None;
+    }
+    reply.value32().map(|v| v.collect())
+}
+
+fn set_words(x: &X, window: u32, name: &'static str, kind: u32, words: Option<&[u32]>) {
+    let atom = x.atom(name);
+    match words {
+        Some(words) => {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+            let _ = x.conn.change_property(PropMode::REPLACE, window, atom, kind, 32, words.len() as u32, &bytes);
+        }
+        None => {
+            let _ = x.conn.delete_property(window, atom);
+        }
+    }
+}
+
+/// Make the window refuse the keyboard (`WM_HINTS` input off, no `WM_TAKE_FOCUS`), so the window
+/// manager does not focus it when the pen presses in it. Its real hints are in `saved`.
+fn lock_focus(x: &X, saved: &Saved) {
+    let hints_atom = x.atom("WM_HINTS");
+    let mut hints = saved.hints.clone().unwrap_or_default();
+    hints.resize(9, 0);
+    hints[0] |= 1; // InputHint
+    hints[1] = 0;
+    set_words(x, saved.client, "WM_HINTS", hints_atom, Some(&hints));
+    if let Some(protocols) = &saved.protocols {
+        let take = x.atom("WM_TAKE_FOCUS");
+        let kept: Vec<u32> = protocols.iter().copied().filter(|a| *a != take).collect();
+        set_words(x, saved.client, "WM_PROTOCOLS", AtomEnum::ATOM.into(), Some(&kept));
+    }
+    let _ = x.conn.flush();
+}
+
+fn unlock_focus(x: &X, saved: &Saved) {
+    set_words(x, saved.client, "WM_HINTS", x.atom("WM_HINTS"), saved.hints.as_deref());
+    set_words(x, saved.client, "WM_PROTOCOLS", AtomEnum::ATOM.into(), saved.protocols.as_deref());
+    let _ = x.conn.flush();
+}
+
 /// Put back what `saved` says was changed: the place in the stack first (so the whole window never
 /// shows on top), then the minimized state, then the shapes.
 fn restore(saved: &Saved) {
@@ -288,6 +360,9 @@ fn restore(saved: &Saved) {
     }
     restore_shape(x, frame, SK::BOUNDING, &saved.bounding);
     restore_shape(x, frame, SK::INPUT, &saved.input);
+    if saved.locked {
+        unlock_focus(x, saved);
+    }
     let _ = x.conn.flush();
 }
 
@@ -357,9 +432,14 @@ impl Ghost {
             input: read_shape(x, frame, SK::INPUT)?,
             iconic: minimized,
             user_time: minimized.then(|| x.numbers(window, "_NET_WM_USER_TIME", AtomEnum::CARDINAL.into()).first().copied()).flatten(),
+            locked: true,
+            hints: property_words(x, window, "WM_HINTS"),
+            protocols: property_words(x, window, "WM_PROTOCOLS"),
         };
         let (origin, border) = frame_origin(x, frame)?;
         remember(&saved);
+        lock_focus(x, &saved);
+        thread::sleep(Duration::from_millis(40));
         // From here on dropping it puts everything back, whichever step fails.
         let mut ghost = Ghost { saved, origin, border, hole: first, minimized };
         set_pinhole(x, frame, origin, border, first);
@@ -447,6 +527,9 @@ mod tests {
             input: Some(Vec::new()),
             iconic: true,
             user_time: Some(77),
+            locked: true,
+            hints: Some(vec![1, 0, 3]),
+            protocols: Some(Vec::new()),
         };
         assert_eq!(Saved::from_line(&saved.to_line()), Some(saved));
         let plain = Saved { frame: 1, client: 2, ..Saved::default() };

@@ -1062,7 +1062,14 @@ impl Service {
         let after_is_target = after.is_some_and(|a| x::same_window_or_app(xid, a));
         let still_ours = should_restore_front(xid, before, after_is_target);
         if still_ours && let Some(window) = before {
-            let _ = x::activate(window);
+            // The window manager can take a moment, or focus the target again late: repeat while it holds.
+            for _ in 0..4 {
+                let _ = x::activate(window);
+                thread::sleep(Duration::from_millis(100));
+                if !x::front().is_some_and(|f| x::same_window_or_app(xid, f)) {
+                    break;
+                }
+            }
         }
         if (still_ours || before == Some(xid)) && let Some((px, py)) = pointer {
             let _ = x::move_to(px, py);
@@ -1256,11 +1263,8 @@ impl Service {
                 } else {
                     label.to_string()
                 };
-                if let Some(prev) = before
-                    && should_restore_behind(xid, prev, x::front(), ptr_before, x::pointer_state(), Duration::ZERO)
-                {
-                    x::lower_behind(xid, prev);
-                    let _ = x::activate(prev);
+                if let Some(prev) = before {
+                    give_focus_back(xid, prev, ptr_before);
                 }
                 outcome.map(|value| Pen::Done(value, label))
             }
@@ -2049,8 +2053,10 @@ impl Service {
         };
 
         let mut strokes = Vec::new();
+        let mut pressures = Vec::new();
         for stroke in script.split(';').filter(|s| !s.trim().is_empty()) {
-            let stroke = stroke.trim();
+            let (stroke, pressure) = motion::split_pressure(stroke.trim())?;
+            let stroke = stroke.as_str();
             if let Some(shape) = motion::parse_shape(stroke)? {
                 let transformed = shape.with_flags(flags.fill, flags.close).transform(offset, scale);
                 strokes.extend(motion::generate_shape(&transformed));
@@ -2068,10 +2074,12 @@ impl Service {
                     strokes.push(motion::trace(&points, flags.smooth));
                 }
             }
+            pressures.resize(strokes.len(), pressure);
         }
         if strokes.is_empty() || strokes.iter().map(Vec::len).sum::<usize>() == 0 {
             return Err("nothing to draw".into());
         }
+        motion::set_pressure_plan(&strokes, &pressures);
         Ok(strokes)
     }
 
@@ -3178,6 +3186,42 @@ fn should_restore_front(target_xid: u32, before: Option<u32>, after_is_target: b
     matches!(before, Some(prev) if prev != target_xid) && after_is_target
 }
 
+/// Whether the window manager focused the target during pointer work that began with `prev` active, and
+/// the person did not move the pointer or press anything meanwhile (so it was not their own switch).
+fn should_give_focus_back(prev_is_target: bool, now_is_target: bool, ptr_before: Option<(i32, i32, u16)>, ptr_after: Option<(i32, i32, u16)>) -> bool {
+    use x11rb::protocol::xproto::KeyButMask;
+    let switch_mask = KeyButMask::MOD1.bits() | KeyButMask::MOD4.bits() | KeyButMask::BUTTON1.bits() | KeyButMask::BUTTON2.bits() | KeyButMask::BUTTON3.bits();
+    !prev_is_target
+        && now_is_target
+        && match (ptr_before, ptr_after) {
+            (Some((x1, y1, m1)), Some((x2, y2, m2))) => (x1, y1) == (x2, y2) && ((m1 | m2) & switch_mask) == 0,
+            _ => false,
+        }
+}
+
+/// Give the keyboard back to `prev` if the window manager moved it to `xid` (it may do so a moment
+/// after the press, so this waits for it) and keep it there until it holds.
+fn give_focus_back(xid: u32, prev: u32, ptr_before: Option<(i32, i32, u16)>) {
+    thread::sleep(Duration::from_millis(80));
+    let started = Instant::now();
+    let mut sent = false;
+    while started.elapsed() < Duration::from_millis(600) {
+        let now = x::front();
+        let on_target = now.is_some_and(|n| x::same_window_or_app(xid, n));
+        let back = now.is_some_and(|n| x::same_window_or_app(prev, n));
+        if back {
+            return;
+        }
+        if !sent && !should_give_focus_back(x::same_window_or_app(xid, prev), on_target, ptr_before, x::pointer_state()) {
+            return;
+        }
+        x::lower_behind(xid, prev);
+        let _ = x::activate(prev);
+        sent = true;
+        thread::sleep(Duration::from_millis(60));
+    }
+}
+
 fn should_restore_active_after_keyboard(prev_is_target: bool, now_is_target: bool) -> bool {
     !prev_is_target && now_is_target
 }
@@ -3224,6 +3268,16 @@ mod tests {
     fn wayland_pointer_refusal_names_the_real_pointer_and_the_way_out() {
         let text = wayland_pointer_refusal("drawing");
         assert!(text.starts_with("refused:") && text.contains("real pointer") && text.contains("--real"), "{text}");
+    }
+
+    #[test]
+    fn focus_goes_back_only_when_the_window_manager_took_it() {
+        let still = Some((5, 5, 0));
+        assert!(should_give_focus_back(false, true, still, still));
+        assert!(!should_give_focus_back(true, true, still, still));
+        assert!(!should_give_focus_back(false, false, still, still));
+        assert!(!should_give_focus_back(false, true, still, Some((6, 5, 0))));
+        assert!(!should_give_focus_back(false, true, still, Some((5, 5, 0x100))));
     }
 
     #[test]

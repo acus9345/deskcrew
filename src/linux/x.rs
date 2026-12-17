@@ -255,7 +255,19 @@ pub fn find_minimized(id: u32) -> Option<Window> {
     if !is_minimized(id) {
         return None;
     }
-    x.describe(id)
+    let mut window = x.describe(id)?;
+    // Where an unmapped window sits cannot be asked of the server by translating its corner: add up
+    // its frame's place and its own place in the frame.
+    let own = x.conn.get_geometry(id).ok()?.reply().ok()?;
+    let frame = wm_frame(x, id);
+    let origin = if frame == id {
+        (own.x as i32, own.y as i32)
+    } else {
+        let outer = x.conn.get_geometry(frame).ok()?.reply().ok()?;
+        (outer.x as i32 + outer.border_width as i32 + own.x as i32, outer.y as i32 + outer.border_width as i32 + own.y as i32)
+    };
+    window.rect = (origin.0, origin.1, own.width as i32, own.height as i32);
+    Some(window)
 }
 
 pub fn find(id: u32) -> Option<Window> {
