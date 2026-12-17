@@ -7,6 +7,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 - **Fixed (Windows):** `set` (and `type` into a named box) now commits a Qt line edit such as Krita's hex colour box while its app stays in the back. Setting the text through accessibility never told Qt, so the app kept its old value. The window gets focus inside its own app for a moment (foreground lock held, the person's window stays in front), the box takes the text, Tab leaves it and Shift+Tab returns, which makes Qt send `editingFinished` and keeps the box as the app's focused one for a following `key enter`.
+- **Fixed (Windows):** a background (ghost) pen stroke could, about one in fifteen times on a busy PC, land its first press on the window covering the target and activate that window. The target now stays raised until Windows has delivered the press (50 ms instead of about 30 ms).
+
+- **Covered and minimized Store apps, and self-transparent windows (Windows):** `draw`, `drag` and `click x,y` now also work without `--real` in older Store apps (`ApplicationFrameWindow`, such as Calculator) and in windows that draw their own transparency with `UpdateLayeredWindow`, when they are covered. Store apps also work minimized. A self-transparent window is never made see-through, so it is not un-minimized or moved on screen: those still need `--real`, as does a spot covered by an elevated always-on-top window.
 
 ## [0.1.38] - 2026-12-15
 

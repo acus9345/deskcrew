@@ -2029,7 +2029,7 @@ mod tests {
             PenRoute::GhostPen
         );
 
-        // Non-ghostable windows (UpdateLayeredWindow, UWP ApplicationFrameWindow) preserve fallbacks.
+        // Non-ghostable windows (shell windows, minimized UpdateLayeredWindow windows) preserve fallbacks.
         let no_ghost = PenRouteInput { can_ghost: false, ..PenRouteInput::default() };
         assert_eq!(
             choose_pen_route(PenRouteInput { minimized: true, fully_hidden: true, is_paint: true, allow_paint_paste: true, ..no_ghost }),

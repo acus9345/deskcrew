@@ -1717,7 +1717,11 @@ pub fn is_chromium_at(root: Hwnd, x: i32, y: i32) -> bool {
 /// them, in the back), and Firefox. Avoiding AttachThreadInput + held button state on these
 /// prevents activation/titlebar flicker during drawing and prevents missed button releases.
 pub fn reads_posted_mouse(hwnd: Hwnd) -> bool {
-    is_chromium_class(&class(hwnd)) || is_qt(hwnd) || is_firefox(hwnd)
+    class_reads_posted_mouse(&class(hwnd))
+}
+
+fn class_reads_posted_mouse(name: &str) -> bool {
+    is_chromium_class(name) || name.starts_with("Qt") || name.starts_with("MozillaWindowClass")
 }
 
 pub fn is_firefox(hwnd: Hwnd) -> bool {
@@ -1738,7 +1742,15 @@ pub fn keys_need_focus(hwnd: Hwnd) -> bool {
 /// do nothing there (WPF, WinUI and Store apps), so they need the pen or `--real`. WPF does take
 /// them while it holds the mouse capture, but only once its window is active.
 pub fn ignores_posted_mouse(hwnd: Hwnd) -> bool {
-    draws_itself(hwnd) && !reads_posted_mouse(hwnd)
+    class_ignores_posted_mouse(&class(hwnd))
+}
+
+/// Pure class-name rule behind [`ignores_posted_mouse`]: only windows of an engine that draws its
+/// own controls and takes pointer input alone (WinUI, XAML, Store frames, WPF) need the pen. Every
+/// other class, whatever its extended styles (a per-pixel-alpha `UpdateLayeredWindow` window
+/// included), gets posted mouse messages in the background.
+fn class_ignores_posted_mouse(name: &str) -> bool {
+    class_draws_itself(name) && !class_reads_posted_mouse(name)
 }
 
 /// True if this point is on some monitor.
@@ -2255,19 +2267,33 @@ pub fn is_topmost(hwnd: Hwnd) -> bool {
     hwnd != 0 && (unsafe { GetWindowLongPtrW(raw(hwnd), GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST) != 0
 }
 
+/// Marker stored in [`GhostSaved::orig_layered_flags`] for a window that draws its own per-pixel
+/// alpha with `UpdateLayeredWindow` (`WS_EX_LAYERED` where `GetLayeredWindowAttributes` fails).
+/// Such a window is never given `SetLayeredWindowAttributes` (that would drop its bitmap and
+/// cannot be undone), so Ghost-Target only uses its pinhole region and brief topmost on it.
+const GHOST_ULW_FLAGS: u32 = u32::MAX;
+
+/// Pure rule for the windows Ghost-Target handles without hiding them with alpha: a window that
+/// draws its own per-pixel alpha can only be raised on-screen, never parked invisibly, so it
+/// cannot be un-minimized or moved for a stroke.
+pub fn ghost_ulw_allowed(minimized: bool) -> bool {
+    !minimized
+}
+
 /// True if `hwnd`'s top-level window can safely use Ghost-Target (`WS_EX_LAYERED` alpha=1 +
 /// `WS_EX_NOACTIVATE` + temporary `HWND_TOPMOST`).
 ///
-/// Skips shell windows, UWP `ApplicationFrameWindow` hosts (to avoid shell activation), and
-/// windows already using `UpdateLayeredWindow` (`WS_EX_LAYERED` where `GetLayeredWindowAttributes`
-/// fails, because switching them to `SetLayeredWindowAttributes` cannot be safely undone).
+/// Skips shell windows. A UWP `ApplicationFrameWindow` is raised like any other window: pen input
+/// hits the frame's input sink and is routed to the hosted CoreWindow. A window that uses
+/// `UpdateLayeredWindow` is allowed only while it is not minimized, and its layered attributes are
+/// never touched (see [`GHOST_ULW_FLAGS`]).
 pub fn can_ghost_target(hwnd: Hwnd) -> bool {
     let root = root_of(hwnd);
     if root == 0 || !exists(root) {
         return false;
     }
     let name = class(root);
-    if name.is_empty() || name == "ApplicationFrameWindow" || GHOST_SHELL_CLASSES.contains(&name.as_str()) {
+    if name.is_empty() || GHOST_SHELL_CLASSES.contains(&name.as_str()) {
         return false;
     }
     unsafe {
@@ -2280,7 +2306,7 @@ pub fn can_ghost_target(hwnd: Hwnd) -> bool {
             let mut key = 0u32;
             let mut alpha = 0u8;
             let mut flags = 0u32;
-            if GetLayeredWindowAttributes(raw(root), &mut key, &mut alpha, &mut flags) == 0 {
+            if GetLayeredWindowAttributes(raw(root), &mut key, &mut alpha, &mut flags) == 0 && !ghost_ulw_allowed(minimized(root)) {
                 return false;
             }
         }
@@ -2801,7 +2827,12 @@ fn restore_layered_style(saved: &GhostSaved, include_noactivate: bool) {
             return;
         }
         let restored = restored_exstyle(current, saved.orig_exstyle, include_noactivate);
-        if saved.had_layered {
+        if saved.had_layered && saved.orig_layered_flags == GHOST_ULW_FLAGS {
+            // UpdateLayeredWindow window: only the style bits deskcrew added go; its bitmap stays.
+            if restored != current {
+                SetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE, restored);
+            }
+        } else if saved.had_layered {
             if restored != current {
                 SetWindowLongPtrW(raw(saved.hwnd), GWL_EXSTYLE, restored);
             }
@@ -3189,7 +3220,10 @@ impl GhostTarget {
             let layered = (ex as u32 & WS_EX_LAYERED) != 0;
             let (mut key, mut alpha, mut flags) = (0u32, 255u8, 0u32);
             if layered && GetLayeredWindowAttributes(raw(root), &mut key, &mut alpha, &mut flags) == 0 {
-                return Err("window uses UpdateLayeredWindow".into());
+                if !ghost_ulw_allowed(minimized(root)) {
+                    return Err("window uses UpdateLayeredWindow".into());
+                }
+                (key, alpha, flags) = (0, 255, GHOST_ULW_FLAGS);
             }
             (ex, layered, key, alpha, flags)
         };
@@ -3314,6 +3348,11 @@ impl GhostTarget {
         if self.invisible {
             return Ok(());
         }
+        if self.saved.orig_layered_flags == GHOST_ULW_FLAGS {
+            // Per-pixel-alpha window: nothing to hide it with, so it stays as drawn.
+            self.invisible = true;
+            return Ok(());
+        }
         let root = self.saved.hwnd;
         unsafe {
             SetLastError(0);
@@ -3372,6 +3411,9 @@ impl GhostTarget {
         };
         if dx == 0 && dy == 0 {
             return Ok((0, 0));
+        }
+        if self.saved.orig_layered_flags == GHOST_ULW_FLAGS {
+            return Err("window draws its own transparency and cannot be moved invisibly".into());
         }
         self.make_invisible()?;
         self.saved.moved = true;
@@ -3725,8 +3767,11 @@ impl Drop for GhostTarget {
 /// Windows drawn by their own engine: their controls are not separate windows, and posted
 /// messages do not reach them, Qt's pointer input aside.
 pub fn draws_itself(hwnd: Hwnd) -> bool {
-    let name = class(hwnd);
-    is_xaml_class(&name) || ["Mozilla", "HwndWrapper", "Qt"].iter().any(|part| name.contains(part))
+    class_draws_itself(&class(hwnd))
+}
+
+fn class_draws_itself(name: &str) -> bool {
+    is_xaml_class(name) || ["Mozilla", "HwndWrapper", "Qt"].iter().any(|part| name.contains(part))
 }
 
 fn holds_front(hwnd: Hwnd, ms: u64) -> bool {
@@ -5128,6 +5173,48 @@ mod tests {
             decide_finish_synthetic_loan(100, false, true, false, false, false),
             FinishLoanAction::ResetTransient
         );
+    }
+
+    #[test]
+    fn only_pointer_only_engines_need_the_pen_and_plain_win32_windows_get_posted_mouse() {
+        for plain in ["WindowsForms10.Window.8.app.0.34f5582_r6_ad1", "Notepad", "Static", "ULWTest", "Edit", "SDL_app", "Chrome_WidgetWin_1", "Qt5152QWindowIcon", "MozillaWindowClass"] {
+            assert!(!class_ignores_posted_mouse(plain), "{plain} must take posted mouse");
+        }
+        for pointer_only in ["ApplicationFrameWindow", "Windows.UI.Core.CoreWindow", "WinUIDesktopWin32WindowClass", "HwndWrapper[App;;123]", "Microsoft.UI.Content.DesktopChildSiteBridge", "Windows.UI.Composition.DesktopWindowContentBridge"] {
+            assert!(class_ignores_posted_mouse(pointer_only), "{pointer_only} needs the pen");
+        }
+    }
+
+    #[test]
+    fn ghost_ulw_windows_are_only_allowed_on_screen_and_keep_their_marker_across_recovery_lines() {
+        assert!(ghost_ulw_allowed(false));
+        assert!(!ghost_ulw_allowed(true));
+        let saved = GhostSaved {
+            hwnd: 0x77,
+            owner_pid: 9,
+            class_name: "WinUIDesktopULWTest".into(),
+            orig_exstyle: 0xc0000,
+            had_layered: true,
+            orig_key: 0,
+            orig_alpha: 255,
+            orig_layered_flags: GHOST_ULW_FLAGS,
+            orig_transitions_disabled: false,
+            z_anchors: vec![],
+            was_topmost: false,
+            was_minimized: false,
+            unminimized: false,
+            moved: false,
+            raised: true,
+            orig_rect: (200, 200, 600, 500),
+            orig_placement_flags: 0,
+            orig_placement_show: 1,
+            orig_min_pos: (-1, -1),
+            orig_max_pos: (-1, -1),
+            orig_normal_rect: (200, 200, 600, 500),
+            has_rgn: true,
+        };
+        let lines = ghost_lines(std::slice::from_ref(&saved));
+        assert_eq!(parse_ghost(&lines), vec![saved]);
     }
 
     #[test]
