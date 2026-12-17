@@ -153,6 +153,59 @@ impl X11Probe {
         thread::sleep(Duration::from_millis(120));
     }
 
+    /// The window manager's frame of `win` (the child of the root it sits in).
+    fn frame_of(&self, win: u32) -> u32 {
+        let mut at = win;
+        for _ in 0..8 {
+            let Some(tree) = self.conn.query_tree(at).ok().and_then(|c| c.reply().ok()) else { return at };
+            if tree.parent == self.root || tree.parent == x11rb::NONE {
+                return at;
+            }
+            at = tree.parent;
+        }
+        at
+    }
+
+    /// Whether `upper`'s frame is above `lower`'s in the stack.
+    fn is_above(&self, upper: u32, lower: u32) -> bool {
+        let Some(tree) = self.conn.query_tree(self.root).ok().and_then(|c| c.reply().ok()) else { return false };
+        let (u, l) = (self.frame_of(upper), self.frame_of(lower));
+        match (tree.children.iter().position(|w| *w == u), tree.children.iter().position(|w| *w == l)) {
+            (Some(a), Some(b)) => a > b,
+            _ => false,
+        }
+    }
+
+    /// Whether the window's frame has a bounding shape of its own.
+    fn is_shaped(&self, win: u32) -> bool {
+        use x11rb::protocol::shape::ConnectionExt as _;
+        let frame = self.frame_of(win);
+        self.conn
+            .shape_query_extents(frame)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.bounding_shaped)
+    }
+
+    fn is_iconic(&self, win: u32) -> bool {
+        let state = self.atom("WM_STATE");
+        let wm_state = self
+            .conn
+            .get_property(false, win, state, state, 0, 2)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut v| v.next()));
+        let hidden = self.atom("_NET_WM_STATE_HIDDEN");
+        let net = self
+            .conn
+            .get_property(false, win, self.atom("_NET_WM_STATE"), AtomEnum::ATOM, 0, 32)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|mut v| v.any(|a| a == hidden)))
+            .unwrap_or(false);
+        wm_state == Some(3) || net
+    }
+
     /// Press and release Ctrl+Alt+Esc through XTest so deskcrew's stop watcher sees it.
     fn press_stop_hotkey(&self) -> bool {
         let setup = self.conn.setup();
@@ -191,6 +244,46 @@ impl X11Probe {
         let _ = self.conn.flush();
         true
     }
+}
+
+fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < limit {
+        if done() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    done()
+}
+
+/// Where deskcrew writes what the ghost pen changed while it changes it.
+fn ghost_record() -> std::path::PathBuf {
+    env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".cache")))
+        .unwrap_or_else(env::temp_dir)
+        .join("deskcrew")
+        .join("ghost-x11.txt")
+}
+
+fn uinput_writable() -> bool {
+    ["/dev/uinput", "/dev/input/uinput"].iter().any(|p| std::fs::OpenOptions::new().write(true).open(p).is_ok())
+}
+
+fn open_gtk4_form(work: &Path, title: &str) -> Result<ThrowawayWindow, String> {
+    let log = work.join(format!("{title}.log"));
+    let mut cmd = Command::new("python3");
+    cmd.arg(test_script("linux_gtk4_form.py"))
+        .args(["--title", title])
+        .arg("--log")
+        .arg(&log)
+        .env("GDK_BACKEND", "x11")
+        .env("GTK_A11Y", "atspi")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    ThrowawayWindow::try_spawn(cmd, log, "ready", Duration::from_secs(12))
 }
 
 fn command_exists(program: &str) -> bool {
@@ -528,7 +621,7 @@ fn linux_x11_desktop() {
     let before_downs = form.count("down Left");
     let (same, reply) = unmoved(&["click", &click_coord]);
     let landed = form.wait_for_count("down Left", before_downs + 1, Duration::from_secs(2));
-    r.check("a canvas coordinate click reaches a covered window in the background", ok && same && landed && reply.contains("event"), &reply);
+    r.check("a canvas coordinate click reaches a covered window in the background", ok && same && landed && (reply.contains("event") || reply.contains("ghost pen")), &reply);
     let last_down = parse_down_coords(&form.text(), "Left").last().copied().unwrap_or((0, 0));
     let expected_x = (click_img_x - pad_x0) as i32;
     let expected_y = (click_img_y - pad_y0) as i32;
@@ -632,6 +725,153 @@ fn linux_x11_desktop() {
     r.check("right-click opens a GTK3 context popup menu", ok && form.wait_for("up Right"), &reply);
     let (ok, pop_reply) = dc(a, &["click", "Popped"]);
     r.check("context popup menu item can be clicked", ok && form.wait_for("popped"), &pop_reply);
+    // Ghost pen: a stroke into a window another one covers, with the cover keeping focus and the
+    // person's pointer where it was; the window goes back under the cover, whole and unshaped.
+    let _ = dc(a, &["focus", &cover_title]);
+    thread::sleep(Duration::from_millis(250));
+    x11.move_pointer(12, 12);
+    let ghost_cover = x11.find_window_by_title(&cover_title);
+    let ghost_form = x11.find_window_by_title(&title);
+    let ghost_y = pad_y1.saturating_sub(30).max(pad_y0 + 20);
+    let ghost_path = format!("{},{ghost_y} {},{ghost_y}", pad_x0 + 30, pad_x0 + 230);
+    let _ = dc(a, &["shot", "-f", "-w", &title]);
+    let ink_before = shot_path(&dc(a, &["shot", "-f", "-w", &title]).1).map(|p| picture(&p).count_color(INK_BLUE, 28)).unwrap_or(0);
+    let ups_before = form.count("up Left");
+    let (same, reply) = unmoved(&["draw", &ghost_path, "-w", &title]);
+    r.check(
+        "covered window: the ghost pen draws while the cover keeps focus and the pointer stays",
+        same && reply.contains("ghost pen") && form.wait_for_count("up Left", ups_before + 1, Duration::from_secs(2)),
+        &reply,
+    );
+    let moves = form.text().lines().rev().find(|l| l.starts_with("up Left")).and_then(|l| l.split("moves=").nth(1)?.trim().parse::<u32>().ok()).unwrap_or(0);
+    r.check("covered window: the stroke arrived as many moves, not one jump", moves >= 5, format!("moves={moves}"));
+    if x11.has_compositor() {
+        let ink_after = shot_path(&dc(a, &["shot", "-f", "-w", &title]).1).map(|p| picture(&p).count_color(INK_BLUE, 28)).unwrap_or(0);
+        r.check("covered window: the stroke's pixels are on the canvas", ink_after > ink_before + 40, format!("ink {ink_before} -> {ink_after}"));
+    } else {
+        r.skip("covered window: stroke pixels", "no X11 compositor to read a covered window");
+    }
+    if let (Some(cxid), Some(fxid)) = (ghost_cover, ghost_form) {
+        r.check("covered window: the cover is above it again afterwards", x11.is_above(cxid, fxid), format!("cover={cxid} form={fxid}"));
+        r.check("covered window: its shape is back to the whole window", !x11.is_shaped(fxid), format!("form={fxid}"));
+        r.check(
+            "covered window: the cover keeps the keyboard and is not shaped",
+            x11.active_window().is_some_and(|w| x11.same_client(w, cxid)) && !x11.is_shaped(cxid),
+            format!("{:?}", x11.active_window()),
+        );
+    } else {
+        r.skip("covered window: stacking and shape afterwards", "could not resolve XIDs for form/cover");
+    }
+    r.check("covered window: no ghost record is left behind", !ghost_record().exists(), ghost_record().display().to_string());
+    let (same, reply) = unmoved(&["click", &click_coord, "-w", &title]);
+    r.check("covered window: click x,y goes by the ghost pen too", same && reply.contains("ghost pen"), &reply);
+
+    // Quiet mode keeps deskcrew from raising anything, so the covered point goes by XSendEvent, which
+    // nothing confirms: the reply says so.
+    let (ok, _) = dc(a, &["quiet", "on"]);
+    let (same, reply) = unmoved(&["click", &click_coord, "-w", &title]);
+    let _ = dc(a, &["quiet", "off"]);
+    r.check(
+        "the XSendEvent fallback says it is unverified",
+        ok && same && reply.contains("event (unverified: some apps ignore synthetic events)"),
+        &reply,
+    );
+
+    // Pen pressure: draw accepts --pressure/--taper on X11 and still draws; the pen itself needs
+    // /dev/uinput and an X server that takes new input devices.
+    let ups_before = form.count("up Left");
+    let (ok, reply) = dc(a, &["draw", &format!("{ghost_path} --pressure 0.2-0.9 --taper"), "-w", &title]);
+    r.check("draw with --pressure and --taper still draws on X11", ok && form.wait_for_count("up Left", ups_before + 1, Duration::from_secs(2)), &reply);
+    if reply.contains("no pen pressure") {
+        r.skip("pen pressure reaches the app", reply.lines().next().unwrap_or(""));
+    } else if !uinput_writable() {
+        r.skip("pen pressure reaches the app", "/dev/uinput is not writable here");
+    } else {
+        let levels: Vec<f32> = form.text().lines().filter_map(|l| l.strip_prefix("pressure ")?.trim().parse().ok()).collect();
+        let (lo, hi) = levels.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        r.check("pen pressure reaches the app and varies along the stroke", levels.len() >= 5 && hi - lo > 0.2, format!("{} readings {lo:.2}..{hi:.2}: {reply}", levels.len()));
+    }
+
+    // Minimized: the window is shown without focus, drawn in, and minimized again.
+    let _ = dc(a, &["focus", &cover_title]);
+    thread::sleep(Duration::from_millis(250));
+    x11.move_pointer(12, 12);
+    let _ = dc(a, &["place", "min", "-w", &title]);
+    let minimized = ghost_form.is_some_and(|f| wait_until(Duration::from_secs(2), || x11.is_iconic(f)));
+    if !minimized {
+        r.skip("minimized window: ghost pen", "the window manager did not minimize the form");
+    } else {
+        let ups_before = form.count("up Left");
+        let before_min = x11.pointer_and_focus();
+        let (ok_min, reply) = dc(a, &["draw", &ghost_path, "-w", &title]);
+        thread::sleep(Duration::from_millis(80));
+        let after_min = x11.pointer_and_focus();
+        // A window's focus can be named by its client or a sub-window of it: the same client is the same focus.
+        let same = ok_min && before_min.0 == after_min.0 && match (before_min.1, after_min.1) {
+            (Some(b), Some(n)) => x11.same_client(b, n),
+            (b, n) => b == n,
+        };
+        r.check(
+            "minimized window: the ghost pen draws, focus and pointer stay",
+            same && reply.contains("ghost pen") && form.wait_for_count("up Left", ups_before + 1, Duration::from_secs(3)),
+            &reply,
+        );
+        r.check(
+            "minimized window: it is minimized again afterwards",
+            ghost_form.is_some_and(|f| wait_until(Duration::from_secs(2), || x11.is_iconic(f))) && ghost_form.is_some_and(|f| !x11.is_shaped(f)),
+            &reply,
+        );
+        r.check("minimized window: no ghost record is left behind", !ghost_record().exists(), ghost_record().display().to_string());
+        // Nothing may claim a synthetic event reached a minimized window.
+        let _ = dc(a, &["quiet", "on"]);
+        let (ok, reply) = dc(a, &["click", &click_coord, "-w", &title]);
+        let _ = dc(a, &["quiet", "off"]);
+        r.check("minimized window: the XSendEvent fallback refuses instead of claiming success", !ok && reply.contains("minimized"), &reply);
+        let _ = dc(a, &["place", "restore", "-w", &title]);
+        thread::sleep(Duration::from_millis(300));
+        let _ = dc(a, &["focus", &cover_title]);
+        thread::sleep(Duration::from_millis(250));
+        x11.move_pointer(12, 12);
+    }
+
+    // GTK 4 reads input through XInput 2 only, so a stroke only counts if it really arrived.
+    let gtk4_title = format!("deskcrew-gtk4-{stamp}");
+    match open_gtk4_form(work.path(), &gtk4_title) {
+        Ok(g4) => {
+            let seen = wait_for_window(&runner, a, &gtk4_title, Duration::from_secs(6));
+            r.check("windows lists the GTK 4 canvas", seen, &gtk4_title);
+            let _ = dc(a, &["place", "140,100,640,520", "-w", &gtk4_title]);
+            thread::sleep(Duration::from_millis(300));
+            let _ = dc(a, &["focus", &cover_title]);
+            thread::sleep(Duration::from_millis(250));
+            x11.move_pointer(12, 12);
+            let (shot_ok, shot_reply) = dc(a, &["shot", "-f", "-w", &gtk4_title]);
+            if !shot_ok || shot_path(&shot_reply).is_none() {
+                r.skip("GTK 4 canvas: covered stroke", format!("no shot of the GTK 4 window: {shot_reply}"));
+            } else {
+                let (same, reply) = unmoved(&["draw", "100,120 300,160", "-w", &gtk4_title]);
+                r.check(
+                    "GTK 4 canvas: a covered stroke arrives through the ghost pen",
+                    same && reply.contains("ghost pen") && g4.wait_for("up Left"),
+                    &reply,
+                );
+                let _ = dc(a, &["quiet", "on"]);
+                let before_down = g4.count("down Left");
+                let (ok, reply) = dc(a, &["click", "200,200", "-w", &gtk4_title]);
+                let _ = dc(a, &["quiet", "off"]);
+                thread::sleep(Duration::from_millis(300));
+                // GTK 4 drops synthetic events: the reply must not claim more than it can know.
+                r.check(
+                    "GTK 4 canvas: a synthetic click is reported as unverified whether or not it arrived",
+                    ok && reply.contains("unverified") && g4.count("down Left") <= before_down + 1,
+                    &reply,
+                );
+            }
+            g4.close();
+        }
+        Err(err) => r.skip("GTK 4 canvas checks", &err),
+    }
+
 
     // Focus give-back after --real / --mouse AND person's own window switches.
     let _ = dc("init", &["focus", &cover_title]);
@@ -1080,6 +1320,15 @@ fn linux_wayland_headless() {
             r.skip("Qt Wayland AT-SPI checks", &err);
         }
     }
+
+    // The portal has no pointer of its own: without --real a pointer action would move the person's
+    // real pointer, so it is refused with a message that says so, and nothing is claimed as done.
+    let (ok, rep) = dc(a, &["hover", "Alpha", "-w", &title]);
+    r.check(
+        "Wayland: a pointer action without --real is refused because it would move the real pointer",
+        !ok && rep.contains("refused") && rep.contains("real pointer") && rep.contains("--real"),
+        &rep,
+    );
 
     // Portal-dependent & X11-only actions MUST fail cleanly with clear, actionable Wayland errors
     // when no interactive portal consent exists (and never hang or panic).

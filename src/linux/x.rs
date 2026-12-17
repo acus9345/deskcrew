@@ -22,6 +22,11 @@ use x11rb::{
 
 pub type Bounds = (i32, i32, i32, i32);
 
+mod ghost;
+mod tablet;
+pub use ghost::{Ghost, is_minimized, recover as ghost_recover};
+pub use tablet::{available as pen_available, pen_stroke};
+
 const KEY_GAP: Duration = Duration::from_millis(8);
 const MOVE_SETTLE: Duration = Duration::from_millis(15);
 
@@ -242,6 +247,33 @@ pub fn list() -> Vec<Window> {
     let Ok(x) = x() else { return Vec::new() };
     let me = std::process::id();
     x.clients().into_iter().filter_map(|w| x.describe(w)).filter(|w| w.pid != me).collect()
+}
+
+/// A minimized window, where it was on the screen before.
+pub fn find_minimized(id: u32) -> Option<Window> {
+    let x = x().ok()?;
+    if !is_minimized(id) {
+        return None;
+    }
+    let mut window = x.describe(id)?;
+    // Where an unmapped window sits cannot be asked of the server by translating its corner: add up
+    // its frame's place and its own place in the frame.
+    let own = x.conn.get_geometry(id).ok()?.reply().ok()?;
+    // Every window up to the root adds its own place (a frame has inner windows between it and the app).
+    let (mut ox, mut oy) = (0, 0);
+    let mut at = id;
+    for _ in 0..8 {
+        let g = x.conn.get_geometry(at).ok()?.reply().ok()?;
+        ox += g.x as i32 + g.border_width as i32;
+        oy += g.y as i32 + g.border_width as i32;
+        let parent = x.conn.query_tree(at).ok()?.reply().ok()?.parent;
+        if parent == x.root || parent == x11rb::NONE {
+            break;
+        }
+        at = parent;
+    }
+    window.rect = (ox, oy, own.width as i32, own.height as i32);
+    Some(window)
 }
 
 pub fn find(id: u32) -> Option<Window> {
@@ -680,7 +712,14 @@ pub fn wheel(by: By, px: i32, py: i32, notches: i32, sideways: bool) -> Result<(
 }
 
 pub fn stroke(by: By, path: &[(f32, f32)], button: Button, stop: &dyn Fn() -> bool, moved: &mut dyn FnMut(usize, i32, i32)) -> Result<bool, String> {
+    stroke_with(by, path, button, stop, &mut |_, _| {}, moved)
+}
+
+/// A stroke where `before` runs ahead of each move of the pointer (a ghost pen shows the window
+/// there first) and `moved` after it.
+pub fn stroke_with(by: By, path: &[(f32, f32)], button: Button, stop: &dyn Fn() -> bool, before: &mut dyn FnMut(i32, i32), moved: &mut dyn FnMut(usize, i32, i32)) -> Result<bool, String> {
     let Some(first) = path.first() else { return Ok(true) };
+    before(first.0 as i32, first.1 as i32);
     move_by(by, first.0 as i32, first.1 as i32)?;
     thread::sleep(MOVE_SETTLE);
     button_by(by, button.number(), true)?;
@@ -700,6 +739,7 @@ pub fn stroke(by: By, path: &[(f32, f32)], button: Button, stop: &dyn Fn() -> bo
         {
             thread::sleep(wait);
         }
+        before(point.0 as i32, point.1 as i32);
         if let Err(err) = move_by(by, point.0 as i32, point.1 as i32) {
             step_err = Some(err);
             break;
@@ -1012,6 +1052,8 @@ pub fn send_stroke(window: u32, path: &[(f32, f32)], button: Button, modifiers: 
 const AGENT_POINTER: &str = "deskcrew";
 
 struct Agent {
+    /// The agents' master pointer, which a virtual pen is attached to.
+    master: u16,
     /// The test device of the agents' master pointer: the one made-up input goes through.
     device: u8,
     xtest_opcode: u8,
@@ -1032,7 +1074,7 @@ fn make_agent() -> Result<Agent, String> {
     let x = x()?;
     let err = |e: &dyn std::fmt::Display| e.to_string();
     x.conn.xinput_xi_query_version(2, 2).map_err(|e| err(&e))?.reply().map_err(|e| err(&e))?;
-    let find = || -> Result<Option<u8>, String> {
+    let find = || -> Result<Option<(u8, u16)>, String> {
         let devices = x.conn.xinput_xi_query_device(0u16).map_err(|e| err(&e))?.reply().map_err(|e| err(&e))?.infos;
         let master = devices.iter().find(|d| d.type_ == xinput::DeviceType::MASTER_POINTER && d.name == format!("{AGENT_POINTER} pointer").as_bytes());
         Ok(master.and_then(|m| {
@@ -1040,10 +1082,11 @@ fn make_agent() -> Result<Agent, String> {
                 .iter()
                 .find(|d| d.type_ == xinput::DeviceType::SLAVE_POINTER && d.attachment == m.deviceid && d.name.ends_with(b"XTEST pointer"))
                 .and_then(|d| u8::try_from(d.deviceid).ok())
+                .map(|device| (device, m.deviceid))
         }))
     };
-    let device = match find()? {
-        Some(device) => device,
+    let (device, master) = match find()? {
+        Some(found) => found,
         None => {
             let add = xinput::HierarchyChange {
                 len: 0,
@@ -1054,7 +1097,7 @@ fn make_agent() -> Result<Agent, String> {
         }
     };
     let opcode = |name| x.conn.extension_information(name).ok().flatten().ok_or(format!("no {name} extension"));
-    Ok(Agent { device, xtest_opcode: opcode(x11rb::protocol::xtest::X11_EXTENSION_NAME)?.major_opcode, first_event: opcode(xinput::X11_EXTENSION_NAME)?.first_event })
+    Ok(Agent { device, master, xtest_opcode: opcode(x11rb::protocol::xtest::X11_EXTENSION_NAME)?.major_opcode, first_event: opcode(xinput::X11_EXTENSION_NAME)?.first_event })
 }
 
 /// Whether agents have a pointer of their own here.
