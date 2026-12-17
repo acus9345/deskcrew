@@ -973,12 +973,25 @@ fn set_qt_line_edit(root: Hwnd, node: &Node, value: &str) -> Option<Result<Strin
     if !win::is_background(root) {
         return None;
     }
-    let _keep = KeepBehind::new(root);
+    // Without the lock a Qt process that may take the front (one the person's own session started)
+    // activates on the first focus step, so then the value is only set, as before.
+    let _lock = win::ForegroundLock::try_take()?;
+    let keep = KeepBehind::new(root);
+    let front = keep.front;
     let window = win::key_window(root);
     let put = attached(window, "set", true, || {
         node.element.set_focus()?;
         node.element.set_value(value).map(|_| ())
     });
+    // The app came forward anyway: the person's window goes back in front before any key is sent,
+    // and the reply says so instead of claiming the text was applied.
+    if win::foreground() != front && win::root_of(win::foreground()) == win::root_of(root) {
+        restore_if_stole(root, front, keep.input_before);
+        if win::foreground() != front {
+            win::bring_forward(front);
+        }
+        return Some(Err("the app came forward when its box was focused, so the text may be set without being applied: press Enter in the box, or use a spinner or slider; the person's window was put back in front".into()));
+    }
     if put.is_err() {
         return None;
     }
