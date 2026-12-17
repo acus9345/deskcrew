@@ -356,13 +356,6 @@ fn settle_frame(x: &X, frame: u32) {
 
 /// Put back what `saved` says was changed: the place in the stack first (so the whole window never
 /// shows on top), then the minimized state, then the shapes.
-fn dbg(msg: String) {
-    use std::io::Write as _;
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open("/tmp/ghost.dbg") {
-        let _ = writeln!(f, "{msg}");
-    }
-}
-
 fn restore(saved: &Saved) {
     let Ok(x) = x() else { return };
     if x.conn.get_geometry(saved.frame).ok().and_then(|c| c.reply().ok()).is_none() {
@@ -370,20 +363,17 @@ fn restore(saved: &Saved) {
     }
     let frame = saved.frame;
     let order = root_order(x);
-    dbg(format!("restore start frame={:?}", frame_origin(x, frame)));
     if let Some(above) = saved.above.filter(|a| order.contains(a)) {
         restack(x, frame, Some(above), true, &|x| is_below(&root_order(x), frame, above));
     } else if let Some(below) = saved.below.filter(|b| order.contains(b)) {
         restack(x, frame, Some(below), false, &|x| is_below(&root_order(x), below, frame));
     }
-    dbg(format!("restore after restack frame={:?}", frame_origin(x, frame)));
     if saved.iconic {
         let _ = x.message(saved.client, "WM_CHANGE_STATE", [3, 0, 0, 0, 0]);
         wait_for(MAP_WAIT, || !viewable(x, saved.client));
         settle_frame(x, frame);
         set_user_time(x, saved.client, saved.user_time);
     }
-    dbg(format!("restore: before shapes frame={:?}", frame_origin(x, frame)));
     restore_shape(x, frame, SK::BOUNDING, &saved.bounding);
     restore_shape(x, frame, SK::INPUT, &saved.input);
     if saved.locked {
@@ -464,10 +454,7 @@ impl Ghost {
         };
         let (origin, border) = frame_origin(x, frame)?;
         remember(&saved);
-        if std::env::var_os("DC_NOLOCK").is_none() {
-            lock_focus(x, &saved);
-        }
-        dbg(format!("begin frame={frame} client={window} origin={origin:?} min={minimized}"));
+        lock_focus(x, &saved);
         thread::sleep(Duration::from_millis(40));
         // From here on dropping it puts everything back, whichever step fails.
         let mut ghost = Ghost { saved, origin, border, hole: first, minimized };
@@ -478,7 +465,6 @@ impl Ghost {
         if !shows_at(window, first.0, first.1) {
             restack(x, frame, None, false, &|_| shows_at(window, first.0, first.1));
         }
-        dbg(format!("shows_at after restack: {} first={first:?} origin={:?}", shows_at(window, first.0, first.1), frame_origin(x, frame)));
         if !shows_at(window, first.0, first.1) {
             return Err("the window manager would not put the window under the pen".into());
         }
@@ -501,11 +487,9 @@ impl Ghost {
             let _ = x.conn.flush();
         }
         settle_frame(x, frame);
-        dbg(format!("after deiconify request: viewable={} frame={:?}", viewable(x, client), frame_origin(x, frame)));
         if !wait_for(MAP_WAIT, || viewable(x, client)) {
             return Err("the window manager would not show the minimized window".into());
         }
-        dbg(format!("viewable; frame={:?} client_geom={:?}", frame_origin(x, frame), x.conn.get_geometry(client).ok().and_then(|c| c.reply().ok()).map(|g| (g.x, g.y))));
         if let Some(active) = active {
             let active_frame = wm_frame(x, active);
             if active_frame != frame {
@@ -516,7 +500,6 @@ impl Ghost {
                 wait_for(Duration::from_millis(200), || front() == Some(active));
             }
         }
-        dbg(format!("mapped; frame now {:?} order_above={:?}", frame_origin(x, frame), self.saved.above));
         // The window manager may have placed the frame again.
         if let Ok((origin, border)) = frame_origin(x, frame) {
             (self.origin, self.border) = (origin, border);
