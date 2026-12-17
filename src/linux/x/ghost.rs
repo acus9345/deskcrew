@@ -339,6 +339,21 @@ fn unlock_focus(x: &X, saved: &Saved) {
     let _ = x.conn.flush();
 }
 
+/// Wait until the window manager's own animation (openbox slides a window out of and into its
+/// icon) has stopped moving the frame: its place is only meaningful then.
+fn settle_frame(x: &X, frame: u32) {
+    let geometry = || x.conn.get_geometry(frame).ok().and_then(|c| c.reply().ok()).map(|g| (g.x, g.y, g.width, g.height));
+    let mut last = geometry();
+    let started = Instant::now();
+    let mut steady = 0;
+    while started.elapsed() < Duration::from_millis(1200) && steady < 3 {
+        thread::sleep(Duration::from_millis(50));
+        let now = geometry();
+        steady = if now == last { steady + 1 } else { 0 };
+        last = now;
+    }
+}
+
 /// Put back what `saved` says was changed: the place in the stack first (so the whole window never
 /// shows on top), then the minimized state, then the shapes.
 fn dbg(msg: String) {
@@ -365,6 +380,7 @@ fn restore(saved: &Saved) {
     if saved.iconic {
         let _ = x.message(saved.client, "WM_CHANGE_STATE", [3, 0, 0, 0, 0]);
         wait_for(MAP_WAIT, || !viewable(x, saved.client));
+        settle_frame(x, frame);
         set_user_time(x, saved.client, saved.user_time);
     }
     dbg(format!("restore: before shapes frame={:?}", frame_origin(x, frame)));
@@ -484,6 +500,7 @@ impl Ghost {
             x.conn.map_window(client).map_err(|e| e.to_string())?;
             let _ = x.conn.flush();
         }
+        settle_frame(x, frame);
         dbg(format!("after deiconify request: viewable={} frame={:?}", viewable(x, client), frame_origin(x, frame)));
         if !wait_for(MAP_WAIT, || viewable(x, client)) {
             return Err("the window manager would not show the minimized window".into());
