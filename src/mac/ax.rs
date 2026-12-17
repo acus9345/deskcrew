@@ -386,6 +386,11 @@ pub fn cancel_menu(element: &Owned) {
     }
 }
 
+/// Whether a window is minimized, if it says.
+pub fn minimized(window: &Owned) -> Option<bool> {
+    attribute(window, "AXMinimized").and_then(|value| bool_of(value.0))
+}
+
 pub fn set_bool(element: &Owned, name: &str, value: bool) -> Result<(), String> {
     set(element, name, unsafe { if value { kCFBooleanTrue } else { kCFBooleanFalse } })
 }
