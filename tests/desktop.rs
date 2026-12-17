@@ -395,7 +395,21 @@ fn everything_on_a_real_desktop() {
     // touches neither the front nor the pointer.
     let ink_title = format!("deskcrew-ink-{stamp}");
     let ink = Form::open_script(work.path(), "wpf.ps1", &ink_title, 300, 300);
-    let _ = dc(a, &["see", "-w", &ink_title]);
+    // The window is only worked in once deskcrew lists it and the agent is on it: a hosted desktop
+    // can take a while after the app's own "ready" before the window is visible and uncloaked, and
+    // a draw sent before that lands in the agent's previous window.
+    let started = Instant::now();
+    let (mut found, mut seen) = (false, String::new());
+    while !found && started.elapsed() < Duration::from_secs(20) {
+        let (ok, reply) = dc(a, &["see", "-w", &ink_title]);
+        found = ok && reply.contains(&ink_title);
+        if !found {
+            seen = reply;
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+    let listed = if found { String::new() } else { format!("{seen} | windows: {}", dc(a, &["windows"]).1) };
+    r.check("the WPF window is found and worked in", found, format!("after {} ms{}{listed}", started.elapsed().as_millis(), if found { "" } else { ": " }));
     let _ = dc(a, &["shot", "-f"]);
     let before = pointer_and_focus();
     let (ok, reply) = dc(a, &["draw", "60,150 300,180"]);
