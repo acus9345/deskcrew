@@ -252,6 +252,14 @@ impl Layer {
         }
     }
 
+    /// Just above this window, or above everything when no window is given.
+    pub fn above_or_raise(&self, window: Option<Hwnd>, force: bool) {
+        match window {
+            Some(window) => self.above(window, force),
+            None => self.raise(),
+        }
+    }
+
     pub fn raise(&self) {
         if !self.hwnd.is_null() {
             unsafe { SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };

@@ -304,17 +304,22 @@ impl Agent {
         self.alpha = 255;
         self.at = to;
         self.draw();
+        self.reveal();
+    }
+
+    /// Show the window if it is hidden, and put it in its place in the stack at once: a window
+    /// that appears is otherwise in front of everything until the next restack, which would draw
+    /// the cursor over a window that covers its target.
+    fn reveal(&mut self) {
         if !self.visible {
             self.layer.show();
             self.visible = true;
+            self.stack(true);
         }
     }
 
     fn stack(&self, force: bool) {
-        match self.over {
-            Some(window) => self.layer.above(window, force),
-            None => self.layer.raise(),
-        }
+        self.layer.above_or_raise(self.over, force);
     }
 
     fn fly(&mut self, to: Point, arrived: Sender<()>) {
@@ -323,8 +328,7 @@ impl Agent {
         if !self.visible {
             self.appeared = Instant::now();
             self.draw();
-            self.layer.show();
-            self.visible = true;
+            self.reveal();
         }
         self.side = -self.side;
         if self.typing_at.take().is_some() {
@@ -438,16 +442,13 @@ impl Flash {
         let settled = !animated;
         let flash = Flash { layer, x: target.x - margin, y: target.y - margin, started: Instant::now(), aside: false, colour, target, scale, animated, settled, over };
         flash.layer.present(flash.x, flash.y, 0);
-        flash.stack();
         flash.layer.show();
+        flash.layer.above_or_raise(over, true);
         Some(flash)
     }
 
     fn stack(&self) {
-        match self.over {
-            Some(window) => self.layer.above(window, false),
-            None => self.layer.raise(),
-        }
+        self.layer.above_or_raise(self.over, false);
     }
 
     /// Draw this frame. False once it has faded out.
@@ -597,10 +598,7 @@ fn run(inbox: Receiver<Command>, ready: Sender<(u32, Option<u32>)>, stop: Arc<At
                         found.typing_at = Some(h);
                         found.pose.key(now);
                         found.redraw(now);
-                        if !found.visible {
-                            found.layer.show();
-                            found.visible = true;
-                        }
+                        found.reveal();
                         unsafe { DwmFlush() };
                     }
                     let _ = shown.send(());

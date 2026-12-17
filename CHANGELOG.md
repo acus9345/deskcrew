@@ -6,6 +6,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Fixed (Windows):** the agent cursor, its name tag and the press glow now take their place just above the target window the moment they appear, not on the next 50 ms restack, so a window that covers the target never shows them in front for a frame. Where another window covers the spot they stay hidden behind it, as before.
+
 ## [0.1.38] - 2026-12-15
 
 - **Fixed (Windows):** after `shot e12` of a single control, x,y clicks on the window still mean the pixels of the window's own shot, and a plain `shot` of the window no longer says it is unchanged without restoring them. A control's picture is saved under its own name (`-w3-e12.png`) and its pixels are not for x,y clicks: use the control ref (`click e12`, `draw e12`).
