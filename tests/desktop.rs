@@ -696,7 +696,23 @@ fn new_behaviours_on_a_real_desktop() {
                     let qt_window = find_window(&title).unwrap_or(0);
                     // A new window of an app takes the front; the person's goes back in front of it.
                     if std::env::var_os("DESKCREW_TEST_FOREGROUND").is_some() {
-                        make_foreground(person);
+                        // A freshly started Qt app can activate itself a moment after it says it is
+                        // ready (the first start on a cold machine is slow): the stand-in goes back in
+                        // front until it has stayed there for a second, so the check below measures
+                        // deskcrew and not the app's own start-up.
+                        let mut steady = 0;
+                        for _ in 0..30 {
+                            if foreground() == person {
+                                steady += 1;
+                                if steady >= 5 {
+                                    break;
+                                }
+                            } else {
+                                steady = 0;
+                                make_foreground(person);
+                            }
+                            thread::sleep(Duration::from_millis(200));
+                        }
                     } else if foreground() == qt_window {
                         r.skip("a Qt line edit commits in the back", "the Qt window took the front from the person's window; run with DESKCREW_TEST_FOREGROUND=1 on a spare machine");
                         qt.close();
@@ -705,8 +721,9 @@ fn new_behaviours_on_a_real_desktop() {
                     let _ = dc(a, &["see", "-w", &title]);
                     let front = foreground();
                     let (ok, reply) = dc(a, &["set", "Field", "qt committed", "-w", &title]);
+                    let after_set = foreground();
                     let committed = qt.wait_for("finished qt committed");
-                    r.check("set on a Qt line edit commits it, as Enter would", ok && qt.wait_for("field qt committed") && committed, format!("{reply} | {}", qt.text().lines().rev().take(3).collect::<Vec<_>>().join(" / ")));
+                    r.check("set on a Qt line edit commits it, as Enter would", ok && qt.wait_for("field qt committed") && committed, format!("{reply} | front {front:#x} then {after_set:#x} (Qt is {qt_window:#x}) | {}", qt.text().lines().rev().take(2).collect::<Vec<_>>().join(" / ")));
                     let (_, value) = dc(a, &["get", "Field", "-w", &title]);
                     r.check("and the box reads back what was set", value == "qt committed", &value);
                     if qt_window == 0 || front == qt_window {
