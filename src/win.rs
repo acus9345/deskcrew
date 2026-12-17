@@ -1717,7 +1717,11 @@ pub fn is_chromium_at(root: Hwnd, x: i32, y: i32) -> bool {
 /// them, in the back), and Firefox. Avoiding AttachThreadInput + held button state on these
 /// prevents activation/titlebar flicker during drawing and prevents missed button releases.
 pub fn reads_posted_mouse(hwnd: Hwnd) -> bool {
-    is_chromium_class(&class(hwnd)) || is_qt(hwnd) || is_firefox(hwnd)
+    class_reads_posted_mouse(&class(hwnd))
+}
+
+fn class_reads_posted_mouse(name: &str) -> bool {
+    is_chromium_class(name) || name.starts_with("Qt") || name.starts_with("MozillaWindowClass")
 }
 
 pub fn is_firefox(hwnd: Hwnd) -> bool {
@@ -1738,7 +1742,15 @@ pub fn keys_need_focus(hwnd: Hwnd) -> bool {
 /// do nothing there (WPF, WinUI and Store apps), so they need the pen or `--real`. WPF does take
 /// them while it holds the mouse capture, but only once its window is active.
 pub fn ignores_posted_mouse(hwnd: Hwnd) -> bool {
-    draws_itself(hwnd) && !reads_posted_mouse(hwnd)
+    class_ignores_posted_mouse(&class(hwnd))
+}
+
+/// Pure class-name rule behind [`ignores_posted_mouse`]: only windows of an engine that draws its
+/// own controls and takes pointer input alone (WinUI, XAML, Store frames, WPF) need the pen. Every
+/// other class, whatever its extended styles (a per-pixel-alpha `UpdateLayeredWindow` window
+/// included), gets posted mouse messages in the background.
+fn class_ignores_posted_mouse(name: &str) -> bool {
+    class_draws_itself(name) && !class_reads_posted_mouse(name)
 }
 
 /// True if this point is on some monitor.
@@ -3755,8 +3767,11 @@ impl Drop for GhostTarget {
 /// Windows drawn by their own engine: their controls are not separate windows, and posted
 /// messages do not reach them, Qt's pointer input aside.
 pub fn draws_itself(hwnd: Hwnd) -> bool {
-    let name = class(hwnd);
-    is_xaml_class(&name) || ["Mozilla", "HwndWrapper", "Qt"].iter().any(|part| name.contains(part))
+    class_draws_itself(&class(hwnd))
+}
+
+fn class_draws_itself(name: &str) -> bool {
+    is_xaml_class(name) || ["Mozilla", "HwndWrapper", "Qt"].iter().any(|part| name.contains(part))
 }
 
 fn holds_front(hwnd: Hwnd, ms: u64) -> bool {
@@ -5158,6 +5173,16 @@ mod tests {
             decide_finish_synthetic_loan(100, false, true, false, false, false),
             FinishLoanAction::ResetTransient
         );
+    }
+
+    #[test]
+    fn only_pointer_only_engines_need_the_pen_and_plain_win32_windows_get_posted_mouse() {
+        for plain in ["WindowsForms10.Window.8.app.0.34f5582_r6_ad1", "Notepad", "Static", "ULWTest", "Edit", "SDL_app", "Chrome_WidgetWin_1", "Qt5152QWindowIcon", "MozillaWindowClass"] {
+            assert!(!class_ignores_posted_mouse(plain), "{plain} must take posted mouse");
+        }
+        for pointer_only in ["ApplicationFrameWindow", "Windows.UI.Core.CoreWindow", "WinUIDesktopWin32WindowClass", "HwndWrapper[App;;123]", "Microsoft.UI.Content.DesktopChildSiteBridge", "Windows.UI.Composition.DesktopWindowContentBridge"] {
+            assert!(class_ignores_posted_mouse(pointer_only), "{pointer_only} needs the pen");
+        }
     }
 
     #[test]
