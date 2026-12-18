@@ -4452,23 +4452,6 @@ impl FocusGuard {
     }
 }
 
-/// True when the person pressed a mouse button over `root`'s window since the buttons were last
-/// looked at: their own click into it. Keys are not counted (a press of Alt or Win says nothing
-/// about which window), nor is a click anywhere else.
-pub fn clicked_into(root: Hwnd) -> bool {
-    let root = root_of(root);
-    let now_ms = clock_ms();
-    let (pointer_root, pointer_is_shell) = pointer_root_and_shell();
-    let mut tracker = FOCUS_TRACKER.lock().unwrap();
-    let bits = poll_switch_keys();
-    tracker.latch_bits(bits, pointer_root, pointer_is_shell, now_ms);
-    click_is_into(root, pointer_root, bits.mouse_down, bits.mouse_edge)
-}
-
-fn click_is_into(root: Hwnd, pointer_root: Hwnd, mouse_down: bool, mouse_edge: bool) -> bool {
-    root != 0 && pointer_root == root && (mouse_down || mouse_edge)
-}
-
 /// The person is pressing a mouse button, or holding Alt or the Windows key to switch apps.
 pub fn person_switching() -> bool {
     let now_ms = clock_ms();
@@ -4763,15 +4746,6 @@ mod tests {
         for name in ["Notepad", "Edit", "RichEditD2DPT", "Chrome_WidgetWin_1", "WindowsForms10.Window.8.app.0.1", "HwndWrapper[App;;123]"] {
             assert!(!is_xaml_class(name), "{name} should not match is_xaml_class directly");
         }
-    }
-
-    #[test]
-    fn only_a_mouse_press_over_the_window_is_a_click_into_it() {
-        assert!(click_is_into(7, 7, true, false), "a button held over it");
-        assert!(click_is_into(7, 7, false, true), "a button pressed and let go over it");
-        assert!(!click_is_into(7, 7, false, false), "no press");
-        assert!(!click_is_into(7, 9, true, true), "a press over another window");
-        assert!(!click_is_into(0, 0, true, true), "no window");
     }
 
     #[test]
