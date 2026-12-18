@@ -141,7 +141,8 @@ impl Drop for PageWake {
 pub fn wake_page(root: Hwnd) -> PageWake {
     use windows_sys::Win32::UI::WindowsAndMessaging::{WA_ACTIVE, WM_ACTIVATE};
     let front = win::foreground();
-    if !win::is_chromium(root) || front == root {
+    // In front already: the window itself, or the window that shows it as a detached page.
+    if !win::is_chromium(root) || front == root || front == win::root_of(root) {
         return PageWake { prev_chromium_front: 0 };
     }
     let host = win::chromium_host(root).unwrap_or(root);
