@@ -951,10 +951,27 @@ pub fn set(node: &Node, root: Hwnd, value: &str) -> Result<String, String> {
         return behind(root, || node.element.set_range(number)).map(|_| "range".into());
     }
     if node.can.value && !node.element.value_read_only() {
-        return behind(root, || node.element.set_value(value)).map(|_| "value".into());
+        let was_empty = node.element.value_text().is_empty();
+        behind(root, || node.element.set_value(value))?;
+        // Some boxes accept the call and keep their text (a web page's own editor does). One that
+        // was empty and is still empty a moment later did not take it, and the reply says so. A
+        // password box does not say what it holds, so it is not asked.
+        if was_empty && !value.is_empty() && !node.parts.states.contains(&"password") {
+            let until = std::time::Instant::now() + VALUE_SHOWS;
+            while node.element.value_text().is_empty() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if node.element.value_text().is_empty() {
+                return Err("the text did not land: the box is still empty. --real brings the window forward and takes the person's focus, so ask the person first".into());
+            }
+        }
+        return Ok("value".into());
     }
     Err(NEEDS_REAL.into())
 }
+
+/// How long a box gets to show the text accessibility gave it.
+const VALUE_SHOWS: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// How long a Qt app that came forward gets to settle behind again before its box is tried once more.
 const QT_RETRY_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);

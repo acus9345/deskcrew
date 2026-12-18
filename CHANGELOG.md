@@ -6,6 +6,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Fixed (Windows):** `type`, `set`, `clear`, `key` and `click x,y` now work in the background in WinUI apps whose content is a WebView2 page that is a window of its own (not a window inside the app's), such as a chat app's message box. deskcrew did not find the page, set the text through accessibility, which the page ignored, and then asked for `--real`.
+- **Fixed (Windows):** `set` on a box that takes the accessibility call but stays empty now replies that the text did not land, instead of `ok value`.
+
 ## [0.1.40] - 2026-12-18
 
 - **Fixed (Linux X11):** a drawing in a partly covered window could press in the covering window: when its first point was visible, a later stroke that started under the cover went to the cover instead (since 0.1.39). deskcrew now checks where every stroke starts before it draws.
