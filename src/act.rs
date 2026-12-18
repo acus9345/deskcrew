@@ -982,6 +982,8 @@ fn set_qt_line_edit(root: Hwnd, node: &Node, value: &str) -> Option<Result<Strin
     let keep = KeepBehind::new(root);
     let front = keep.front;
     let window = win::key_window(root);
+    // Clicks from before this set are not clicks into the app during it.
+    let _ = win::clicked_into(root);
     // A Qt window that gets focus inside its app can come forward by itself, lock or no lock, when
     // it has not caught up with being active yet: seen on the first set after the app opened, never
     // on the ones after. So when it does, the person's window goes back in front and the box is
@@ -996,6 +998,11 @@ fn set_qt_line_edit(root: Hwnd, node: &Node, value: &str) -> Option<Result<Strin
         let now = win::foreground();
         if now == front || !win::same_app(now, root) {
             break;
+        }
+        // The person's own click into the app wins (ADR-008): it stays in front, and the text is
+        // only set, as where the lock is withheld.
+        if win::clicked_into(now) {
+            return None;
         }
         restore_if_stole(root, front, keep.input_before);
         let stolen = win::foreground();
@@ -1016,8 +1023,11 @@ fn set_qt_line_edit(root: Hwnd, node: &Node, value: &str) -> Option<Result<Strin
             return Some(Err(format!("the app came forward when its box was focused, so the text may be set without being applied: press Enter in the box, or use a spinner or slider{after}")));
         }
         std::thread::sleep(QT_RETRY_SETTLE);
-        // The person went somewhere else meanwhile: the box is not focused again under them.
-        if win::foreground() != front {
+        // The person went somewhere else meanwhile, or into the app themselves: the box is not
+        // focused again under them. (The app in front again by itself goes round once more, to be
+        // put back and reported.)
+        let now = win::foreground();
+        if now != front && (!win::same_app(now, root) || win::clicked_into(now)) {
             return None;
         }
     }

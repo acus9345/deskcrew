@@ -367,8 +367,10 @@ impl Tablet {
             return Ok(PenStroke::Unusable(why));
         }
         before(first.0 as i32, first.1 as i32);
-        self.at(first, 0, None)?;
-        self.send(&[(EV_KEY, BTN_TOOL_PEN, 1)])?;
+        if let Err(why) = self.at(first, 0, None).and_then(|()| self.send(&[(EV_KEY, BTN_TOOL_PEN, 1)])) {
+            self.broken.store(true, Ordering::Relaxed);
+            return Ok(PenStroke::Unusable(why));
+        }
         // Not checked again between the strokes of one drawing, which follow each other at once.
         let fresh = self.checked.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < CHECK_HOLDS);
         // Nothing is pressed yet: whatever goes wrong here, the pen is lifted away and the stroke
