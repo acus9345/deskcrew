@@ -6,6 +6,15 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.40] - 2026-12-18
+
+- **Fixed (Linux X11):** a drawing in a partly covered window could press in the covering window: when its first point was visible, a later stroke that started under the cover went to the cover instead (since 0.1.39). deskcrew now checks where every stroke starts before it draws.
+- **Fixed (Linux X11):** a window on another workspace is no longer taken for a minimized one. `draw`, `drag`, `click x,y`, `hover` and `scroll` could show it on the current workspace and then minimize it; they now reply that the window is on another workspace.
+- **Changed (Linux X11):** the virtual pen behind `--pressure`/`--taper` now describes itself the way libinput needs (most desktops did not pick it up, so strokes went without pressure). It presses only after the agents' own pointer was seen to follow it; otherwise the stroke is drawn without pressure and the reply says so. Not yet tested on a real desktop.
+- **Fixed (macOS):** pen pressure was also written to the tablet tilt field instead of the tablet pressure field.
+- **Fixed (Windows):** `launch paint`, `launch word` and other Start Menu names that differ from the program's file name now open behind your window too.
+- **Fixed (Windows):** the first `set` on a Qt box after its app opened could bring the app forward and reply with an error. deskcrew now puts your window back and tries once more before it reports that.
+
 ## [0.1.39] - 2026-12-18
 
 - **Fixed (Linux X11):** after a `--real` type or key the person's window is held in front until it stays there, also when the app takes the front on another of its own windows or a moment late (it could be left on the app's window on a slow machine). `select` on a combo box whose list is built when it opens (Qt) waits for the list and repeats a press the app missed, instead of failing on a busy machine.
