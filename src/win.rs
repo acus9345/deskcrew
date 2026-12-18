@@ -30,7 +30,7 @@ use windows_sys::{
             IsWindow, IsWindowVisible, LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
             SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
             SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, SwitchToThisWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
-            WPF_SETMINPOSITION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_VISIBLE, WindowFromPoint,
+            WPF_SETMINPOSITION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_CAPTION, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WindowFromPoint,
         },
     },
     core::BOOL,
@@ -567,6 +567,10 @@ pub fn root_of(hwnd: Hwnd) -> Hwnd {
     if hwnd == 0 {
         return 0;
     }
+    // A detached page belongs to the window that shows it.
+    if let Some(host) = host_of(hwnd) {
+        return host;
+    }
     let outer = unsafe { GetAncestor(raw(hwnd), GA_ROOT) } as Hwnd;
     if outer != 0 { outer } else { hwnd }
 }
@@ -982,9 +986,7 @@ pub fn is_background(hwnd: Hwnd) -> bool {
     if hwnd == 0 {
         return false;
     }
-    let root = unsafe { GetAncestor(raw(hwnd), GA_ROOT) } as Hwnd;
-    let target = if root != 0 { root } else { hwnd };
-    foreground() != target
+    foreground() != root_of(hwnd)
 }
 
 pub fn is_winforms(hwnd: Hwnd) -> bool {
@@ -1550,7 +1552,7 @@ pub fn keyboard_target(hwnd: Hwnd) -> Hwnd {
             let focus = info.hwndFocus as Hwnd;
             // Focus on the empty holder of a detached page means the page has it.
             if class(focus) == "Chrome_WidgetWin_0"
-                && let Some(page) = detached_pages(hwnd).into_iter().next()
+                && let Some(page) = sole_detached_page(hwnd)
             {
                 return page;
             }
@@ -1646,73 +1648,139 @@ pub fn is_chromium_input_class(name: &str) -> bool {
     name.starts_with("Chrome_WidgetWin_") || name.contains("CefBrowserWindow")
 }
 
-/// How long what was found out about a window's detached pages is kept.
+/// How long the detached pages found for a window are kept, and how long finding none is.
 const PAGES_KEPT: std::time::Duration = std::time::Duration::from_millis(1000);
+const NO_PAGES_KEPT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How far, in pixels, a detached page may reach past the window it is shown in.
+const PAGE_SLACK: i32 = 16;
 
 /// The detached pages last found for each window, and when.
 static PAGES: std::sync::Mutex<std::collections::BTreeMap<Hwnd, (std::time::Instant, Vec<Hwnd>)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// True if process `pid` was started by `ancestor`, directly or through others.
-fn descends_from(parents: &std::collections::HashMap<u32, u32>, pid: u32, ancestor: u32) -> bool {
-    let mut at = pid;
-    for _ in 0..16 {
-        match parents.get(&at) {
-            Some(&parent) if parent == ancestor => return true,
-            Some(&parent) if parent != 0 && parent != at => at = parent,
-            _ => return false,
-        }
-    }
-    false
-}
+type Bounds = (i32, i32, i32, i32);
 
-fn rect_holds((left, top, width, height): (i32, i32, i32, i32), x: i32, y: i32) -> bool {
+fn rect_holds((left, top, width, height): Bounds, x: i32, y: i32) -> bool {
     x >= left && y >= top && x < left + width && y < top + height
 }
 
-fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
-    a.2 > 0 && a.3 > 0 && b.2 > 0 && b.3 > 0 && a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+/// True if `inner` is not empty and lies inside `outer`, give or take `slack` pixels.
+fn rect_within(inner: Bounds, outer: Bounds, slack: i32) -> bool {
+    inner.2 > 0
+        && inner.3 > 0
+        && inner.0 >= outer.0 - slack
+        && inner.1 >= outer.1 - slack
+        && inner.0 + inner.2 <= outer.0 + outer.2 + slack
+        && inner.1 + inner.3 <= outer.1 + outer.3 + slack
 }
 
-/// The web pages a window shows that are not windows inside it. A WinUI app's WebView2 keeps only
-/// an empty `Chrome_WidgetWin_0` inside the app's window; the page itself is a `Chrome_WidgetWin_1`
-/// of the browser process the app started, a window of its own laid over the app's, with no parent
-/// or owner to lead to it. It takes posted clicks and keys as any Chromium page does.
+/// What decides whether a top-level window is a web page shown inside another app's window.
+struct PageFacts<'a> {
+    class: &'a str,
+    visible: bool,
+    owner: Hwnd,
+    style: u32,
+    ex_style: u32,
+    rect: Bounds,
+    /// The program of the window's process, lower case without `.exe`, and the process that started it.
+    program: &'a str,
+    parent: u32,
+}
+
+/// True for the page of a WebView2 that the app `host_pid` shows inside its window at `host_rect`.
+/// A WinUI app keeps only an empty `Chrome_WidgetWin_0` inside its own window; the page is a
+/// `Chrome_WidgetWin_1` of the WebView2 process the app started, a bare popup with no owner that
+/// never takes the foreground, placed where the app draws it. A browser or Electron app the app
+/// started has a caption, a taskbar button or another program name, and is not one.
+fn is_detached_page(facts: &PageFacts, host_pid: u32, host_rect: Bounds) -> bool {
+    let bare = facts.style & WS_POPUP != 0 && facts.style & WS_CAPTION != WS_CAPTION;
+    let quiet = facts.ex_style & WS_EX_NOACTIVATE != 0 && facts.ex_style & WS_EX_TOOLWINDOW != 0;
+    facts.visible
+        && facts.class == "Chrome_WidgetWin_1"
+        && facts.owner == 0
+        && bare
+        && quiet
+        && facts.program == "msedgewebview2"
+        && facts.parent == host_pid
+        && host_pid != 0
+        && rect_within(facts.rect, host_rect, PAGE_SLACK)
+}
+
+/// The web pages a window shows that are not windows inside it (see [`is_detached_page`]). They
+/// take posted clicks and keys as any Chromium page does.
 pub fn detached_pages(root: Hwnd) -> Vec<Hwnd> {
     if root == 0 {
         return Vec::new();
     }
-    let known = PAGES.lock().unwrap_or_else(|e| e.into_inner()).get(&root).filter(|(at, _)| at.elapsed() < PAGES_KEPT).map(|(_, pages)| pages.clone());
+    let kept = |found: &Vec<Hwnd>| if found.is_empty() { NO_PAGES_KEPT } else { PAGES_KEPT };
+    let known = PAGES.lock().unwrap_or_else(|e| e.into_inner()).get(&root).filter(|(at, found)| at.elapsed() < kept(found)).map(|(_, pages)| pages.clone());
     let pages = known.unwrap_or_else(|| {
         let found = find_detached_pages(root);
-        let mut kept = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        kept.retain(|window, _| exists(*window));
-        kept.insert(root, (std::time::Instant::now(), found.clone()));
+        let mut all = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|window, _| exists(*window));
+        all.insert(root, (std::time::Instant::now(), found.clone()));
         found
     });
     pages.into_iter().filter(|page| visible(*page)).collect()
 }
 
 fn find_detached_pages(root: Hwnd) -> Vec<Hwnd> {
-    let inside: Vec<String> = children(root).into_iter().map(class).collect();
-    // Only a window with the empty holder and no page window of its own inside it.
-    if is_chromium_class(&class(root)) || !inside.iter().any(|name| name == "Chrome_WidgetWin_0") || inside.iter().any(|name| name == "Chrome_WidgetWin_1") {
+    // Only a window that is not a browser itself, with the empty holder and no page inside it.
+    if is_chromium_class(&class(root)) {
         return Vec::new();
     }
-    let parents: std::collections::HashMap<u32, u32> = crate::client::processes().into_iter().map(|(pid, (parent, _))| (pid, parent)).collect();
-    let (owner, frame) = (pid(root), rect(root));
-    top_level().into_iter().filter(|&window| visible(window) && class(window) == "Chrome_WidgetWin_1" && descends_from(&parents, pid(window), owner) && rects_overlap(rect(window), frame)).collect()
+    let inside: Vec<String> = children(root).into_iter().map(class).collect();
+    if !inside.iter().any(|name| name == "Chrome_WidgetWin_0") || inside.iter().any(|name| name == "Chrome_WidgetWin_1") {
+        return Vec::new();
+    }
+    let processes = crate::client::processes();
+    let (host_pid, host_rect) = (pid(root), rect(root));
+    top_level()
+        .into_iter()
+        .filter(|&window| {
+            let name = class(window);
+            if name != "Chrome_WidgetWin_1" {
+                return false;
+            }
+            let Some((parent, program)) = processes.get(&pid(window)) else { return false };
+            let facts = PageFacts {
+                class: &name,
+                visible: visible(window),
+                owner: unsafe { GetWindow(raw(window), GW_OWNER) } as Hwnd,
+                style: unsafe { GetWindowLongPtrW(raw(window), GWL_STYLE) } as u32,
+                ex_style: unsafe { GetWindowLongPtrW(raw(window), GWL_EXSTYLE) } as u32,
+                rect: rect(window),
+                program,
+                parent: *parent,
+            };
+            is_detached_page(&facts, host_pid, host_rect)
+        })
+        .collect()
 }
 
-/// The detached page of `root` that is at a screen point.
-pub fn detached_page_at(root: Hwnd, x: i32, y: i32) -> Option<Hwnd> {
-    detached_pages(root).into_iter().find(|page| rect_holds(rect(*page), x, y))
+/// The window whose detached page this is, if it was found as one.
+fn host_of(page: Hwnd) -> Option<Hwnd> {
+    PAGES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(_, (_, pages))| pages.contains(&page)).map(|(host, _)| *host).filter(|host| exists(*host))
+}
+
+/// The detached page of `root` that a control of process `pid` at a screen point is in. None when
+/// the control is the app's own, drawn over the page, or when two pages could be meant.
+pub fn detached_page_for(root: Hwnd, control_pid: u32, x: i32, y: i32) -> Option<Hwnd> {
+    let mut fits = detached_pages(root).into_iter().filter(|page| pid(*page) == control_pid && rect_holds(rect(*page), x, y));
+    let page = fits.next()?;
+    fits.next().is_none().then_some(page)
+}
+
+/// The detached page of a window that shows exactly one.
+fn sole_detached_page(root: Hwnd) -> Option<Hwnd> {
+    let pages = detached_pages(root);
+    (pages.len() == 1).then(|| pages[0])
 }
 
 /// The innermost child window under a screen point, and that point in its client area. Windows
-/// has already converted it to the app's own units, so a message can carry it as it is. A point on
-/// a detached page of the window is in that page's window.
+/// has already converted it to the app's own units, so a message can carry it as it is.
 pub fn child_at(root: Hwnd, x: i32, y: i32) -> (Hwnd, i32, i32) {
-    let mut at = detached_page_at(root, x, y).unwrap_or(root);
+    let mut at = root;
     loop {
         let mut point = POINT { x, y };
         unsafe {
@@ -1768,7 +1836,7 @@ pub fn chromium_render_window(root: Hwnd) -> Option<Hwnd> {
     }
     // The empty holder of a page that is a window of its own takes nothing: the page does.
     if widget0.is_some()
-        && let Some(page) = detached_pages(root).into_iter().next()
+        && let Some(page) = sole_detached_page(root)
     {
         return Some(page);
     }
@@ -4824,20 +4892,41 @@ mod tests {
         }
     }
 
+    /// The page of a chat app's WebView2 as Windows reports it, and the app's window.
+    fn page_facts() -> PageFacts<'static> {
+        PageFacts { class: "Chrome_WidgetWin_1", visible: true, owner: 0, style: 0x9600_0000, ex_style: 0x0828_0080, rect: (391, 249, 1778, 1140), program: "msedgewebview2", parent: 10 }
+    }
+    const APP_RECT: Bounds = (380, 200, 1800, 1200);
+
     #[test]
-    fn a_detached_page_belongs_to_a_process_the_app_started_and_lies_over_it() {
-        // 10 is the app; 20 its browser process; 30 a child of that; 40 someone else's browser.
-        let parents: std::collections::HashMap<u32, u32> = [(10, 1), (20, 10), (30, 20), (40, 1), (50, 50)].into_iter().collect();
-        assert!(descends_from(&parents, 20, 10));
-        assert!(descends_from(&parents, 30, 10));
-        assert!(!descends_from(&parents, 40, 10), "another app's browser");
-        assert!(!descends_from(&parents, 10, 10), "the app itself");
-        assert!(!descends_from(&parents, 50, 10), "a loop ends");
-        assert!(!descends_from(&parents, 99, 10), "a process that is gone");
-        let app = (380, 200, 1800, 1200);
-        assert!(rects_overlap((391, 249, 1778, 1140), app));
-        assert!(!rects_overlap((3000, 249, 500, 500), app), "another monitor");
-        assert!(!rects_overlap((391, 249, 0, 0), app), "an empty window");
+    fn a_detached_page_is_the_apps_own_webview_shown_inside_its_window() {
+        assert!(is_detached_page(&page_facts(), 10, APP_RECT));
+        assert!(!is_detached_page(&PageFacts { visible: false, ..page_facts() }, 10, APP_RECT), "hidden");
+        assert!(!is_detached_page(&PageFacts { class: "Chrome_WidgetWin_0", ..page_facts() }, 10, APP_RECT), "the empty holder");
+        assert!(!is_detached_page(&PageFacts { parent: 77, ..page_facts() }, 10, APP_RECT), "another app's page");
+        assert!(!is_detached_page(&page_facts(), 0, APP_RECT), "a window with no process");
+    }
+
+    #[test]
+    fn a_browser_the_app_started_is_not_its_page() {
+        // Edge opened from a link: a captioned window with a taskbar button, another program.
+        let edge = PageFacts { style: 0x16CF_0000, ex_style: 0x0000_0100, program: "msedge", ..page_facts() };
+        assert!(!is_detached_page(&edge, 10, APP_RECT));
+        assert!(!is_detached_page(&PageFacts { program: "msedge", ..page_facts() }, 10, APP_RECT), "the program alone");
+        assert!(!is_detached_page(&PageFacts { style: 0x16CF_0000, ..page_facts() }, 10, APP_RECT), "a caption alone");
+        assert!(!is_detached_page(&PageFacts { ex_style: 0x0000_0100, ..page_facts() }, 10, APP_RECT), "a window that takes the foreground");
+        assert!(!is_detached_page(&PageFacts { ex_style: 0x0800_0000, ..page_facts() }, 10, APP_RECT), "no tool window style");
+        // A list or menu the page opened has an owner.
+        assert!(!is_detached_page(&PageFacts { owner: 0x10d7a, ..page_facts() }, 10, APP_RECT), "an owned popup");
+    }
+
+    #[test]
+    fn a_detached_page_lies_inside_the_window_that_shows_it() {
+        // The page of a second window of the same app, cascaded over this one.
+        assert!(!is_detached_page(&PageFacts { rect: (800, 600, 1778, 1140), ..page_facts() }, 10, APP_RECT), "reaches past the window");
+        assert!(!is_detached_page(&PageFacts { rect: (3000, 249, 500, 500), ..page_facts() }, 10, APP_RECT), "another monitor");
+        assert!(!is_detached_page(&PageFacts { rect: (391, 249, 0, 0), ..page_facts() }, 10, APP_RECT), "empty");
+        assert!(is_detached_page(&PageFacts { rect: (372, 196, 1816, 1208), ..page_facts() }, 10, APP_RECT), "a few pixels of frame");
         assert!(rect_holds((391, 249, 1778, 1140), 1490, 1322));
         assert!(!rect_holds((391, 249, 1778, 1140), 385, 220), "the app's own title bar");
     }

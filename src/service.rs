@@ -115,6 +115,12 @@ fn append_value(node: &Node, root: Hwnd, text: &str) -> Option<Reply> {
     }))
 }
 
+/// The window that takes messages for a control: the web page it is in when that page is a window
+/// of its own beside the app's (a WinUI app's WebView2), or the app's window.
+fn page_window(root: Hwnd, node: &Node, x: i32, y: i32) -> Hwnd {
+    win::detached_page_for(root, node.element.process_id(), x, y).unwrap_or(root)
+}
+
 /// Replace all the text of the browser field that has the page's focus with Ctrl+A and a lent
 /// clipboard's Ctrl+V, as window messages, and read it back. Chromium can drop typed characters
 /// while its window is in the back; accessibility would bring the window forward instead. None if
@@ -1949,13 +1955,15 @@ impl Service {
         let mut field = None;
         let mut target_node: Option<(uia::Node, (i32, i32))> = None;
         let mut target_chromium = win::is_chromium(tracked.hwnd);
+        let mut page = tracked.hwnd;
         if let Some(word) = target
             && let Target::Control(id) = self.resolve(word, who, tracked, view)?
         {
             let (node, rect) = self.locate(id, tracked, view)?;
             self.cursor_on(who, flags, rect);
             let (cx, cy) = act::centre(rect);
-            target_chromium = win::is_chromium_at(tracked.hwnd, cx, cy);
+            page = page_window(tracked.hwnd, &node, cx, cy);
+            target_chromium = win::is_chromium_at(page, cx, cy);
             field = act::native_window(&node, tracked.hwnd).filter(|hwnd| !flags.real && !win::draws_itself(*hwnd) && !target_chromium);
             // A control the app draws itself gets the text added to the end of its own, with no
             // clipboard and no keyboard. A browser would come forward for that, so it does not.
@@ -1972,7 +1980,7 @@ impl Service {
             // A browser takes Ctrl+V as window messages too, once a click has put its page's focus in
             // the field. The field is read back where it can be, and ValuePattern/keyboard is fallback.
             if !flags.real && target_chromium {
-                if let Some(route) = self.paste_in_page(who, tracked, view, target) {
+                if let Some(route) = self.paste_in_page(who, tracked, view, target, page) {
                     return Ok(route);
                 }
                 if let Some((ref node, _)) = target_node
@@ -2065,23 +2073,24 @@ impl Service {
     }
 
     /// Ctrl+End and Ctrl+V as window messages into a browser page, after a posted click in the
-    /// field if one is named. None if the paste could not be sent or did not show in the field.
-    fn paste_in_page(&self, who: &str, tracked: &Tracked, view: &mut View, target: Option<&String>) -> Option<String> {
-        let _wake = act::wake_page(tracked.hwnd);
+    /// field if one is named. `page` is the window that takes the messages: the app's, or the
+    /// page's own. None if the paste could not be sent or did not show in the field.
+    fn paste_in_page(&self, who: &str, tracked: &Tracked, view: &mut View, target: Option<&String>, page: Hwnd) -> Option<String> {
+        let _wake = act::wake_page(page);
         let mut node = None;
         if let Some(word) = target {
             let Ok(Target::Control(id)) = self.resolve(word, who, tracked, view) else { return None };
             let (found, rect) = self.locate(id, tracked, view).ok()?;
             let (x, y) = act::centre(rect);
-            act::post_click(tracked.hwnd, x, y, false, false).ok()?;
+            act::post_click(page, x, y, false, false).ok()?;
             thread::sleep(FIELD_SETTLE);
             node = Some(found);
         }
         let before = node.as_ref().and_then(|n| n.element.field_text());
         if node.is_some() {
-            let _ = real::chord("ctrl+end").ok().and_then(|end| act::post_key(tracked.hwnd, &end, "ctrl+end").ok());
+            let _ = real::chord("ctrl+end").ok().and_then(|end| act::post_key(page, &end, "ctrl+end").ok());
         }
-        let route = act::post_key(tracked.hwnd, &real::chord("ctrl+v").ok()?, "ctrl+v").ok()?;
+        let route = act::post_key(page, &real::chord("ctrl+v").ok()?, "ctrl+v").ok()?;
         thread::sleep(PASTE_SETTLE);
         if let (Some(before), Some(node)) = (before, &node) {
             let until = Instant::now() + TYPE_CHECK;
@@ -2338,14 +2347,15 @@ impl Service {
         // A browser raises its window when accessibility changes a field, so the field is filled
         // the way a person would, by window messages. Accessibility is only the last resort.
         let (cx, cy) = act::centre(rect);
-        if win::is_chromium_at(tracked.hwnd, cx, cy)
+        let page = page_window(tracked.hwnd, &node, cx, cy);
+        if win::is_chromium_at(page, cx, cy)
             && (node.can.value || node.can.range || node.element.field_text().is_some())
             && !node.element.value_read_only()
         {
-            if let Some(done) = self.fill_in_page(tracked, &node, rect, value) {
+            if let Some(done) = self.fill_in_page(page, &node, rect, value) {
                 return done;
             }
-            if let Some(done) = replace_in_page(tracked.hwnd, &node, value) {
+            if let Some(done) = replace_in_page(page, &node, value) {
                 return done;
             }
             if win::front_thread(tracked.hwnd) && win::foreground() != tracked.hwnd {
@@ -2357,15 +2367,15 @@ impl Service {
 
     /// Select everything in a browser field with a triple click, type over it, and read it back.
     /// None if the text did not land.
-    fn fill_in_page(&self, tracked: &Tracked, node: &Node, rect: Bounds, value: &str) -> Option<Reply> {
-        let _wake = act::wake_page(tracked.hwnd);
+    fn fill_in_page(&self, root: Hwnd, node: &Node, rect: Bounds, value: &str) -> Option<Reply> {
+        let _wake = act::wake_page(root);
         let (x, y) = act::centre(rect);
-        act::post_press(tracked.hwnd, x, y, Button::Left, 3, 0, &[]).ok()?;
+        act::post_press(root, x, y, Button::Left, 3, 0, &[]).ok()?;
         thread::sleep(FIELD_SETTLE);
-        let field = win::chromium_render_window(tracked.hwnd).unwrap_or_else(|| win::child_at(tracked.hwnd, x, y).0);
+        let field = win::chromium_render_window(root).unwrap_or_else(|| win::child_at(root, x, y).0);
         if value.is_empty() {
             let bs = real::chord("backspace").ok()?;
-            if let Err(error) = act::post_key(tracked.hwnd, &bs, "backspace") {
+            if let Err(error) = act::post_key(root, &bs, "backspace") {
                 return Some(Err(error));
             }
         } else if let Err(error) = act::post_text(field, value, &self.stop) {
@@ -2380,7 +2390,7 @@ impl Service {
         }
         // A number field tells the page only when it loses focus, so focus moves on with Tab.
         if node.can.range {
-            let _ = act::post_key(tracked.hwnd, &real::chord("tab").ok()?, "tab");
+            let _ = act::post_key(root, &real::chord("tab").ok()?, "tab");
         }
         Some(Ok("message".into()))
     }
@@ -2437,15 +2447,19 @@ impl Service {
                     self.front_if_already(tracked, view, &points, loan, send)?
                 };
             }
+            let page = match (&field, place) {
+                (Some(node), Some((x, y))) => page_window(tracked.hwnd, node, x, y),
+                _ => tracked.hwnd,
+            };
             if let Some((x, y)) = place
-                && win::is_chromium_at(tracked.hwnd, x, y)
+                && win::is_chromium_at(page, x, y)
             {
-                let _wake = act::wake_page(tracked.hwnd);
+                let _wake = act::wake_page(page);
                 // The page has to know which field has focus, and a click inside it says so.
-                act::post_click(tracked.hwnd, x, y, false, false)?;
+                act::post_click(page, x, y, false, false)?;
                 thread::sleep(FIELD_SETTLE);
                 let before = field.as_ref().and_then(|node| node.element.field_text());
-                let target_hwnd = win::chromium_render_window(tracked.hwnd).unwrap_or_else(|| win::child_at(tracked.hwnd, x, y).0);
+                let target_hwnd = win::chromium_render_window(page).unwrap_or_else(|| win::child_at(page, x, y).0);
                 let route = act::post_text(target_hwnd, text, &self.stop)?;
                 // Chromium can drop characters while its window is not active, and says nothing. A
                 // field that can be read (ValuePattern or contenteditable TextPattern) is read
@@ -2457,7 +2471,7 @@ impl Service {
                         thread::sleep(SETTLE_STEP);
                     }
                     if node.element.field_text().as_deref() != Some(wanted.as_str()) {
-                        if let Some(done) = replace_in_page(tracked.hwnd, node, &wanted) {
+                        if let Some(done) = replace_in_page(page, node, &wanted) {
                             return done;
                         }
                         if !win::front_thread(tracked.hwnd) || win::foreground() == tracked.hwnd {

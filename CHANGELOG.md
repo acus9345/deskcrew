@@ -6,8 +6,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- **Fixed (Windows):** `type`, `set`, `clear`, `key` and `click x,y` now work in the background in WinUI apps whose content is a WebView2 page that is a window of its own (not a window inside the app's), such as a chat app's message box. deskcrew did not find the page, set the text through accessibility, which the page ignored, and then asked for `--real`.
-- **Fixed (Windows):** `set` on a box that takes the accessibility call but stays empty now replies that the text did not land, instead of `ok value`.
+- **Fixed (Windows):** `type` (also with `--paste`), `set`, `clear` and `key` now work in the background in WinUI apps that show a WebView2 page which is a window of its own beside the app's, such as a chat app's message box. deskcrew did not find the page, set the text through accessibility, which the page ignored, and then asked for `--real`. Only a page of the app's own WebView2 process, placed inside the app's window, counts; clicks, hover, scroll and drag there work as before.
+- **Fixed (Windows):** `set` on an empty box that takes the accessibility call and still reads empty a second later now replies that the text did not land, instead of `ok value`.
 
 ## [0.1.40] - 2026-12-18
 

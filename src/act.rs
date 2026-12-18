@@ -951,18 +951,15 @@ pub fn set(node: &Node, root: Hwnd, value: &str) -> Result<String, String> {
         return behind(root, || node.element.set_range(number)).map(|_| "range".into());
     }
     if node.can.value && !node.element.value_read_only() {
-        let was_empty = node.element.value_text().is_empty();
+        let check = set_needs_check(node.element.value_now().as_deref(), value, node.parts.states.contains(&"password"));
         behind(root, || node.element.set_value(value))?;
-        // Some boxes accept the call and keep their text (a web page's own editor does). One that
-        // was empty and is still empty a moment later did not take it, and the reply says so. A
-        // password box does not say what it holds, so it is not asked.
-        if was_empty && !value.is_empty() && !node.parts.states.contains(&"password") {
+        if check {
             let until = std::time::Instant::now() + VALUE_SHOWS;
-            while node.element.value_text().is_empty() && std::time::Instant::now() < until {
+            while node.element.value_now().as_deref() == Some("") && std::time::Instant::now() < until {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            if node.element.value_text().is_empty() {
-                return Err("the text did not land: the box is still empty. --real brings the window forward and takes the person's focus, so ask the person first".into());
+            if node.element.value_now().as_deref() == Some("") {
+                return Err("the text did not land: the box still reads empty. --real brings the window forward and takes the person's focus, so ask the person first".into());
             }
         }
         return Ok("value".into());
@@ -971,7 +968,14 @@ pub fn set(node: &Node, root: Hwnd, value: &str) -> Result<String, String> {
 }
 
 /// How long a box gets to show the text accessibility gave it.
-const VALUE_SHOWS: std::time::Duration = std::time::Duration::from_millis(300);
+const VALUE_SHOWS: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Some boxes accept a value from accessibility and keep their own text (a web page's editor
+/// does). One that read empty before, and was given text, is read again afterwards. A box that
+/// cannot be read, or that does not say what it holds (a password), is not checked.
+fn set_needs_check(before: Option<&str>, value: &str, password: bool) -> bool {
+    before == Some("") && !value.is_empty() && !password
+}
 
 /// How long a Qt app that came forward gets to settle behind again before its box is tried once more.
 const QT_RETRY_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
@@ -1802,6 +1806,15 @@ pub fn select_item(node: &Node, item: &str, uia: &Uia, root: Hwnd, surfaces: &[H
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_set_is_read_back_only_for_an_empty_readable_box_given_text() {
+        assert!(set_needs_check(Some(""), "hello", false));
+        assert!(!set_needs_check(Some("old"), "hello", false), "a box that held text");
+        assert!(!set_needs_check(None, "hello", false), "a box that cannot be read");
+        assert!(!set_needs_check(Some(""), "", false), "clearing");
+        assert!(!set_needs_check(Some(""), "hello", true), "a password box");
+    }
 
     #[test]
     fn win_shortcuts_map_known_chords_and_reject_unmapped() {

@@ -1076,7 +1076,17 @@ impl Element {
 
     /// What is in a field right now, and nothing else: an empty field gives an empty string.
     pub fn value_text(&self) -> String {
-        unsafe { self.0.GetCurrentPropertyValue(UIA_ValueValuePropertyId) }.ok().and_then(|v| BSTR::try_from(&v).ok()).map(|s| s.to_string()).unwrap_or_default()
+        self.value_now().unwrap_or_default()
+    }
+
+    /// What is in a field right now, or None when it cannot be read.
+    pub fn value_now(&self) -> Option<String> {
+        unsafe { self.0.GetCurrentPropertyValue(UIA_ValueValuePropertyId) }.ok().and_then(|v| BSTR::try_from(&v).ok()).map(|s| s.to_string())
+    }
+
+    /// The process the control belongs to, or 0.
+    pub fn process_id(&self) -> u32 {
+        unsafe { self.0.CurrentProcessId() }.map(|pid| pid as u32).unwrap_or(0)
     }
 
     /// Editable field content from ValuePattern or TextPattern (without falling back to a
