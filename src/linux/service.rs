@@ -1292,6 +1292,9 @@ impl Service {
 
     /// A minimized window cannot take synthetic events, and saying it did would be false.
     fn no_synthetic_for_hidden(&self, xid: u32, why: &str) -> Result<(), String> {
+        if x::on_other_desktop(xid) {
+            return Err("refused: that window is on another workspace, so nothing was sent: switch to it, or move the window here, then try again".into());
+        }
         if x::is_minimized(xid) {
             return Err(format!("refused: that window is minimized and could not be shown without taking your focus ({why}); nothing was sent: restore it, or use --real"));
         }

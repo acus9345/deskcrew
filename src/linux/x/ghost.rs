@@ -196,13 +196,15 @@ fn taken(above: &[Above], point: (i32, i32)) -> bool {
     above.iter().any(|w| holds(&w.bounding, point) && holds(&w.input, point))
 }
 
-/// Every shown window above `frame` in the stack. One whose shape cannot be read counts whole.
-fn windows_above(x: &X, frame: u32) -> Vec<Above> {
+/// Every shown window above `frame` in the stack that is not `client`'s own (a dialog or menu of
+/// its: a press there is a press in the app). One whose shape cannot be read counts whole. `None`
+/// when the stack could not be read, or the frame is not in it.
+fn windows_above(x: &X, frame: u32, client: u32) -> Option<Vec<Above>> {
     let order = root_order(x);
-    let Some(at) = order.iter().position(|w| *w == frame) else { return Vec::new() };
+    let at = order.iter().position(|w| *w == frame)?;
     let mut out = Vec::new();
     for &window in &order[at + 1..] {
-        if !viewable(x, window) {
+        if !viewable(x, window) || super::counts_as(x, client, window) {
             continue;
         }
         let Some(g) = x.conn.get_geometry(window).ok().and_then(|c| c.reply().ok()) else { continue };
@@ -219,7 +221,7 @@ fn windows_above(x: &X, frame: u32) -> Vec<Above> {
         };
         out.push(Above { bounding: shape(SK::BOUNDING), input: shape(SK::INPUT) });
     }
-    out
+    Some(out)
 }
 
 fn root_order(x: &X) -> Vec<u32> {
@@ -456,9 +458,15 @@ fn elsewhere(window_desktop: Option<u32>, current: Option<u32>) -> bool {
     matches!((window_desktop, current), (Some(w), Some(c)) if w != c && w != u32::MAX)
 }
 
-/// Whether a window is on another workspace: not minimized, and not something to show here.
+/// Whether a window is on another workspace and not shown: not minimized, and not something to
+/// show here. One that is shown is not: with a workspace for each monitor (i3, xmonad, awesome)
+/// the current one is only the one with the keyboard, and a window on another monitor's is as
+/// much on the screen as any.
 pub fn on_other_desktop(window: u32) -> bool {
     let Ok(x) = x() else { return false };
+    if viewable(x, window) {
+        return false;
+    }
     let desktop = x.numbers(window, "_NET_WM_DESKTOP", AtomEnum::CARDINAL.into()).first().copied();
     let current = x.numbers(x.root, "_NET_CURRENT_DESKTOP", AtomEnum::CARDINAL.into()).first().copied();
     elsewhere(desktop, current)
@@ -529,12 +537,12 @@ impl Ghost {
         }
         // The first point is asked of the X server with the hole there. The hole is not at the
         // others yet, so they are checked against what is above the frame in the stack: a stroke
-        // that starts under a window still above it would press in that window.
+        // that starts under a window still above it would press in that window. Where the stack
+        // cannot be read, nothing is known about them, and that is not clear.
+        let later = &presses[1..];
         let clear = |x: &X| {
-            shows_at(window, first.0, first.1) && {
-                let above = windows_above(x, frame);
-                presses.iter().all(|p| !taken(&above, *p))
-            }
+            shows_at(window, first.0, first.1)
+                && (later.is_empty() || windows_above(x, frame, window).is_some_and(|above| later.iter().all(|p| !taken(&above, *p))))
         };
         if !clear(x) {
             restack(x, frame, None, false, &clear);

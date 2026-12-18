@@ -1175,9 +1175,12 @@ pub fn shows_at(window: u32, px: i32, py: i32) -> bool {
     let Some(top) = x.conn.translate_coordinates(x.root, x.root, px16, py16).ok().and_then(|c| c.reply().ok()).map(|r| r.child) else {
         return false;
     };
-    if top == x11rb::NONE {
-        return false;
-    }
+    top != x11rb::NONE && counts_as(x, window, top)
+}
+
+/// Whether `top`, a window straight under the root, is `window` as far as a press goes: its frame,
+/// a dialog of its, or a menu or dropdown its app put up.
+fn counts_as(x: &X, window: u32, top: u32) -> bool {
     // The window manager's frame around it is on top, not the window itself.
     let mut at = window;
     for _ in 0..8 {

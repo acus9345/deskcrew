@@ -766,8 +766,9 @@ fn linux_x11_desktop() {
     let (same, reply) = unmoved(&["click", &click_coord, "-w", &title]);
     r.check("covered window: click x,y goes by the ghost pen too", same && reply.contains("ghost pen"), &reply);
 
-    // Partly covered: the cover is over the right half only. The first stroke starts where the
-    // window shows and the second under the cover. Both have to reach the window: a press that
+    // Partly covered: the cover is moved to the right, off the window's left part (it keeps its
+    // size, the form's own). The first stroke starts where the window shows and the second under
+    // the cover. Both have to reach the window: a press that
     // starts under the cover must never land in the cover.
     let _ = dc(a, &["place", "460,100,320,520", "-w", &cover_title]);
     let _ = dc(a, &["focus", &cover_title]);

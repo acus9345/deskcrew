@@ -361,15 +361,24 @@ impl Tablet {
             return Ok(PenStroke::Unusable("the virtual pen does not move the agents' own pointer here".into()));
         }
         let level = |at: usize| pressure.get(at).copied().unwrap_or(crate::motion::MAX_PRESSURE / 2).clamp(1, crate::motion::MAX_PRESSURE) as i32;
+        // Every device of the pen is the agents' before it moves at all: one that turned up since
+        // would move the person's pointer.
+        if let Err(why) = x().and_then(|x| adopt(x, &self.name, self.master)) {
+            return Ok(PenStroke::Unusable(why));
+        }
         before(first.0 as i32, first.1 as i32);
         self.at(first, 0, None)?;
         self.send(&[(EV_KEY, BTN_TOOL_PEN, 1)])?;
         // Not checked again between the strokes of one drawing, which follow each other at once.
         let fresh = self.checked.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < CHECK_HOLDS);
-        if !fresh && !self.follows(first)? {
+        // Nothing is pressed yet: whatever goes wrong here, the pen is lifted away and the stroke
+        // is left to the usual pointer.
+        let follows = if fresh { Ok(true) } else { self.follows(first) };
+        if !matches!(follows, Ok(true)) {
             let _ = self.send(&[(EV_KEY, BTN_TOOL_PEN, 0)]);
             self.broken.store(true, Ordering::Relaxed);
-            return Ok(PenStroke::Unusable("the virtual pen stopped moving the agents' own pointer, so it is not used".into()));
+            let why = follows.err().unwrap_or_else(|| "the virtual pen stopped moving the agents' own pointer".into());
+            return Ok(PenStroke::Unusable(format!("{why}, so it is not used")));
         }
         thread::sleep(MOVE_SETTLE);
         self.at(first, level(0), Some(true))?;

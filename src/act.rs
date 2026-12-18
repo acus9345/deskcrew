@@ -998,13 +998,16 @@ fn set_qt_line_edit(root: Hwnd, node: &Node, value: &str) -> Option<Result<Strin
             break;
         }
         restore_if_stole(root, front, keep.input_before);
+        let stolen = win::foreground();
         // `restore_if_stole` leaves the app in front whenever any input arrived meanwhile, the
         // person's or not (on a hosted runner that left it there every time). Here the person's
-        // window goes back unless they are switching themselves: a button, Alt or Win held, or a
-        // click or switch of theirs to the app just now (ADR-008). A shell surface is never brought
-        // forward.
-        let theirs = win::person_switching() || win::recent_switch_to(now);
-        if win::foreground() != front && !theirs && !win::is_shell_switch_window(front) {
+        // window goes back unless they are switching right now: a button, Alt or Win held
+        // (ADR-008). `recent_switch_to` is not asked: one press of Alt or Win at any time since it
+        // was last asked counts there, so it would leave the app in front for a key that had
+        // nothing to do with it. A shell surface is never brought forward.
+        // The front is only taken back from the app itself, never from a window the person went
+        // to meanwhile.
+        if stolen != front && win::same_app(stolen, root) && !win::person_switching() && !win::is_shell_switch_window(front) {
             win::bring_forward(front);
         }
         let back = win::foreground() == front;
@@ -1013,6 +1016,10 @@ fn set_qt_line_edit(root: Hwnd, node: &Node, value: &str) -> Option<Result<Strin
             return Some(Err(format!("the app came forward when its box was focused, so the text may be set without being applied: press Enter in the box, or use a spinner or slider{after}")));
         }
         std::thread::sleep(QT_RETRY_SETTLE);
+        // The person went somewhere else meanwhile: the box is not focused again under them.
+        if win::foreground() != front {
+            return None;
+        }
     }
     if put.is_err() {
         return None;
