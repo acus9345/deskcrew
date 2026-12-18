@@ -545,6 +545,13 @@ mod tests {
     }
 
     #[test]
+    fn pen_pressure_goes_in_the_pressure_fields_not_the_tilt() {
+        // CGEventField numbers from CGEventTypes.h: mouse pressure 2, subtype 7, tablet point
+        // pressure 19. Tablet tilt is 20 and 21.
+        assert_eq!((kCGMouseEventPressure, kCGMouseEventSubtype, kCGTabletEventPointPressure), (2, 7, 19));
+    }
+
+    #[test]
     fn pen_pressure_is_a_share_of_full() {
         assert_eq!(pressure_unit(512), 0.5);
         assert_eq!(pressure_unit(1024), 1.0);

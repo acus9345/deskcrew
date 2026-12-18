@@ -88,6 +88,13 @@ def main():
             cr.paint()
             return False
 
+        # A press that lands here was meant for the window underneath: the tests count them.
+        def cover_press(_widget, event):
+            note(f"cover press {int(event.x)},{int(event.y)}")
+            return False
+
+        area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        area.connect("button-press-event", cover_press)
         area.connect("draw", draw_cover)
         win.add(area)
         win.connect("destroy", Gtk.main_quit)

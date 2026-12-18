@@ -60,8 +60,9 @@ pub struct Proc {
 }
 
 /// The processes a launch can open windows in: the program started (by name), what that program
-/// started, and Store apps that appeared inside a frame while it ran. A window of any other
-/// process is not the launch's, however new it is: it may be one the person opened themselves.
+/// started, and Store apps that appeared inside a frame while it ran. While a program of that name
+/// runs, a window of any other process is not the launch's, however new it is: it may be one the
+/// person opened themselves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Family {
     /// The program started, as its file name without `.exe`, when known.
@@ -90,6 +91,12 @@ pub fn family_has(family: &Family, procs: &HashMap<u32, Proc>, target: u32, stor
     }
     if !is_new {
         return false;
+    }
+    // The name asked for may be a Start Menu name and not the program's ("paint" runs mspaint,
+    // "word" winword): with no program of that name running, the launch's is not known, and any
+    // new process counts, as when no name was given.
+    if !procs.values().any(|p| &p.name == name) {
+        return true;
     }
     let mut at = target;
     for _ in 0..ANCESTOR_STEPS {
@@ -477,6 +484,22 @@ mod tests {
     }
 
     #[test]
+    fn a_start_menu_name_that_no_program_has_counts_any_new_process() {
+        // `launch paint` starts mspaint: nothing is called "paint".
+        let all = procs(&[(1, 0, "explorer"), (8, 1, "chrome"), (20, 1, "mspaint"), (21, 1, "other")]);
+        let f = family(Some("paint"), &[1, 8]);
+        assert!(family_has(&f, &all, 20, false));
+        assert!(family_has(&f, &all, 21, false), "as with no name: any new process");
+        // A window of a program that was running before is still not the launch's.
+        assert!(!family_has(&f, &all, 8, false));
+        // Once a program of that name runs, only it and what it started count.
+        let named = procs(&[(1, 0, "explorer"), (20, 1, "paint"), (21, 1, "other"), (22, 20, "helper")]);
+        assert!(family_has(&f, &named, 20, false));
+        assert!(family_has(&f, &named, 22, false));
+        assert!(!family_has(&f, &named, 21, false));
+    }
+
+    #[test]
     fn launch_family_without_a_name_is_any_new_process() {
         let all = procs(&[(8, 1, "chrome"), (9, 1, "other")]);
         let f = family(None, &[8]);
@@ -486,8 +509,9 @@ mod tests {
 
     #[test]
     fn ancestor_loops_end() {
-        let all = procs(&[(2, 3, "a"), (3, 2, "b")]);
-        assert!(!family_has(&family(Some("zzz"), &[]), &all, 2, false));
+        // A program of the name runs, so the ancestors of the new one are walked: round and round.
+        let all = procs(&[(2, 3, "a"), (3, 2, "b"), (9, 0, "zzz")]);
+        assert!(!family_has(&family(Some("zzz"), &[9]), &all, 2, false));
     }
 
     #[test]

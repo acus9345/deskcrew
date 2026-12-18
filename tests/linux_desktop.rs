@@ -766,6 +766,41 @@ fn linux_x11_desktop() {
     let (same, reply) = unmoved(&["click", &click_coord, "-w", &title]);
     r.check("covered window: click x,y goes by the ghost pen too", same && reply.contains("ghost pen"), &reply);
 
+    // Partly covered: the cover is over the right half only. The first stroke starts where the
+    // window shows and the second under the cover. Both have to reach the window: a press that
+    // starts under the cover must never land in the cover.
+    let _ = dc(a, &["place", "460,100,320,520", "-w", &cover_title]);
+    let _ = dc(a, &["focus", &cover_title]);
+    thread::sleep(Duration::from_millis(300));
+    x11.move_pointer(12, 12);
+    let part_y = pad_y0 + 24;
+    let shown = format!("{},{part_y} {},{part_y}", pad_x0 + 20, pad_x0 + 110);
+    let hidden = format!("{},{} {},{}", pad_x1.saturating_sub(150), part_y + 16, pad_x1.saturating_sub(40), part_y + 16);
+    let hidden_start_on_screen = 140 + pad_x1.saturating_sub(150);
+    let ups_before = form.count("up Left");
+    let cover_presses_before = cover.count("cover press");
+    let (same, reply) = unmoved(&["draw", &format!("{shown}; {hidden}"), "-w", &title]);
+    let both = form.wait_for_count("up Left", ups_before + 2, Duration::from_secs(3));
+    r.check(
+        "partly covered window: a stroke that starts under the cover reaches the window too",
+        hidden_start_on_screen > 470 && same && both && reply.contains("ghost pen"),
+        format!("ups {} -> {}, second stroke starts at screen x~{hidden_start_on_screen}: {reply}", ups_before, form.count("up Left")),
+    );
+    thread::sleep(Duration::from_millis(200));
+    r.check(
+        "partly covered window: nothing was pressed in the cover",
+        cover.count("cover press") == cover_presses_before,
+        format!("cover presses {} -> {}", cover_presses_before, cover.count("cover press")),
+    );
+    if let (Some(cxid), Some(fxid)) = (ghost_cover, ghost_form) {
+        r.check("partly covered window: the cover is above it again and it is whole", x11.is_above(cxid, fxid) && !x11.is_shaped(fxid), format!("cover={cxid} form={fxid}"));
+    }
+    // Back to fully covered for the checks that follow.
+    let _ = dc(a, &["place", "140,100,640,520", "-w", &cover_title]);
+    let _ = dc(a, &["focus", &cover_title]);
+    thread::sleep(Duration::from_millis(300));
+    x11.move_pointer(12, 12);
+
     // Quiet mode keeps deskcrew from raising anything, so the covered point goes by XSendEvent, which
     // nothing confirms: the reply says so.
     let (ok, _) = dc(a, &["quiet", "on"]);

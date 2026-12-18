@@ -956,6 +956,9 @@ pub fn set(node: &Node, root: Hwnd, value: &str) -> Result<String, String> {
     Err(NEEDS_REAL.into())
 }
 
+/// How long a Qt app that came forward gets to settle behind again before its box is tried once more.
+const QT_RETRY_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+
 /// A single-line Qt text box, such as a QLineEdit or the one inside a spin box.
 fn is_qt_line_edit(class: &str) -> bool {
     class.starts_with('Q') && class.ends_with("LineEdit")
@@ -979,22 +982,37 @@ fn set_qt_line_edit(root: Hwnd, node: &Node, value: &str) -> Option<Result<Strin
     let keep = KeepBehind::new(root);
     let front = keep.front;
     let window = win::key_window(root);
-    let put = attached(window, "set", true, || {
-        node.element.set_focus()?;
-        node.element.set_value(value).map(|_| ())
-    });
-    // The app came forward anyway: the person's window goes back in front before any key is sent,
-    // and the reply says so instead of claiming the text was applied.
-    let now = win::foreground();
-    if now != front && win::same_app(now, root) {
+    // A Qt window that gets focus inside its app can come forward by itself, lock or no lock, when
+    // it has not caught up with being active yet: seen on the first set after the app opened, never
+    // on the ones after. So when it does, the person's window goes back in front and the box is
+    // tried once more, before any key is sent; only if it comes forward again does the reply say so
+    // instead of claiming the text was applied.
+    let mut put = Err(String::new());
+    for attempt in 0..2 {
+        put = attached(window, "set", true, || {
+            node.element.set_focus()?;
+            node.element.set_value(value).map(|_| ())
+        });
+        let now = win::foreground();
+        if now == front || !win::same_app(now, root) {
+            break;
+        }
         restore_if_stole(root, front, keep.input_before);
-        // Pull the person's window back unless they are switching right now (a held button, Alt or
-        // Win: their own click into the app wins, ADR-008); a shell surface is never brought forward.
-        // The input-tick test is left out here: the app's own activation moves it on some machines.
-        if win::foreground() != front && !win::person_switching() && !win::is_shell_switch_window(front) {
+        // `restore_if_stole` leaves the app in front whenever any input arrived meanwhile, the
+        // person's or not (on a hosted runner that left it there every time). Here the person's
+        // window goes back unless they are switching themselves: a button, Alt or Win held, or a
+        // click or switch of theirs to the app just now (ADR-008). A shell surface is never brought
+        // forward.
+        let theirs = win::person_switching() || win::recent_switch_to(now);
+        if win::foreground() != front && !theirs && !win::is_shell_switch_window(front) {
             win::bring_forward(front);
         }
-        return Some(Err("the app came forward when its box was focused, so the text may be set without being applied: press Enter in the box, or use a spinner or slider; the person's window was put back in front".into()));
+        let back = win::foreground() == front;
+        if attempt == 1 || !back {
+            let after = if back { "; the person's window was put back in front" } else { "" };
+            return Some(Err(format!("the app came forward when its box was focused, so the text may be set without being applied: press Enter in the box, or use a spinner or slider{after}")));
+        }
+        std::thread::sleep(QT_RETRY_SETTLE);
     }
     if put.is_err() {
         return None;

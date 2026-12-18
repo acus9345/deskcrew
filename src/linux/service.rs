@@ -777,7 +777,14 @@ impl Service {
 
     fn window_of(&self, tracked: &Tracked) -> Result<WindowInfo, String> {
         match &tracked.key {
-            WindowKey::X11(id) => x::find(*id).map(WindowInfo::from_x).ok_or_else(|| "that window closed: run deskcrew windows".to_string()),
+            WindowKey::X11(id) => x::find(*id).map(WindowInfo::from_x).ok_or_else(|| {
+                // Not shown here, but not gone: it is not brought to this workspace for a step.
+                if x::on_other_desktop(*id) {
+                    "that window is on another workspace: switch to it, or move the window here, then try again".to_string()
+                } else {
+                    "that window closed: run deskcrew windows".to_string()
+                }
+            }),
             WindowKey::AtSpi(obj) => atspi::frame_info(obj).map(WindowInfo::from_atspi).ok_or_else(|| "that window closed: run deskcrew windows".to_string()),
         }
     }
@@ -1200,7 +1207,7 @@ impl Service {
         // which works on GTK/Qt/Chromium/Firefox without raising the window or moving the person's
         // cursor. Fall back to background XSendEvent when covered or in quiet mode.
         if !flags.real && !flags.mouse {
-            let pen = self.agent_pointer_work(xid, &with, &[(px, py)], |before| {
+            let pen = self.agent_pointer_work(xid, &with, &[(px, py)], &[(px, py)], |before| {
                 before(px, py);
                 x::click(By::Agent, px, py, button, count, hold)
             })?;
@@ -1228,14 +1235,18 @@ impl Service {
 
     /// Pointer work by the agents' own pointer with the person's pointer and focus left alone. Where
     /// another window covers the points, or the window is minimized, the ghost pen shows the window
-    /// at the pen point only for the moment of the work and puts everything back. `work` gets a
-    /// function to call before each move of the pointer. Agents take turns on the pointer.
-    /// `Pen::Unavailable` says why the work could not be done this way, and nothing was done.
+    /// at the pen point only for the moment of the work and puts everything back. `points` are all
+    /// the points the pointer goes to and `presses` the ones it presses at (the start of each
+    /// stroke): the ghost pen makes sure a press at each of those reaches this window, never one
+    /// above it. `work` gets a function to call before each move of the pointer. Agents take turns
+    /// on the pointer. `Pen::Unavailable` says why the work could not be done this way, and
+    /// nothing was done.
     fn agent_pointer_work<T>(
         &self,
         xid: u32,
         held: &[u32],
         points: &[(i32, i32)],
+        presses: &[(i32, i32)],
         work: impl FnOnce(&mut dyn FnMut(i32, i32)) -> Result<T, String>,
     ) -> Result<Pen<T>, String> {
         if self.quiet.load(Ordering::Relaxed) {
@@ -1244,17 +1255,22 @@ impl Service {
         if self.pointer_for(held) != By::Agent {
             return Ok(Pen::Unavailable("no pointer of their own here".into()));
         }
+        if presses.is_empty() {
+            return Ok(Pen::Unavailable("nowhere to point".into()));
+        }
+        if x::on_other_desktop(xid) {
+            return Ok(Pen::Unavailable("the window is on another workspace".into()));
+        }
         let _turn = self.real_input.lock().unwrap();
         let minimized = x::is_minimized(xid);
         if !minimized && points.iter().all(|p| x::shows_at(xid, p.0, p.1)) {
             return work(&mut |_, _| {}).map(|value| Pen::Done(value, "own pointer".into()));
         }
-        let Some(&first) = points.first() else { return Ok(Pen::Unavailable("nowhere to point".into())) };
         // The window manager may focus the window on the pen's press: give the keyboard back unless the
         // person moved the pointer or switched windows meanwhile (no time limit: strokes take a while).
         let before = x::front();
         let ptr_before = x::pointer_state();
-        match x::Ghost::begin(xid, first, minimized) {
+        match x::Ghost::begin(xid, presses, minimized) {
             Ok(mut ghost) => {
                 let label = ghost.label();
                 let outcome = work(&mut |px, py| ghost.follow(px, py));
@@ -1330,7 +1346,7 @@ impl Service {
             return Ok("portal".into());
         };
         if !flags.real && !flags.mouse {
-            let why = match self.agent_pointer_work(xid, &[], &[(px, py)], |before| {
+            let why = match self.agent_pointer_work(xid, &[], &[(px, py)], &[(px, py)], |before| {
                 before(px, py);
                 x::move_by(By::Agent, px, py)
             })? {
@@ -1883,7 +1899,7 @@ impl Service {
             return Ok("portal".into());
         };
         if !flags.real && !flags.mouse {
-            let why = match self.agent_pointer_work(xid, &[], &[(px, py)], |before| {
+            let why = match self.agent_pointer_work(xid, &[], &[(px, py)], &[(px, py)], |before| {
                 before(px, py);
                 x::wheel(By::Agent, px, py, notches, sideways)
             })? {
@@ -1933,10 +1949,10 @@ impl Service {
         // the stroke go by XSendEvent, which nothing confirms the app took.
         if !flags.real && !flags.mouse {
             let points: Vec<(i32, i32)> = strokes.iter().flatten().map(|p| (p.0 as i32, p.1 as i32)).collect();
-            let first = points.first().copied().into_iter().collect::<Vec<_>>();
-            // Where it shows already, every point is checked; under the ghost pen only the first.
-            let visible = !minimized && points.iter().all(|p| x::shows_at(xid, p.0, p.1));
-            let pen = self.agent_pointer_work(xid, modifiers, if visible { &points } else { &first }, |follow| {
+            // Each stroke presses where it starts: under the ghost pen every one of those has to
+            // reach this window, or a stroke that starts under a covering window would press in it.
+            let presses: Vec<(i32, i32)> = strokes.iter().filter_map(|s| s.first()).map(|p| (p.0 as i32, p.1 as i32)).collect();
+            let pen = self.agent_pointer_work(xid, modifiers, &points, &presses, |follow| {
                 if minimized {
                     inside(tracked)?;
                 }
@@ -1969,7 +1985,14 @@ impl Service {
                         _ => None,
                     };
                     let finished = match pressure {
-                        Some(profile) => x::pen_stroke(stroke, profile, &stop, follow, &mut moved)?,
+                        Some(profile) => match x::pen_stroke(stroke, profile, &stop, follow, &mut moved)? {
+                            x::PenStroke::Drawn(finished) => finished,
+                            // Nothing was pressed: the stroke is drawn by the usual pointer instead.
+                            x::PenStroke::Unusable(why) => {
+                                note = Some(format!("no pen pressure: {why}"));
+                                x::stroke_with(By::Agent, stroke, button, &stop, follow, &mut moved)?
+                            }
+                        },
                         None => x::stroke_with(By::Agent, stroke, button, &stop, follow, &mut moved)?,
                     };
                     if !finished {

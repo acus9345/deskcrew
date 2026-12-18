@@ -179,6 +179,49 @@ fn is_whole(rects: &[Rectangle], width: u16, height: u16) -> bool {
     matches!(rects, [r] if r.x == 0 && r.y == 0 && r.width == width && r.height == height)
 }
 
+/// Where a window above the frame is, as screen rectangles: what shows of it, and where it takes
+/// the pointer (a cursor drawn over the screen takes it nowhere).
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Above {
+    bounding: Vec<(i32, i32, i32, i32)>,
+    input: Vec<(i32, i32, i32, i32)>,
+}
+
+fn holds(rects: &[(i32, i32, i32, i32)], (px, py): (i32, i32)) -> bool {
+    rects.iter().any(|&(left, top, width, height)| px >= left && py >= top && px < left + width && py < top + height)
+}
+
+/// Whether a press at `point` would go to one of the windows above instead of the frame.
+fn taken(above: &[Above], point: (i32, i32)) -> bool {
+    above.iter().any(|w| holds(&w.bounding, point) && holds(&w.input, point))
+}
+
+/// Every shown window above `frame` in the stack. One whose shape cannot be read counts whole.
+fn windows_above(x: &X, frame: u32) -> Vec<Above> {
+    let order = root_order(x);
+    let Some(at) = order.iter().position(|w| *w == frame) else { return Vec::new() };
+    let mut out = Vec::new();
+    for &window in &order[at + 1..] {
+        if !viewable(x, window) {
+            continue;
+        }
+        let Some(g) = x.conn.get_geometry(window).ok().and_then(|c| c.reply().ok()) else { continue };
+        let border = g.border_width as i32;
+        let origin = (g.x as i32 + border, g.y as i32 + border);
+        let whole = vec![(g.x as i32, g.y as i32, g.width as i32 + 2 * border, g.height as i32 + 2 * border)];
+        let shape = |kind: SK| {
+            x.conn
+                .shape_get_rectangles(window, kind)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.rectangles.iter().map(|r| (origin.0 + r.x as i32, origin.1 + r.y as i32, r.width as i32, r.height as i32)).collect::<Vec<_>>())
+                .unwrap_or_else(|| whole.clone())
+        };
+        out.push(Above { bounding: shape(SK::BOUNDING), input: shape(SK::INPUT) });
+    }
+    out
+}
+
 fn root_order(x: &X) -> Vec<u32> {
     x.conn.query_tree(x.root).ok().and_then(|c| c.reply().ok()).map(|t| t.children).unwrap_or_default()
 }
@@ -407,9 +450,28 @@ pub fn recover() {
     forget();
 }
 
-/// Whether a window is minimized (or otherwise not shown by its window manager).
+/// Whether a window with this `_NET_WM_DESKTOP` is on a workspace other than the one shown
+/// (`u32::MAX` is a window on all of them).
+fn elsewhere(window_desktop: Option<u32>, current: Option<u32>) -> bool {
+    matches!((window_desktop, current), (Some(w), Some(c)) if w != c && w != u32::MAX)
+}
+
+/// Whether a window is on another workspace: not minimized, and not something to show here.
+pub fn on_other_desktop(window: u32) -> bool {
+    let Ok(x) = x() else { return false };
+    let desktop = x.numbers(window, "_NET_WM_DESKTOP", AtomEnum::CARDINAL.into()).first().copied();
+    let current = x.numbers(x.root, "_NET_CURRENT_DESKTOP", AtomEnum::CARDINAL.into()).first().copied();
+    elsewhere(desktop, current)
+}
+
+/// Whether a window is minimized (or otherwise not shown by its window manager) on the workspace
+/// shown. A window on another workspace is not: showing it and minimizing it "again" after would
+/// leave it minimized there.
 pub fn is_minimized(window: u32) -> bool {
     let Ok(x) = x() else { return false };
+    if on_other_desktop(window) {
+        return false;
+    }
     if x.numbers(window, "_NET_WM_STATE", AtomEnum::ATOM.into()).contains(&x.atom("_NET_WM_STATE_HIDDEN")) {
         return true;
     }
@@ -429,10 +491,13 @@ pub struct Ghost {
 }
 
 impl Ghost {
-    /// Show `window` to the pen at `first` only: covered (raised, with a pinhole) or minimized
-    /// (shown behind the person's window without focus, with a pinhole). Errs, with everything put
-    /// back, when the window manager would not do it.
-    pub fn begin(window: u32, first: (i32, i32), minimized: bool) -> Result<Ghost, String> {
+    /// Show `window` to the pen at the pen point only: covered (raised, with a pinhole) or minimized
+    /// (shown behind the person's window without focus, with a pinhole). `presses` are the points
+    /// the pen will press at (the start of each stroke), the first of them first: the window has to
+    /// be the one that takes a press at every one of them, or another window would get it. Errs,
+    /// with everything put back, when the window manager would not do it.
+    pub fn begin(window: u32, presses: &[(i32, i32)], minimized: bool) -> Result<Ghost, String> {
+        let Some(&first) = presses.first() else { return Err("nowhere to point".into()) };
         let x = x()?;
         if x.conn.extension_information(x11rb::protocol::shape::X11_EXTENSION_NAME).ok().flatten().is_none() {
             return Err("this X server has no Shape extension".into());
@@ -462,11 +527,20 @@ impl Ghost {
         if minimized {
             ghost.show_minimized(x)?;
         }
-        if !shows_at(window, first.0, first.1) {
-            restack(x, frame, None, false, &|_| shows_at(window, first.0, first.1));
+        // The first point is asked of the X server with the hole there. The hole is not at the
+        // others yet, so they are checked against what is above the frame in the stack: a stroke
+        // that starts under a window still above it would press in that window.
+        let clear = |x: &X| {
+            shows_at(window, first.0, first.1) && {
+                let above = windows_above(x, frame);
+                presses.iter().all(|p| !taken(&above, *p))
+            }
+        };
+        if !clear(x) {
+            restack(x, frame, None, false, &clear);
         }
-        if !shows_at(window, first.0, first.1) {
-            return Err("the window manager would not put the window under the pen".into());
+        if !clear(x) {
+            return Err("the window manager would not put the window under the pen at every point it presses".into());
         }
         Ok(ghost)
     }
@@ -539,6 +613,33 @@ impl Drop for Ghost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_is_taken_only_where_a_window_above_both_shows_and_takes_the_pointer() {
+        let cover = Above { bounding: vec![(100, 100, 200, 200)], input: vec![(100, 100, 200, 200)] };
+        // The agents' cursor: drawn there, but it takes the pointer nowhere.
+        let cursor = Above { bounding: vec![(40, 40, 20, 20)], input: Vec::new() };
+        let above = [cover, cursor];
+        assert!(taken(&above, (150, 150)));
+        assert!(taken(&above, (100, 100)));
+        assert!(!taken(&above, (300, 300)), "the far edge is outside");
+        assert!(!taken(&above, (50, 50)), "under the cursor the press goes through");
+        assert!(!taken(&above, (10, 10)));
+        assert!(!taken(&[], (150, 150)));
+        // Shaped smaller than where it would take input: only the part that exists counts.
+        let shaped = Above { bounding: vec![(0, 0, 10, 10)], input: vec![(0, 0, 500, 500)] };
+        assert!(taken(std::slice::from_ref(&shaped), (5, 5)));
+        assert!(!taken(&[shaped], (50, 50)));
+    }
+
+    #[test]
+    fn a_window_on_another_workspace_is_elsewhere_not_minimized() {
+        assert!(elsewhere(Some(1), Some(0)));
+        assert!(!elsewhere(Some(0), Some(0)));
+        assert!(!elsewhere(Some(u32::MAX), Some(0)), "on every workspace");
+        assert!(!elsewhere(None, Some(0)));
+        assert!(!elsewhere(Some(1), None));
+    }
 
     #[test]
     fn a_record_survives_the_file() {

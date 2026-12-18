@@ -24,8 +24,8 @@ pub type Bounds = (i32, i32, i32, i32);
 
 mod ghost;
 mod tablet;
-pub use ghost::{Ghost, is_minimized, recover as ghost_recover};
-pub use tablet::{available as pen_available, pen_stroke};
+pub use ghost::{Ghost, is_minimized, on_other_desktop, recover as ghost_recover};
+pub use tablet::{PenStroke, available as pen_available, pen_stroke};
 
 const KEY_GAP: Duration = Duration::from_millis(8);
 const MOVE_SETTLE: Duration = Duration::from_millis(15);

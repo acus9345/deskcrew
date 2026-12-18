@@ -110,7 +110,8 @@ pub const kCGMouseEventPressure: u32 = 2;
 pub const kCGMouseEventSubtype: u32 = 7;
 /// The subtype that makes AppKit hand the app a tablet-point event.
 pub const kCGEventMouseSubtypeTabletPoint: i64 = 1;
-pub const kCGTabletEventPointPressure: u32 = 21;
+/// Field 19. (20 and 21 are the pen's tilt: writing pressure there leans the pen instead.)
+pub const kCGTabletEventPointPressure: u32 = 19;
 pub const kCGKeyboardEventKeycode: u32 = 9;
 pub const kCGMouseEventWindowUnderMousePointer: u32 = 91;
 pub const kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent: u32 = 92;
