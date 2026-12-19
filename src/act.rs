@@ -954,22 +954,34 @@ pub fn set(node: &Node, root: Hwnd, value: &str) -> Result<String, String> {
     if node.can.value && !node.element.value_read_only() {
         let check = set_needs_check(node.element.value_now().as_deref(), value, node.parts.states.contains(&"password"));
         behind(root, || node.element.set_value(value))?;
-        if check {
-            let until = std::time::Instant::now() + VALUE_SHOWS;
-            while node.element.value_now().as_deref() == Some("") && std::time::Instant::now() < until {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            if node.element.value_now().as_deref() == Some("") {
-                return Err("the text did not land: the box still reads empty. --real brings the window forward and takes the person's focus, so ask the person first".into());
-            }
+        if check && !value_shows(|| node.element.value_now(), VALUE_SHOWS, VALUE_STEP) {
+            return Err(TEXT_DID_NOT_LAND.into());
         }
         return Ok("value".into());
     }
     Err(NEEDS_REAL.into())
 }
 
-/// How long a box gets to show the text accessibility gave it.
+/// How long a box gets to show the text accessibility gave it, and how often it is read meanwhile.
 const VALUE_SHOWS: std::time::Duration = std::time::Duration::from_millis(1000);
+const VALUE_STEP: std::time::Duration = std::time::Duration::from_millis(20);
+
+const TEXT_DID_NOT_LAND: &str = "the text did not land: the box still reads empty. --real brings the window forward and takes the person's focus, so ask the person first";
+
+/// True once a box that read empty shows something or can no longer be read, false if it still
+/// reads empty after `wait`.
+fn value_shows(mut read: impl FnMut() -> Option<String>, wait: std::time::Duration, step: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        if read().as_deref() != Some("") {
+            return true;
+        }
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(step);
+    }
+}
 
 /// Some boxes accept a value from accessibility and keep their own text (a web page's editor
 /// does). One that read empty before, and was given text, is read again afterwards. A box that
@@ -1815,6 +1827,42 @@ mod tests {
         assert!(!set_needs_check(None, "hello", false), "a box that cannot be read");
         assert!(!set_needs_check(Some(""), "", false), "clearing");
         assert!(!set_needs_check(Some(""), "hello", true), "a password box");
+    }
+
+    #[test]
+    fn a_set_box_that_stays_empty_is_reported_and_one_that_fills_is_not() {
+        use std::time::{Duration, Instant};
+        let reads = |answers: Vec<Option<&'static str>>| {
+            let mut answers = answers.into_iter();
+            let count = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = count.clone();
+            let read = move || {
+                seen.set(seen.get() + 1);
+                answers.next().unwrap_or(Some("")).map(str::to_string)
+            };
+            (read, count)
+        };
+        let (wait, step) = (Duration::from_millis(60), Duration::from_millis(5));
+
+        let (read, count) = reads(vec![Some("hello")]);
+        assert!(value_shows(read, wait, step), "shows the text at once");
+        assert_eq!(count.get(), 1);
+
+        let (read, count) = reads(vec![Some(""), Some(""), Some("hello")]);
+        assert!(value_shows(read, wait, step), "shows it a moment later");
+        assert_eq!(count.get(), 3);
+
+        let (read, _) = reads(vec![Some(""), None]);
+        assert!(value_shows(read, wait, step), "can no longer be read: not checked");
+
+        let (read, count) = reads(vec![]);
+        let started = Instant::now();
+        assert!(!value_shows(read, wait, step), "still reads empty");
+        assert!(started.elapsed() >= wait, "the box was given the whole wait");
+        assert!(count.get() > 1, "and read more than once");
+
+        assert!(VALUE_SHOWS >= Duration::from_millis(500), "a web page gets time to show what it was given");
+        assert!(TEXT_DID_NOT_LAND.contains("did not land") && TEXT_DID_NOT_LAND.contains("--real"));
     }
 
     #[test]
