@@ -6,7 +6,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- **Fixed:** `quit` with no service running started one only to stop it; it now starts nothing and replies `no deskcrew service was running`.
+## [0.1.42] - 2026-12-19
+
+- **Fixed:** `quit` with no service running started one only to stop it; it now starts nothing and replies `no deskcrew service was running`. On Linux it no longer needs a display for that.
 - **Fixed:** `quit` returned before the service had ended, so on Windows its `deskcrew.exe` could not be deleted or replaced straight after (an uninstaller left it behind). It now returns once the service process has ended, or replies with an error if it is still running 5 seconds later.
 
 ## [0.1.41] - 2026-12-19
