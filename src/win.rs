@@ -1548,18 +1548,12 @@ pub fn keyboard_target(hwnd: Hwnd) -> Hwnd {
     if host_of(hwnd).is_some() {
         return hwnd;
     }
+    if let Some(page) = page_for_keys(hwnd) {
+        return page;
+    }
     unsafe {
-        let thread = GetWindowThreadProcessId(raw(hwnd), null_mut());
-        let mut info: GUITHREADINFO = zeroed();
-        info.cbSize = size_of::<GUITHREADINFO>() as u32;
-        if GetGUIThreadInfo(thread, &mut info) != 0 && !info.hwndFocus.is_null() {
-            let focus = info.hwndFocus as Hwnd;
-            // Focus on the empty holder of a detached page means the page has it.
-            if class(focus) == "Chrome_WidgetWin_0"
-                && let Some(page) = sole_detached_page(hwnd)
-            {
-                return page;
-            }
+        let focus = thread_focus(hwnd);
+        if focus != 0 {
             return focus;
         }
         // Chromium/Electron/WebView2 routes keys through its Aura HWNDMessageHandler
@@ -1601,7 +1595,8 @@ static FIELDS: std::sync::Mutex<std::collections::BTreeMap<Hwnd, Hwnd>> = std::s
 
 /// Note that an agent clicked or typed in this control, so later keys go to it.
 pub fn remember_field(control: Hwnd) {
-    let root = unsafe { GetAncestor(raw(control), GA_ROOT) } as Hwnd;
+    // A detached page is noted for the window that shows it.
+    let root = root_of(control);
     if root != 0 && root != control {
         FIELDS.lock().unwrap().insert(root, control);
     }
@@ -1716,7 +1711,7 @@ pub fn detached_pages(root: Hwnd) -> Vec<Hwnd> {
     if root == 0 {
         return Vec::new();
     }
-    let kept = |found: &Vec<Hwnd>| if found.is_empty() { NO_PAGES_KEPT } else { PAGES_KEPT };
+    let kept = |found: &Vec<(Hwnd, u32)>| if found.is_empty() { NO_PAGES_KEPT } else { PAGES_KEPT };
     let known = PAGES.lock().unwrap_or_else(|e| e.into_inner()).get(&root).filter(|(at, found)| at.elapsed() < kept(found)).map(|(_, pages)| pages.clone());
     let pages = known.unwrap_or_else(|| {
         let found = find_detached_pages(root);
@@ -1725,7 +1720,7 @@ pub fn detached_pages(root: Hwnd) -> Vec<Hwnd> {
         all.insert(root, (std::time::Instant::now(), found.clone()));
         found
     });
-    pages.into_iter().filter(|page| visible(*page)).collect()
+    pages.into_iter().map(|(page, _)| page).filter(|page| visible(*page)).collect()
 }
 
 /// Only a window that is not a browser itself, with the empty holder and no page window inside
@@ -1735,40 +1730,70 @@ fn may_have_detached_page(root_class: &str, inside: &[String]) -> bool {
     !is_chromium_class(root_class) && inside.iter().any(|name| name == "Chrome_WidgetWin_0") && !inside.iter().any(|name| name == "Chrome_WidgetWin_1")
 }
 
-/// Where a window's keyboard focus is, as the class of the focused window; None if it has none.
-fn focus_class(root: Hwnd) -> Option<String> {
+/// The window that has the keyboard focus in `root`'s thread, or 0 if none has.
+fn thread_focus(root: Hwnd) -> Hwnd {
     unsafe {
         let thread = GetWindowThreadProcessId(raw(root), null_mut());
         let mut info: GUITHREADINFO = zeroed();
         info.cbSize = size_of::<GUITHREADINFO>() as u32;
-        (GetGUIThreadInfo(thread, &mut info) != 0 && !info.hwndFocus.is_null()).then(|| class(info.hwndFocus as Hwnd))
+        if GetGUIThreadInfo(thread, &mut info) != 0 { info.hwndFocus as Hwnd } else { 0 }
     }
 }
 
-/// The app's focus is in its page when it is on the page's empty holder, or nowhere. On one of the
-/// app's own controls, keys and typing belong to that control and not to the page.
-fn page_has_focus(focus_class: Option<&str>) -> bool {
-    matches!(focus_class, None | Some("Chrome_WidgetWin_0"))
+/// The detached page that keys for a window go to. `focus` is the class of the window that has
+/// the focus in the app, and whether it lies inside this window; `last_field` is what deskcrew last
+/// clicked or typed in there; `page` finds the window's only page. Focus on the page's empty holder
+/// inside this window means the page has it. With no focus at all, the page takes keys only if
+/// deskcrew last used it. Focus on one of the app's own controls, or in another of its windows,
+/// keeps keys out of the page, so a plain `key enter` cannot send what is in it.
+fn keys_to(focus: Option<(&str, bool)>, last_field: Option<Hwnd>, page: impl FnOnce() -> Option<Hwnd>) -> Option<Hwnd> {
+    match focus {
+        Some(("Chrome_WidgetWin_0", true)) => page(),
+        None if last_field.is_some() => page().filter(|page| last_field == Some(*page)),
+        _ => None,
+    }
 }
 
-fn find_detached_pages(root: Hwnd) -> Vec<Hwnd> {
-    if is_chromium_class(&class(root)) {
-        return Vec::new();
+/// The detached page that keys for `root` go to, if any (see [`keys_to`]).
+fn page_for_keys(root: Hwnd) -> Option<Hwnd> {
+    let focus = thread_focus(root);
+    let name = (focus != 0).then(|| class(focus));
+    let inside = focus != 0 && unsafe { GetAncestor(raw(focus), GA_ROOT) } as Hwnd == root;
+    let last_field = FIELDS.lock().unwrap_or_else(|e| e.into_inner()).get(&root).copied();
+    keys_to(name.as_deref().map(|name| (name, inside)), last_field, || sole_detached_page(root))
+}
+
+/// Of the windows of one app that could show a page, the one a page at `page` is shown in: the
+/// smallest that holds it, so a second window placed over the main one keeps its own page. None
+/// when no window holds it, or two of the same size do.
+fn shown_in(page: Bounds, hosts: &[(Hwnd, Bounds)]) -> Option<Hwnd> {
+    let area = |(_, _, width, height): Bounds| width as i64 * height as i64;
+    let mut holding: Vec<&(Hwnd, Bounds)> = hosts.iter().filter(|(_, host)| rect_within(page, *host, PAGE_SLACK)).collect();
+    holding.sort_by_key(|(_, host)| area(*host));
+    match holding.as_slice() {
+        [] => None,
+        [only] => Some(only.0),
+        [first, second, ..] => (area(first.1) < area(second.1)).then_some(first.0),
     }
-    let inside: Vec<String> = children(root).into_iter().map(class).collect();
-    if !may_have_detached_page(&class(root), &inside) {
+}
+
+/// The detached pages of `root`, each with its process.
+fn find_detached_pages(root: Hwnd) -> Vec<(Hwnd, u32)> {
+    let holds_page = |window: Hwnd| may_have_detached_page(&class(window), &children(window).into_iter().map(class).collect::<Vec<_>>());
+    if !holds_page(root) {
         return Vec::new();
     }
     let processes = crate::client::processes();
     let (host_pid, host_rect) = (pid(root), rect(root));
-    top_level()
-        .into_iter()
-        .filter(|&window| {
+    let windows = top_level();
+    let pages: Vec<(Hwnd, Bounds)> = windows
+        .iter()
+        .filter_map(|&window| {
             let name = class(window);
             if name != "Chrome_WidgetWin_1" {
-                return false;
+                return None;
             }
-            let Some((parent, program)) = processes.get(&pid(window)) else { return false };
+            let (parent, program) = processes.get(&pid(window))?;
             let facts = PageFacts {
                 class: &name,
                 visible: visible(window),
@@ -1779,22 +1804,32 @@ fn find_detached_pages(root: Hwnd) -> Vec<Hwnd> {
                 program,
                 parent: *parent,
             };
-            is_detached_page(&facts, host_pid, host_rect)
+            is_detached_page(&facts, host_pid, host_rect).then_some((window, facts.rect))
         })
-        .collect()
+        .collect();
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    // The app's other windows that could show a page too: each page belongs to one of them.
+    let hosts: Vec<(Hwnd, Bounds)> = std::iter::once(root)
+        .chain(windows.into_iter().filter(|&window| window != root && pid(window) == host_pid && visible(window) && holds_page(window)))
+        .map(|window| (window, rect(window)))
+        .collect();
+    pages.into_iter().filter(|(_, place)| shown_in(*place, &hosts) == Some(root)).map(|(page, _)| (page, pid(page))).collect()
 }
 
-type Pages = std::collections::BTreeMap<Hwnd, (std::time::Instant, Vec<Hwnd>)>;
+type Pages = std::collections::BTreeMap<Hwnd, (std::time::Instant, Vec<(Hwnd, u32)>)>;
 
-/// The window that `page` was found as a detached page of.
-fn host_in(pages: &Pages, page: Hwnd) -> Option<Hwnd> {
-    pages.iter().find(|(_, (_, found))| found.contains(&page)).map(|(host, _)| *host)
+/// The window that `page` was found as a detached page of, and the process the page had then.
+fn host_in(pages: &Pages, page: Hwnd) -> Option<(Hwnd, u32)> {
+    pages.iter().find_map(|(host, (_, found))| found.iter().find(|(each, _)| *each == page).map(|(_, owner)| (*host, *owner)))
 }
 
-/// The window whose detached page this is, if it was found as one and both are still there.
+/// The window whose detached page this is, if it was found as one and both are still there: a
+/// handle Windows has since given to another window has another process.
 fn host_of(page: Hwnd) -> Option<Hwnd> {
-    let host = host_in(&PAGES.lock().unwrap_or_else(|e| e.into_inner()), page)?;
-    (exists(host) && class(page) == "Chrome_WidgetWin_1").then_some(host)
+    let (host, owner) = host_in(&PAGES.lock().unwrap_or_else(|e| e.into_inner()), page)?;
+    (exists(host) && pid(page) == owner && class(page) == "Chrome_WidgetWin_1").then_some(host)
 }
 
 /// Of a window's detached pages, each with its process and place, the one a control of process
@@ -1880,10 +1915,9 @@ pub fn chromium_render_window(root: Hwnd) -> Option<Hwnd> {
         }
     }
     // The empty holder of a page that is a window of its own takes nothing: the page does, while
-    // the app's focus is on the holder and not on one of the app's own controls.
+    // the app's focus is on the holder and not on one of the app's own controls (see [`keys_to`]).
     if widget0.is_some()
-        && page_has_focus(focus_class(root).as_deref())
-        && let Some(page) = sole_detached_page(root)
+        && let Some(page) = page_for_keys(root)
     {
         return Some(page);
     }
@@ -4952,6 +4986,7 @@ mod tests {
         assert!(!is_detached_page(&PageFacts { class: "Chrome_WidgetWin_0", ..page_facts() }, 10, APP_RECT), "the empty holder");
         assert!(!is_detached_page(&PageFacts { parent: 77, ..page_facts() }, 10, APP_RECT), "another app's page");
         assert!(!is_detached_page(&page_facts(), 0, APP_RECT), "a window with no process");
+        assert!(!is_detached_page(&PageFacts { parent: 0, ..page_facts() }, 0, APP_RECT), "a page whose parent is unknown, for a window with no process");
     }
 
     #[test]
@@ -4963,6 +4998,7 @@ mod tests {
         assert!(!is_detached_page(&PageFacts { style: 0x16CF_0000, ..page_facts() }, 10, APP_RECT), "a caption alone");
         assert!(!is_detached_page(&PageFacts { ex_style: 0x0000_0100, ..page_facts() }, 10, APP_RECT), "a window that takes the foreground");
         assert!(!is_detached_page(&PageFacts { ex_style: 0x0800_0000, ..page_facts() }, 10, APP_RECT), "no tool window style");
+        assert!(!is_detached_page(&PageFacts { ex_style: 0x0028_0080, ..page_facts() }, 10, APP_RECT), "a tool window that can take the foreground");
         // A list or menu the page opened has an owner.
         assert!(!is_detached_page(&PageFacts { owner: 0x10d7a, ..page_facts() }, 10, APP_RECT), "an owned popup");
     }
@@ -5009,18 +5045,45 @@ mod tests {
         assert_eq!(sole(&[0xA]), Some(0xA));
         assert_eq!(sole(&[0xA, 0xB]), None);
         assert_eq!(sole(&[]), None);
-        assert!(page_has_focus(Some("Chrome_WidgetWin_0")), "the empty holder");
-        assert!(page_has_focus(None), "no focus at all");
-        assert!(!page_has_focus(Some("InputSiteWindowClass")), "one of the app's own controls");
-        assert!(!page_has_focus(Some("Edit")));
+        let page = || Some(0xA);
+        let holder = Some(("Chrome_WidgetWin_0", true));
+        assert_eq!(keys_to(holder, None, page), Some(0xA), "the empty holder inside the window");
+        assert_eq!(keys_to(holder, Some(0x5), page), Some(0xA), "whatever deskcrew used last");
+        assert_eq!(keys_to(holder, None, || None), None, "no page, or two");
+        assert_eq!(keys_to(Some(("Chrome_WidgetWin_0", false)), Some(0xA), page), None, "the holder of another of the app's windows");
+        assert_eq!(keys_to(Some(("InputSiteWindowClass", true)), Some(0xA), page), None, "one of the app's own controls");
+        assert_eq!(keys_to(Some(("Edit", true)), None, page), None);
+        assert_eq!(keys_to(None, None, page), None, "no focus, and deskcrew has not used the page");
+        assert_eq!(keys_to(None, Some(0x5), page), None, "no focus, and deskcrew last used something else");
+        assert_eq!(keys_to(None, Some(0xA), page), Some(0xA), "no focus, and deskcrew last clicked or typed in the page");
+        assert_eq!(keys_to(None, Some(0xA), || None), None);
+        let looked = std::cell::Cell::new(false);
+        let _ = keys_to(Some(("Edit", true)), Some(0xA), || {
+            looked.set(true);
+            None
+        });
+        assert!(!looked.get(), "the pages are not looked for when the focus rules them out");
+    }
+
+    #[test]
+    fn a_page_belongs_to_the_smallest_of_the_apps_windows_that_holds_it() {
+        let main = (0x1, (0, 0, 1800, 1200));
+        let popped = (0x2, (400, 300, 800, 600));
+        let hosts = [main, popped];
+        assert_eq!(shown_in((10, 40, 1780, 1150), &hosts), Some(0x1), "the main window's page");
+        assert_eq!(shown_in((410, 340, 780, 550), &hosts), Some(0x2), "the page of a window placed over the main one");
+        assert_eq!(shown_in((410, 340, 780, 550), &[main]), Some(0x1), "one window");
+        assert_eq!(shown_in((410, 340, 780, 550), &[main, (0x3, (0, 0, 1800, 1200))]), None, "two windows of the same size");
+        assert_eq!(shown_in((3000, 0, 500, 500), &hosts), None, "outside every window");
+        assert_eq!(shown_in((10, 40, 1780, 1150), &[]), None);
     }
 
     #[test]
     fn a_detached_page_counts_as_part_of_the_window_that_shows_it() {
         let now = std::time::Instant::now();
-        let pages: Pages = [(0x60c1a, (now, vec![0x10d7a])), (0x70000, (now, vec![])), (0x80000, (now, vec![0x1, 0x2]))].into_iter().collect();
-        assert_eq!(host_in(&pages, 0x10d7a), Some(0x60c1a));
-        assert_eq!(host_in(&pages, 0x2), Some(0x80000));
+        let pages: Pages = [(0x60c1a, (now, vec![(0x10d7a, 41020)])), (0x70000, (now, vec![])), (0x80000, (now, vec![(0x1, 7), (0x2, 8)]))].into_iter().collect();
+        assert_eq!(host_in(&pages, 0x10d7a), Some((0x60c1a, 41020)));
+        assert_eq!(host_in(&pages, 0x2), Some((0x80000, 8)));
         assert_eq!(host_in(&pages, 0x60c1a), None, "the window itself");
         assert_eq!(host_in(&pages, 0x99), None, "any other window");
     }
