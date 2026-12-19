@@ -234,25 +234,50 @@ impl Pipe {
     }
 
     /// True once the other end has closed the socket, reading past anything still sent; false if
-    /// it is still open after `wait`.
+    /// it is still open after `wait`. It waits with `poll`: macOS refuses a read timeout on a
+    /// socket whose other end has already closed.
     pub fn closed_within(&self, wait: Duration) -> bool {
+        use std::os::fd::AsRawFd;
         let until = std::time::Instant::now() + wait;
         let mut stream = &self.0;
         let mut scrap = [0u8; 256];
         loop {
             let left = until.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            let mut watched = PollFd { fd: self.0.as_raw_fd(), events: POLLIN, revents: 0 };
+            let ready = unsafe { poll(&mut watched, 1, i32::try_from(left.as_millis()).unwrap_or(i32::MAX)) };
+            if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if ready <= 0 {
                 return false;
             }
+            // Something to read, the end, or an error: the read returns at once.
             match stream.read(&mut scrap) {
                 Ok(0) => return true,
                 Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return true,
-                Err(_) => return false,
+                Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
+                Err(_) => return true,
             }
         }
     }
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const POLLIN: i16 = 0x1;
+
+#[cfg(target_os = "linux")]
+type PollCount = std::ffi::c_ulong;
+#[cfg(not(target_os = "linux"))]
+type PollCount = std::ffi::c_uint;
+
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, count: PollCount, timeout_ms: i32) -> i32;
 }
 
 pub fn remove() {
@@ -300,6 +325,15 @@ mod tests {
         assert_eq!(client.receive().unwrap(), b"bye");
         assert!(client.closed_within(Duration::from_secs(5)), "closed a moment later");
         held.join().unwrap();
+
+        // A held socket stays open after its owner is done with it.
+        let (a, b) = UnixStream::pair().unwrap();
+        let (client, server) = (Pipe(a), Pipe(b));
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&server.0);
+        server.hold_until_exit();
+        assert!(!client.closed_within(Duration::from_millis(50)), "held open");
+        drop(unsafe { <UnixStream as std::os::fd::FromRawFd>::from_raw_fd(fd) });
+        assert!(client.closed_within(Duration::from_secs(5)));
     }
 
     #[test]

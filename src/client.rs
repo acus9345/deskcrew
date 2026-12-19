@@ -245,10 +245,11 @@ fn exchange(words: &[String]) -> Result<Vec<u8>, String> {
     };
     #[cfg(windows)]
     let service = pipe.server();
-    let reply = talk(&pipe)?;
-    if reply.first() != Some(&0) {
-        return Ok(reply);
+    let answer = talk(&pipe);
+    if answer.as_ref().is_ok_and(|reply| reply.first() != Some(&0)) {
+        return answer;
     }
+    // A service that ended before it answered (another quit got there first) has still gone.
     #[cfg(windows)]
     let ended = {
         drop(pipe);
@@ -256,8 +257,16 @@ fn exchange(words: &[String]) -> Result<Vec<u8>, String> {
     };
     #[cfg(not(windows))]
     let ended = pipe.closed_within(QUIT_WAIT);
-    if ended { Ok(reply) } else { Err(format!("the deskcrew service was asked to quit but is still running after {} s", QUIT_WAIT.as_secs())) }
+    match answer {
+        Ok(reply) if ended => Ok(reply),
+        Err(_) if ended => Ok([&[0u8][..], QUIT_REPLY.as_bytes()].concat()),
+        Err(error) => Err(error),
+        Ok(_) => Err(format!("the deskcrew service was asked to quit but is still running after {} s", QUIT_WAIT.as_secs())),
+    }
 }
+
+/// What the service says when it quits.
+const QUIT_REPLY: &str = if cfg!(windows) { "ok" } else { "bye" };
 
 fn encode_words(words: &[String]) -> Result<String, String> {
     if words.iter().any(|w| w.contains('\0')) {

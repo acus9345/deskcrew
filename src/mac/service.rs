@@ -2462,7 +2462,7 @@ impl Service {
         let mut bytes = vec![code];
         bytes.extend_from_slice(body.as_bytes());
         let _ = pipe.send(&bytes);
-        if quitting {
+        if quitting && code == 0 {
             // `deskcrew quit` returns once this closes, when the process has ended.
             pipe.hold_until_exit();
         } else {

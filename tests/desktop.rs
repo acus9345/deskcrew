@@ -457,7 +457,10 @@ fn everything_on_a_real_desktop() {
     form.close();
     cover.close();
     form_b.close();
-    let _ = dc(a, &["quit"]);
+    let (ok, bye) = dc(a, &["quit"]);
+    r.check("quit shuts down the service", ok && bye == "ok", &bye);
+    let (ok, again) = dc(a, &["quit"]);
+    r.check("quit returns once the service has gone, and a second quit starts nothing", ok && again == "no deskcrew service was running", &again);
     r.finish();
 }
 

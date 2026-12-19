@@ -991,6 +991,8 @@ fn macos_desktop_suite() {
     form_b.close();
     let (ok, bye) = dc(a, &["quit"]);
     r.check("quit shuts down the service cleanly", ok && bye.contains("bye"), &bye);
+    let (ok, again) = dc(a, &["quit"]);
+    r.check("quit returns once the service has gone, and a second quit starts nothing", ok && again == "no deskcrew service was running", &again);
 
     r.finish();
 }

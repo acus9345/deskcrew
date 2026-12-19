@@ -1245,6 +1245,8 @@ fn linux_x11_desktop() {
     cover.close();
     let (ok, bye) = dc(a, &["quit"]);
     r.check("quit shuts down the service cleanly", ok && bye == "bye", &bye);
+    let (ok, again) = dc(a, &["quit"]);
+    r.check("quit returns once the service has gone, and a second quit starts nothing", ok && again == "no deskcrew service was running", &again);
     r.finish();
 }
 
@@ -1392,5 +1394,7 @@ fn linux_wayland_headless() {
     form.close();
     let (ok, bye) = dc(a, &["quit"]);
     r.check("Wayland service quits cleanly", ok && bye == "bye", &bye);
+    let (ok, again) = dc(a, &["quit"]);
+    r.check("quit returns once the service has gone, and a second quit starts nothing", ok && again == "no deskcrew service was running", &again);
     r.finish();
 }

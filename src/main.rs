@@ -128,8 +128,11 @@ fn main() {
                     return;
                 }
             }
+            // Stopping the service needs no display: with none, there is no service to stop.
             #[cfg(target_os = "linux")]
-            if let Some(problem) = linux::x::display_problem() {
+            if words.first().is_none_or(|verb| verb != "quit")
+                && let Some(problem) = linux::x::display_problem()
+            {
                 eprintln!("{problem}");
                 std::process::exit(1);
             }

@@ -1,6 +1,5 @@
 // One command that makes deskcrew reachable from every coding agent: the program goes somewhere on
 // PATH, and each agent found on this computer gets the skill that tells it deskcrew exists.
-use crate::pipe::Pipe;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -257,12 +256,8 @@ fn install_program(home: &Path) -> Result<String, String> {
     if current == target {
         return Ok(format!("program: already at {}", target.display()));
     }
-    // A running service holds the file open.
-    if let Ok(pipe) = Pipe::connect() {
-        let _ = pipe.send(b"setup\0quit");
-        let _ = pipe.receive();
-    }
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    // A running service holds the file open: `quit` returns once it has ended.
+    let _ = crate::client::ask("setup", &["quit".to_string()]);
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     replace_program(&current, &target).map_err(|e| format!("could not copy to {}: {e}", target.display()))?;
     if on_path {
