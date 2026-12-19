@@ -1843,17 +1843,19 @@ mod tests {
             (read, count)
         };
         let (wait, step) = (Duration::from_millis(60), Duration::from_millis(5));
+        // A box that shows the text ends the wait, so a long one costs nothing on a slow machine.
+        let long = Duration::from_secs(5);
 
         let (read, count) = reads(vec![Some("hello")]);
-        assert!(value_shows(read, wait, step), "shows the text at once");
+        assert!(value_shows(read, long, step), "shows the text at once");
         assert_eq!(count.get(), 1);
 
         let (read, count) = reads(vec![Some(""), Some(""), Some("hello")]);
-        assert!(value_shows(read, wait, step), "shows it a moment later");
+        assert!(value_shows(read, long, step), "shows it a moment later");
         assert_eq!(count.get(), 3);
 
         let (read, _) = reads(vec![Some(""), None]);
-        assert!(value_shows(read, wait, step), "can no longer be read: not checked");
+        assert!(value_shows(read, long, step), "can no longer be read: not checked");
 
         let (read, count) = reads(vec![]);
         let started = Instant::now();
