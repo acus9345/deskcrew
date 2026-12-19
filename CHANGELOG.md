@@ -6,6 +6,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.41] - 2026-12-19
+
 - **Fixed (Windows):** `type` (also with `--paste`), `set`, `clear` and `key` now work in the background in WinUI apps that show a WebView2 page which is a window of its own beside the app's, such as a chat app's message box. deskcrew did not find the page, set the text through accessibility, which the page ignored, and then asked for `--real`. Only a page of the app's own WebView2 process, placed inside the app's window, counts, and plain `type "text"` and `key` reach it only while the app's focus is in the page, or the app has no focus and deskcrew last clicked or typed there; clicks, scroll and drag there work as before.
 - **Fixed (Windows):** `set` on an empty box that takes the accessibility call and still reads empty a second later now replies that the text did not land, instead of `ok value`.
 
