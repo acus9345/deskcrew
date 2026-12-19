@@ -246,6 +246,16 @@ impl Pipe {
         (unsafe { GetNamedPipeClientProcessId(self.0, &mut pid) } != 0 && pid != 0).then_some(pid)
     }
 
+    /// The service process at the other end, held so its end can be waited for. Taken while the
+    /// pipe is still open, so the process id cannot have gone to another process.
+    pub fn server(&self) -> Option<Process> {
+        let mut pid = 0;
+        if unsafe { GetNamedPipeServerProcessId(self.0, &mut pid) } == 0 || pid == 0 {
+            return None;
+        }
+        Process::open(pid)
+    }
+
     /// Let the reply drain before the pipe closes.
     pub fn finish(&self) {
         unsafe {
@@ -256,6 +266,31 @@ impl Pipe {
 }
 
 impl Drop for Pipe {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// A process whose end can be waited for.
+pub struct Process(HANDLE);
+
+impl Process {
+    fn open(pid: u32) -> Option<Process> {
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        (!handle.is_null()).then_some(Process(handle))
+    }
+
+    /// True once the process has ended, which also lets go of its program file; false if it is
+    /// still running after `wait`.
+    pub fn ended_within(&self, wait: std::time::Duration) -> bool {
+        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+        let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX - 1);
+        unsafe { WaitForSingleObject(self.0, ms) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for Process {
     fn drop(&mut self) {
         unsafe { CloseHandle(self.0) };
     }
@@ -322,6 +357,26 @@ mod tests {
         let bad = Pipe(std::ptr::null_mut());
         assert!(bad.accept().is_err());
         assert_eq!(bad.client_pid(), None);
+        assert!(bad.server().is_none());
+    }
+
+    #[test]
+    fn a_held_process_is_waited_for_until_it_ends() {
+        let pipe_name = test_pipe_name("server-pid");
+        let server = Pipe::listen_at(&pipe_name, true).unwrap();
+        let client = unsafe { CreateFileW(pipe_name.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+        assert_ne!(client, INVALID_HANDLE_VALUE);
+        let client = Pipe(client);
+        server.accept().unwrap();
+        // The test itself serves the pipe, and keeps running.
+        let us = client.server().expect("the serving process");
+        assert!(!us.ended_within(Duration::from_millis(50)));
+
+        let mut child = std::process::Command::new("cmd").args(["/c", "ping -n 2 127.0.0.1 >nul"]).spawn().unwrap();
+        let held = Process::open(child.id()).unwrap();
+        assert!(!held.ended_within(Duration::from_millis(50)), "still running");
+        assert!(held.ended_within(Duration::from_secs(10)), "ended");
+        let _ = child.wait();
     }
 
     #[test]

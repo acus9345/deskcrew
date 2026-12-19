@@ -2453,6 +2453,7 @@ impl Service {
         let text = String::from_utf8_lossy(&message).into_owned();
         let mut words: Vec<String> = text.split('\0').map(str::to_string).collect();
         let who = if words.is_empty() { "your agent".to_string() } else { words.remove(0) };
+        let quitting = words.first().is_some_and(|word| word == "quit");
         let reply = self.handle(&who, &words);
         let (code, body) = match reply {
             Ok(body) => (0u8, body),
@@ -2461,7 +2462,12 @@ impl Service {
         let mut bytes = vec![code];
         bytes.extend_from_slice(body.as_bytes());
         let _ = pipe.send(&bytes);
-        pipe.finish();
+        if quitting {
+            // `deskcrew quit` returns once this closes, when the process has ended.
+            pipe.hold_until_exit();
+        } else {
+            pipe.finish();
+        }
     }
 }
 

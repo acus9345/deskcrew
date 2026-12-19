@@ -217,6 +217,48 @@ fn connect() -> Result<Pipe, String> {
     }
 }
 
+/// How long `quit` waits for the service to end.
+const QUIT_WAIT: Duration = Duration::from_secs(5);
+const NOT_RUNNING: &str = "no deskcrew service was running";
+
+/// The connection failed because no service is listening, rather than for another reason.
+fn none_listening(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)
+}
+
+/// One request and its reply, as the code byte and the text. `quit` starts no service just to
+/// stop it, and returns only once the service has ended, so its program file can be replaced or
+/// deleted straight after.
+fn exchange(words: &[String]) -> Result<Vec<u8>, String> {
+    let message = encode_words(words)?;
+    let talk = |pipe: &Pipe| {
+        pipe.send(message.as_bytes()).map_err(|e| e.to_string())?;
+        pipe.receive().map_err(|e| format!("the deskcrew service stopped answering: {e}"))
+    };
+    if words.get(1).is_none_or(|verb| verb != "quit") {
+        return connect().and_then(|pipe| talk(&pipe));
+    }
+    let pipe = match Pipe::connect() {
+        Ok(pipe) => pipe,
+        Err(error) if none_listening(&error) => return Ok([&[0u8][..], NOT_RUNNING.as_bytes()].concat()),
+        Err(error) => return Err(error.to_string()),
+    };
+    #[cfg(windows)]
+    let service = pipe.server();
+    let reply = talk(&pipe)?;
+    if reply.first() != Some(&0) {
+        return Ok(reply);
+    }
+    #[cfg(windows)]
+    let ended = {
+        drop(pipe);
+        service.is_none_or(|service| service.ended_within(QUIT_WAIT))
+    };
+    #[cfg(not(windows))]
+    let ended = pipe.closed_within(QUIT_WAIT);
+    if ended { Ok(reply) } else { Err(format!("the deskcrew service was asked to quit but is still running after {} s", QUIT_WAIT.as_secs())) }
+}
+
 fn encode_words(words: &[String]) -> Result<String, String> {
     if words.iter().any(|w| w.contains('\0')) {
         return Err("arguments cannot contain NUL bytes".into());
@@ -228,11 +270,7 @@ fn encode_words(words: &[String]) -> Result<String, String> {
 pub fn ask(who: &str, args: &[String]) -> Result<(bool, String), String> {
     let mut words = vec![who.to_string()];
     words.extend(args.iter().cloned());
-    let message = encode_words(&words)?;
-    let reply = connect().and_then(|pipe| {
-        pipe.send(message.as_bytes()).map_err(|e| e.to_string())?;
-        pipe.receive().map_err(|e| format!("the deskcrew service stopped answering: {e}"))
-    })?;
+    let reply = exchange(&words)?;
     let (code, text) = reply.split_first().ok_or("the deskcrew service sent nothing back")?;
     Ok((*code == 0, String::from_utf8_lossy(text).into_owned()))
 }
@@ -250,12 +288,7 @@ pub fn run(mut args: Vec<String>) -> i32 {
     let started = Instant::now();
     let mut words = vec![who];
     words.extend(args);
-    let answer = encode_words(&words).and_then(|message| {
-        connect().and_then(|pipe| {
-            pipe.send(message.as_bytes()).map_err(|e| e.to_string())?;
-            pipe.receive().map_err(|e| format!("the deskcrew service stopped answering: {e}"))
-        })
-    });
+    let answer = exchange(&words);
     let log_reply = |ok: bool, text: &str| {
         crate::log::record(&words[0], &words[1..], ok, text);
         if let Some(session) = &session {
@@ -314,6 +347,16 @@ mod tests {
 
         let mut blank_flag = vec!["--agent".into(), "  ".into(), "see".into()];
         assert!(agent_from(&mut blank_flag, Some("Bob"), || "Fallback".into()).is_err());
+    }
+
+    #[test]
+    fn quit_counts_only_a_missing_service_as_nothing_to_stop() {
+        use std::io::{Error, ErrorKind};
+        assert!(none_listening(&Error::from(ErrorKind::NotFound)), "no pipe or socket by that name");
+        assert!(none_listening(&Error::from(ErrorKind::ConnectionRefused)), "a socket left by a service that died");
+        assert!(!none_listening(&Error::from(ErrorKind::PermissionDenied)), "another account's service");
+        assert!(!none_listening(&Error::from(ErrorKind::TimedOut)), "a busy service");
+        assert!(QUIT_WAIT >= Duration::from_secs(2));
     }
 
     #[test]

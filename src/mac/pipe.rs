@@ -225,6 +225,34 @@ impl Pipe {
         let _ = (&self.0).flush();
         let _ = self.0.shutdown(std::net::Shutdown::Write);
     }
+
+    /// Keep the socket open until the process ends, when the system closes it. A service that
+    /// quits ends this way, so the command that asked can tell when it has gone.
+    pub fn hold_until_exit(self) {
+        let _ = (&self.0).flush();
+        std::mem::forget(self);
+    }
+
+    /// True once the other end has closed the socket, reading past anything still sent; false if
+    /// it is still open after `wait`.
+    pub fn closed_within(&self, wait: Duration) -> bool {
+        let until = std::time::Instant::now() + wait;
+        let mut stream = &self.0;
+        let mut scrap = [0u8; 256];
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+                return false;
+            }
+            match stream.read(&mut scrap) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return true,
+                Err(_) => return false,
+            }
+        }
+    }
 }
 
 pub fn remove() {
@@ -251,6 +279,27 @@ mod tests {
         assert_eq!(frame_len(MAX_MESSAGE).unwrap(), MAX_MESSAGE as u32);
         let err = frame_len(MAX_MESSAGE + 1).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_closed_socket_is_seen_and_an_open_one_waited_for() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let (client, server) = (Pipe(a), Pipe(b));
+        assert!(!client.closed_within(Duration::from_millis(50)), "still open");
+        server.send(b"bye").unwrap();
+        drop(server);
+        assert!(client.closed_within(Duration::from_secs(5)), "closed, after what was still sent");
+
+        let (a, b) = UnixStream::pair().unwrap();
+        let (client, server) = (Pipe(a), Pipe(b));
+        server.send(b"bye").unwrap();
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(server);
+        });
+        assert_eq!(client.receive().unwrap(), b"bye");
+        assert!(client.closed_within(Duration::from_secs(5)), "closed a moment later");
+        held.join().unwrap();
     }
 
     #[test]
