@@ -1133,6 +1133,29 @@ impl Element {
         }
     }
 
+    /// Whether this control scrolls through accessibility, up and down.
+    pub fn scrolls_vertically(&self) -> bool {
+        unsafe { live_bool(&self.0, UIA_IsScrollPatternAvailablePropertyId) && live_bool(&self.0, UIA_ScrollVerticallyScrollablePropertyId) }
+    }
+
+    /// The control with a window of its own that this one is drawn in, such as the list of a
+    /// row or the grid of a cell, and that window: itself when it has one.
+    pub fn host(&self, auto: &Uia) -> Option<(Element, Hwnd)> {
+        unsafe {
+            let walker = auto.auto.ControlViewWalker().ok()?;
+            let mut at = self.0.clone();
+            for _ in 0..6 {
+                if let Ok(handle) = at.CurrentNativeWindowHandle()
+                    && handle.0 as Hwnd != 0
+                {
+                    return Some((Element(at), handle.0 as Hwnd));
+                }
+                at = walker.GetParentElement(&at).ok()?;
+            }
+            None
+        }
+    }
+
     pub fn bring_into_view(&self) -> Result<(), String> {
         unsafe { self.0.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId).and_then(|p| p.ScrollIntoView()).map_err(say) }
     }

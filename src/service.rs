@@ -2884,48 +2884,58 @@ impl Service {
         if node.can.scroll_item {
             return node.element.bring_into_view().map(|_| "show".to_string());
         }
-        self.wheel_into_view(tracked, view, id)
+        self.scroll_into_view(tracked, view, id)
     }
 
-    /// Turn the wheel over the part of the window holding a control that cannot scroll itself into
-    /// view, such as a cell of a WinForms grid, until it shows.
-    fn wheel_into_view(&self, tracked: &Tracked, view: &View, id: u32) -> Reply {
-        const MOST_NOTCHES: usize = 100;
+    /// Scroll the list or grid holding a control that cannot scroll itself into view, such as a
+    /// row of a classic list or a cell of a WinForms grid, until it shows: through the list's own
+    /// scrolling where it has it, or else by turning the wheel over it.
+    fn scroll_into_view(&self, tracked: &Tracked, view: &View, id: u32) -> Reply {
+        const MOST_STEPS: usize = 100;
         const CANNOT: &str = "that control cannot scroll into view: scroll the list it is in";
         let node = &view.nodes[&id];
         let place = node.element.grid_place();
-        let host = place.map_or(node.native, |(_, hwnd)| hwnd);
-        if host == 0 || host == tracked.hwnd {
+        let Some((list, host)) = node.element.host(&self.uia).filter(|(_, hwnd)| *hwnd != tracked.hwnd) else {
             return Err(CANNOT.into());
-        }
+        };
         let area = win::rect(host);
         let side = |rect: Bounds| side_of(rect, area);
-        let down = match node.element.rect().ok().and_then(side) {
+        // Down, up, or both in turn when nothing tells which way it lies.
+        let ways: &[bool] = match node.element.rect().ok().and_then(side) {
             Some(std::cmp::Ordering::Equal) => return Ok("show".into()),
-            Some(at) => at == std::cmp::Ordering::Greater,
+            Some(std::cmp::Ordering::Greater) => &[true],
+            Some(std::cmp::Ordering::Less) => &[false],
             // Out of view it has no place on screen: its row against the top row in view tells.
             None => {
                 let in_view = |n: &&Node| side(n.rect) == Some(std::cmp::Ordering::Equal) && (area.0..area.0 + area.2).contains(&act::centre(n.rect).0);
                 let top_row = view.nodes.values().filter(in_view).filter_map(|n| n.element.grid_place()).filter(|(_, hwnd)| *hwnd == host).map(|(row, _)| row).min();
                 match (place, top_row) {
-                    (Some((row, _)), Some(top_row)) => row > top_row,
-                    _ => true,
+                    (Some((row, _)), Some(top_row)) if row > top_row => &[true],
+                    (Some(_), Some(_)) => &[false],
+                    _ => &[true, false],
                 }
             }
         };
         let (x, y) = act::centre(area);
-        for _ in 0..MOST_NOTCHES {
-            if self.stop.load(Ordering::Relaxed) {
-                return Err(STOPPED.into());
-            }
-            act::post_wheel(tracked.hwnd, x, y, if down { -1 } else { 1 }, false)?;
-            thread::sleep(SETTLE_STEP);
-            match node.element.rect().ok().and_then(side) {
-                Some(std::cmp::Ordering::Equal) => return Ok("wheel".into()),
-                // Past it, or the list did not move toward it.
-                Some(std::cmp::Ordering::Less) if down => break,
-                Some(std::cmp::Ordering::Greater) if !down => break,
-                _ => {}
+        let wheel = !list.scrolls_vertically();
+        for &down in ways {
+            for _ in 0..MOST_STEPS {
+                if self.stop.load(Ordering::Relaxed) {
+                    return Err(STOPPED.into());
+                }
+                if wheel {
+                    act::post_wheel(tracked.hwnd, x, y, if down { -1 } else { 1 }, false)?;
+                    thread::sleep(SETTLE_STEP);
+                } else if list.scroll(down, false, false).is_err() {
+                    break;
+                }
+                match node.element.rect().ok().and_then(side) {
+                    Some(std::cmp::Ordering::Equal) => return Ok(if wheel { "wheel" } else { "scroll" }.into()),
+                    // Past it: the list moved the other way, or it lies the other way.
+                    Some(std::cmp::Ordering::Less) if down => break,
+                    Some(std::cmp::Ordering::Greater) if !down => break,
+                    _ => {}
+                }
             }
         }
         Err(CANNOT.into())
