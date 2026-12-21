@@ -378,7 +378,11 @@ const SHOTS_KEPT: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 
 /// Remove pictures older than a week from the shots folder, and only those: no other file, and
 /// nothing in folders inside it.
 pub fn prune_old() {
-    let Ok(entries) = std::fs::read_dir(home().join("shots")) else { return };
+    prune_old_in(&home().join("shots"));
+}
+
+fn prune_old_in(folder: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
     let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let Ok(meta) = entry.metadata() else { continue };
@@ -501,6 +505,25 @@ mod tests {
 
     fn solid(w: u32, h: u32, value: u8) -> Frame {
         Frame { w, h, pixels: vec![value; (w * h * 4) as usize] }
+    }
+
+    #[test]
+    fn pruning_removes_only_old_pictures_from_the_folder() {
+        let folder = std::env::temp_dir().join(format!("deskcrew-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("inside")).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 60 * 60);
+        for (name, aged) in [("old.png", true), ("new.png", false), ("old.txt", true), ("inside/old.png", true)] {
+            let file = std::fs::File::create(folder.join(name)).unwrap();
+            if aged {
+                file.set_modified(old).unwrap();
+            }
+        }
+        prune_old_in(&folder);
+        let left = |name: &str| folder.join(name).exists();
+        let kept = (left("old.png"), left("new.png"), left("old.txt"), left("inside/old.png"));
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(kept, (false, true, true, true), "(old picture, new picture, old text, old picture in a folder inside)");
     }
 
     #[test]

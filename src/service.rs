@@ -1991,6 +1991,9 @@ impl Service {
             && let Target::Control(id) = self.resolve(word, who, tracked, view)?
         {
             let (node, rect) = self.locate(id, tracked, view)?;
+            if act::is_read_only(&node) && !node.can.range {
+                return Err(act::READ_ONLY.into());
+            }
             self.cursor_on(who, flags, rect);
             let (cx, cy) = act::centre(rect);
             page = page_window(tracked.hwnd, &node, cx, cy);
@@ -3121,7 +3124,7 @@ impl Service {
         };
         // Points in the last shot's pixels must lie in that picture, as for a click.
         let picture = if origin.is_none() { shot.and_then(|(_, size)| size) } else { None };
-        let outside = |x: f32, y: f32| picture.is_some_and(|(w, h)| x < 0.0 || y < 0.0 || x > w as f32 || y > h as f32);
+        let outside = |x: f32, y: f32| picture.is_some_and(|(w, h)| x < 0.0 || y < 0.0 || x >= w as f32 || y >= h as f32);
         let refuse = |(w, h): (i32, i32)| format!("refused: the drawing reaches outside the last shot, which is {w}x{h}: x,y are pixels in that picture. A plain shot of the whole window lets x,y point anywhere in it");
 
         let mut strokes = Vec::new();

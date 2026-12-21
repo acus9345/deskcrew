@@ -77,6 +77,14 @@ $notes.Name = 'Notes'; $notes.Text = 'note'; $notes.ReadOnly = $true; $notes.Loc
 $notes.Add_TextChanged({ Note "notes $($notes.Text)" })
 $form.Controls.Add($notes)
 
+# Long text boxes: one longer than some accessibility reads give, one longer than get replies.
+$long = New-Object System.Windows.Forms.TextBox
+$long.Name = 'Long'; $long.Text = 'x' * 5000; $long.Location = New-Object System.Drawing.Point(440, 280); $long.Width = 180
+$form.Controls.Add($long)
+$huge = New-Object System.Windows.Forms.TextBox
+$huge.Name = 'Huge'; $huge.Text = 'y' * 25000; $huge.Location = New-Object System.Drawing.Point(440, 310); $huge.Width = 180
+$form.Controls.Add($huge)
+
 $combo = New-Object System.Windows.Forms.ComboBox
 $combo.Name = 'Colour'; $combo.DropDownStyle = 'DropDownList'; $combo.Location = New-Object System.Drawing.Point(310, 90)
 [void]$combo.Items.AddRange(@('Red', 'Green', 'Blue')); $combo.SelectedIndex = 0

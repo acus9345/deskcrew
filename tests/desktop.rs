@@ -187,6 +187,9 @@ fn everything_on_a_real_desktop() {
     let (ok, reply) = dc(a, &["clear", &field]);
     let (_, text) = dc(a, &["get", &field]);
     r.check("get on an emptied box returns nothing, not its name", ok && text.is_empty(), format!("{reply} | {text}"));
+    let (ok, reply) = dc(a, &["set", &field, "abc"]);
+    let (typed, more) = dc(a, &["type", &field, "XYZ"]);
+    r.check("type after set adds to the end", ok && typed && form.wait_for("field abcXYZ"), format!("{reply} | {more}"));
     let (ok, reply) = dc(a, &["set", &field, "hello there"]);
     r.check("and it takes text again", ok && form.wait_for("field hello there"), &reply);
     for locked in ["#Locked", "#Notes"] {
@@ -195,7 +198,16 @@ fn everything_on_a_real_desktop() {
             r.check(&format!("{} on read-only {locked} is refused", words[0]), !ok && reply.contains("read-only"), &reply);
         }
     }
-    r.check("and the read-only boxes keep their text", !form.text().contains("locked ") && !form.text().contains("notes "), form.text().lines().rev().take(3).collect::<Vec<_>>().join(" / "));
+    let (ok, reply) = dc(a, &["type", "#Locked", "pasted", "--paste"]);
+    r.check("type --paste on a read-only box is refused", !ok && reply.contains("read-only"), &reply);
+    let (_, locked) = dc(a, &["get", "#Locked"]);
+    let (_, notes) = dc(a, &["get", "#Notes"]);
+    r.check("and the read-only boxes keep their text", locked == "fixed" && notes.trim() == "note", format!("{locked:?} {notes:?}"));
+    let (_, long) = dc(a, &["get", "#Long"]);
+    r.check("get reads a long text box whole", long.len() == 5000 && long.bytes().all(|b| b == b'x'), format!("{} chars", long.len()));
+    let (_, huge) = dc(a, &["get", "#Huge"]);
+    let tail = &huge[huge.len().saturating_sub(60)..];
+    r.check("and a reply cut short says so", huge.starts_with(&"y".repeat(20_000)) && huge.ends_with("[cut: the first 20000 of 25000 characters]"), format!("{} chars, ends {tail:?}", huge.len()));
     let (ok, reply) = dc(a, &["select", "#Colour", "Green"]);
     r.check("select picks a dropdown entry", ok && form.wait_for("colour Green"), &reply);
     let row = ref_of(&dc(a, &["see", "--find", "Row 2"]).1, "Row 2");
@@ -247,6 +259,18 @@ fn everything_on_a_real_desktop() {
     let (_, changed) = dc(a, &["do", "set Field 'tiny'"]);
     let (ok, part) = dc(a, &["shot", "--changed"]);
     r.check("--changed pictures only what changed", ok && part.contains("changed part"), format!("{changed} {part}"));
+    // x,y are now pixels of that small picture: a point outside it is refused, and the next plain
+    // shot pictures the whole window again.
+    let downs = form.text().matches("down").count();
+    let (ok, reply) = dc(a, &["click", "100,300"]);
+    r.check("a point outside a picture of the changed part is refused", !ok && reply.contains("outside the last shot"), &reply);
+    for strokes in ["300,290 310,300", "circle 5,5 30"] {
+        let (ok, reply) = dc(a, &["draw", strokes]);
+        r.check(&format!("and so is a drawing reaching outside it ({strokes})"), !ok && reply.contains("outside the last shot"), &reply);
+    }
+    r.check("and nothing was pressed", form.text().matches("down").count() == downs, form.text().lines().rev().take(2).collect::<Vec<_>>().join(" / "));
+    let (ok, whole) = dc(a, &["shot"]);
+    r.check("a plain shot after it pictures the whole window again", ok && whole.contains("scale") && !whole.contains("changed part"), &whole);
 
     // A canvas: nothing but mouse messages.
     let _ = dc(a, &["shot", "-f"]);

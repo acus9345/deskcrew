@@ -1069,8 +1069,14 @@ mod tests {
         // Nor are small numbers stored two bytes each, as in quiet sound.
         let samples: Vec<u8> = (0u16..64).flat_map(|n| (n % 7 + 1).to_le_bytes()).collect();
         assert_eq!(file_text(&samples), None);
-        // Bytes that are not UTF-8 are read in the system's own code page, never refused.
-        assert!(file_text(&[0xC4, 0xE3, 0xBA, 0xC3]).is_some_and(|text| !text.is_empty()));
+        // Bytes that are not UTF-8 are read in the system's own code page, never refused. These four
+        // are letters in the Western, Japanese, Chinese and Korean code pages alike.
+        let text = file_text(&[0xC4, 0xE3, 0xBA, 0xC3]).unwrap_or_default();
+        assert!(!text.is_empty());
+        #[cfg(windows)]
+        if unsafe { windows_sys::Win32::Globalization::GetACP() } != 65001 {
+            assert!(!text.contains('\u{FFFD}'), "read in the code page, not as broken UTF-8: {text:?}");
+        }
     }
 
     #[test]

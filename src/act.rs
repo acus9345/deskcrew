@@ -904,20 +904,30 @@ pub fn is_read_only(node: &Node) -> bool {
     const ES_READONLY: u32 = 0x0800;
     // Only a text box's own word counts: a web page's document reports its address as a read-only
     // value, and a call that failed says nothing.
-    let says = node.parts.role == "edit" && node.can.value && node.element.value_read_only_known() == Some(true);
+    let says = match node.parts.role.as_str() {
+        "edit" => node.can.value && node.element.value_read_only_known() == Some(true),
+        "document" => node.element.text_read_only_known() == Some(true),
+        _ => false,
+    };
     says || (is_text_box(node.native) && win::style(node.native) & ES_READONLY != 0)
 }
 
 /// The text of a text box with a window of its own, read with window messages: accessibility can
-/// stop short of the end of a long one. At most `limit` letters are copied; the second number is
-/// how many it holds in all. None if the window does not answer.
+/// stop short of the end of a long one. At least `limit` letters are copied when there are that
+/// many; the second number is how many it holds in all (or, past what was copied, its length in
+/// two-byte units). None if the window does not answer.
 pub fn text_box_text(hwnd: Hwnd, limit: usize) -> Option<(String, usize)> {
     const WM_GETTEXT: u32 = 0x000D;
     const WM_GETTEXTLENGTH: u32 = 0x000E;
     let length = usize::try_from(send(hwnd, WM_GETTEXTLENGTH, 0, 0).ok()?).ok()?;
-    let mut buffer = vec![0u16; length.min(limit) + 1];
+    // A letter can take two units, so twice the limit holds at least `limit` letters.
+    let room = length.min(limit.saturating_mul(2));
+    let mut buffer = vec![0u16; room + 1];
     let copied = usize::try_from(send(hwnd, WM_GETTEXT, buffer.len(), buffer.as_mut_ptr() as isize).ok()?).ok()?;
-    Some((String::from_utf16_lossy(&buffer[..copied.min(buffer.len() - 1)]), length))
+    let text = String::from_utf16_lossy(&buffer[..copied.min(room)]);
+    // All of it came: count its letters, as a rich text box can say it is longer than it is.
+    let total = if length <= room { text.chars().count() } else { length };
+    Some((text, total))
 }
 
 /// A key's release, which has nowhere to go once its press closed the window, as Escape closes a

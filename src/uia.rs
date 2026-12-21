@@ -1059,6 +1059,21 @@ impl Element {
         unsafe { self.0.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).and_then(|p| p.SetValue(&value)).map_err(say) }
     }
 
+    /// Whether a rich text box of WPF or WinUI, which has no value of its own, says its text cannot
+    /// be changed. None when it could not be asked, or for any other framework: a browser's plain
+    /// page reads as read-only text, yet keys typed there still reach the page.
+    pub fn text_read_only_known(&self) -> Option<bool> {
+        unsafe {
+            let framework = self.0.CurrentFrameworkId().ok()?.to_string();
+            if !matches!(framework.as_str(), "WPF" | "XAML") {
+                return None;
+            }
+            let range = self.0.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?.DocumentRange().ok()?;
+            let said = range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok()?;
+            bool::try_from(&said).ok()
+        }
+    }
+
     /// Whether the control says its value cannot be changed; None when it could not be asked.
     pub fn value_read_only_known(&self) -> Option<bool> {
         unsafe { self.0.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).and_then(|p| p.CurrentIsReadOnly()) }.ok().map(|b| b.as_bool())
