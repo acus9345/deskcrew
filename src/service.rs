@@ -2897,16 +2897,29 @@ impl Service {
         const MOST_STEPS: usize = 200;
         const CANNOT: &str = "that control cannot scroll into view: scroll the list it is in";
         let node = &view.nodes[&id];
-        let area = node.element.shown_within(&self.uia, tracked.hwnd);
-        let side = |rect: Bounds| area.and_then(|area| side_of(rect, area));
+        let list = node.element.scroller(&self.uia, tracked.hwnd);
+        // Where it can show: the part of the list on screen, which stays put as the list scrolls
+        // the controls inside it; with no list, the part every control above it leaves.
+        let area = match &list {
+            Some(list) => list.rect().ok().zip(list.shown_within(&self.uia, tracked.hwnd)).and_then(|(own, above)| uia::cut(own, above)),
+            None => node.element.shown_within(&self.uia, tracked.hwnd),
+        };
+        // Up or down of the part on screen by its middle; in view only when sideways too, and
+        // out of it only sideways says nothing of up or down.
+        let side = |rect: Bounds| {
+            let area = area?;
+            side_of(rect, area).filter(|at| *at != Equal || (area.0..area.0 + area.2).contains(&act::centre(rect).0))
+        };
         let at = || node.element.rect().ok().and_then(side);
-        let Some(list) = node.element.scroller(&self.uia, tracked.hwnd) else {
+        let shown = || at() == Some(Equal) && !node.element.offscreen();
+        let Some(list) = list else {
             // Nothing scrolls it: in view already, or out of reach.
-            return if at() == Some(Equal) && !node.element.offscreen() { Ok("show".into()) } else { Err(CANNOT.into()) };
+            return if shown() { Ok("show".into()) } else { Err(CANNOT.into()) };
         };
         // Down, up, or both in turn when it has no place on screen to tell by.
         let ways: &[bool] = match at() {
-            Some(Equal) => return Ok("show".into()),
+            Some(Equal) if shown() => return Ok("show".into()),
+            Some(Equal) => &[true, false],
             Some(Greater) => &[true],
             Some(Less) => &[false],
             None => &[true, false],

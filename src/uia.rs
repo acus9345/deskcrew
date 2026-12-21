@@ -407,7 +407,6 @@ unsafe fn cells_of(el: &IUIAutomationElement) -> Option<(Vec<String>, IUIAutomat
     }
 }
 
-/// True if `outer` holds all of `inner`.
 /// The part two boxes share; None when they share none.
 pub fn cut(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
     let (left, top) = (a.0.max(b.0), a.1.max(b.1));
@@ -416,6 +415,7 @@ pub fn cut(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> Option<(i32, i32
     (right > left as i64 && bottom > top as i64).then(|| (left, top, (right - left as i64) as i32, (bottom - top as i64) as i32))
 }
 
+/// True if `outer` holds all of `inner`.
 pub fn encloses(outer: (i32, i32, i32, i32), inner: (i32, i32, i32, i32)) -> bool {
     outer != inner
         && outer.0 <= inner.0

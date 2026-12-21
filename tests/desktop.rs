@@ -228,7 +228,8 @@ fn everything_on_a_real_desktop() {
     r.check("show by name finds a list row scrolled out of view", ok && row28.contains("\"Row 28\""), format!("{reply} | {row28}"));
     let (ok, reply) = dc(a, &["do", "show 'Plum 40'"]);
     let (_, top) = dc(a, &["see", "--find", "Plum 1"]);
-    let first_shown = top.lines().any(|l| l.contains("| Plum 1 |") || l.ends_with("=Plum 1"));
+    // A row read as one line, or a cell of its own (which may carry states such as [selected]).
+    let first_shown = top.lines().any(|l| l.split(['=', '|', '[']).any(|part| part.trim() == "Plum 1"));
     r.check("show on a grid cell only the wheel would reach says it cannot, and moves nothing", !ok && reply.contains("cannot scroll into view") && first_shown, format!("{reply} | {top}"));
     let (_, whole) = dc(a, &["see", "-f"]);
     let note = whole.lines().find(|l| l.contains("more rows off screen")).unwrap_or("");
