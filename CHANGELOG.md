@@ -6,7 +6,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- **Fixed (Windows):** `set`, `clear` and `type` on a read-only text box now reply `that control is read-only`. A classic or rich text box made read-only was changed anyway by `set` and `clear`, and `type` replied `ok` while typing nothing.
+## [0.1.43] - 2026-12-21
+
+- **Fixed (Windows):** `set`, `clear`, `type` and `type --paste` on a read-only text box now reply `that control is read-only`. A classic or rich text box made read-only was changed anyway by `set` and `clear`, and `type` replied `ok` while typing nothing. A read-only rich text box in WPF or WinUI is refused too.
 - **Fixed (Windows):** `get` on an empty text box replied with the box's name; it now replies with nothing. A text box with a window of its own is read whole with window messages, and a reply cut at 20,000 characters now says so on its last line.
 - **Fixed (Windows apps):** after `shot --changed`, `click x,y`, `draw` and the other x,y actions took points outside that small picture as window pixels and pressed wherever they fell. They now refuse points outside the last picture, and the next plain `shot` pictures the whole window again instead of replying `unchanged`. Browser pages driven by CDP, Linux and macOS do not check this yet.
 - **Fixed (Windows):** `type` into a classic text box after `set` added the text at the start; `set` now leaves the caret at the end, so typing adds to the end, as with `--real`.
