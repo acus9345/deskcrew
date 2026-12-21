@@ -2542,12 +2542,12 @@ impl CdpHub {
             match self_step(&mut page, who, &target.ws_url, verb, &merged, rest, stop) {
                 Ok(Some(note)) => notes.push(note),
                 Ok(None) => {}
-                Err(err) => return Err(if steps.len() > 1 { format!("step {}: {err}", idx + 1) } else { err }),
+                Err(err) => return Err(if steps.len() > 1 { format!("failed at step {}: {err}", idx + 1) } else { err }),
             }
             if let Some(ref wanted) = step.flags.expect {
                 let expect_flags = ActionFlags { gone: false, ms: merged.ms, ..ActionFlags::default() };
                 if let Err(err) = self_step(&mut page, who, &target.ws_url, "expect", &expect_flags, std::slice::from_ref(wanted), stop) {
-                    return Err(if steps.len() > 1 { format!("step {}: {err}", idx + 1) } else { err });
+                    return Err(if steps.len() > 1 { format!("failed at step {}: {err}", idx + 1) } else { err });
                 }
             }
         }

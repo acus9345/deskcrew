@@ -503,15 +503,16 @@ fn file(words: &[String], force: bool, from: usize) -> Result<String, String> {
             if verb == "write" && file.exists() && !force {
                 return Err(format!("{} already exists: add --force to replace it, or use file append", file.display()));
             }
+            let failed = |e: std::io::Error| format!("could not {verb} {}: {e}", file.display());
             if let Some(folder) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+                fs::create_dir_all(folder).map_err(|e| format!("could not make the folder {}: {e}", folder.display()))?;
             }
             if verb == "write" {
-                fs::write(&file, text).map_err(|e| e.to_string())?;
+                fs::write(&file, text).map_err(failed)?;
             } else {
                 use std::io::Write;
-                let mut handle = fs::OpenOptions::new().create(true).append(true).open(&file).map_err(|e| e.to_string())?;
-                handle.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+                let mut handle = fs::OpenOptions::new().create(true).append(true).open(&file).map_err(failed)?;
+                handle.write_all(text.as_bytes()).map_err(failed)?;
             }
             Ok(format!("{} {}", if verb == "write" { "wrote" } else { "added to" }, file.display()))
         }
@@ -530,14 +531,25 @@ fn file(words: &[String], force: bool, from: usize) -> Result<String, String> {
         }
         "copy" | "move" => {
             let (from_path, to) = (path(0)?, path(1)?);
+            if from_path.symlink_metadata().is_err() {
+                return Err(format!("{} does not exist", from_path.display()));
+            }
+            // A path ending in a slash names a folder, which must be there.
+            if rest[1].ends_with(['/', '\\']) && !to.is_dir() {
+                return Err(format!("the folder {} does not exist", to.display()));
+            }
             let to = if to.is_dir() { to.join(from_path.file_name().ok_or("that path has no file name")?) } else { to };
             if to.symlink_metadata().is_ok() && !force {
                 return Err(format!("{} already exists: add --force to replace it", to.display()));
             }
+            if let Some(folder) = to.parent().filter(|p| !p.as_os_str().is_empty() && !p.is_dir()) {
+                return Err(format!("the folder {} does not exist", folder.display()));
+            }
+            let failed = |e: std::io::Error| format!("could not {verb} {} to {}: {e}", from_path.display(), to.display());
             if verb == "copy" {
-                fs::copy(&from_path, &to).map_err(|e| e.to_string())?;
+                fs::copy(&from_path, &to).map_err(failed)?;
             } else {
-                move_entry(&from_path, &to).map_err(|e| e.to_string())?;
+                move_entry(&from_path, &to).map_err(failed)?;
             }
             Ok(format!("{} {} to {}", if verb == "copy" { "copied" } else { "moved" }, from_path.display(), to.display()))
         }
@@ -1036,6 +1048,30 @@ mod tests {
     fn a_page_reads_as_text() {
         let html = "<html><head><style>p{}</style><script>var x=1;</script></head><body><h1>Title</h1><p>One &amp; two</p><div>Three</div></body></html>";
         assert_eq!(page_text(html), "Title\nOne & two\nThree");
+    }
+
+    #[test]
+    fn a_move_or_copy_that_cannot_happen_names_the_path() {
+        let folder = std::env::temp_dir().join(format!("deskcrew-move-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let from = folder.join("a.txt");
+        fs::write(&from, "a").unwrap();
+        let words = |list: &[&std::path::Path]| list.iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
+        let run = |verb: &str, to: String| file(&[verb.to_string(), from.display().to_string(), to], false, 0);
+        let missing = folder.join("missing");
+        for verb in ["move", "copy"] {
+            let error = run(verb, missing.join("b.txt").display().to_string()).unwrap_err();
+            assert!(error.contains("does not exist") && error.contains(&missing.display().to_string()), "{error}");
+            let error = run(verb, format!("{}/", missing.display())).unwrap_err();
+            assert!(error.contains("the folder") && error.contains("missing"), "{error}");
+        }
+        assert!(from.exists() && !missing.exists(), "nothing moved or made");
+        let mut gone = words(&[&folder.join("nope.txt"), &folder.join("b.txt")]);
+        gone.insert(0, "move".into());
+        let error = file(&gone, false, 0).unwrap_err();
+        assert!(error.contains("nope.txt") && error.contains("does not exist"), "{error}");
+        let _ = fs::remove_dir_all(&folder);
     }
 
     #[test]

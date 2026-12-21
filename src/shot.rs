@@ -453,10 +453,17 @@ pub fn composite(base: Frame, parts: Vec<(Frame, i32, i32)>) -> (Frame, i32, i32
 }
 
 /// How much `Frame::shrink` shrinks a picture of this size: 1 when it already fits.
-#[cfg(windows)]
 pub fn shrink_scale(w: u32, h: u32, edge: u32) -> f32 {
     let longest = w.max(h);
     if edge == 0 || longest <= edge { 1.0 } else { longest as f32 / edge as f32 }
+}
+
+/// A part of a window's picture, given in its own pixels, as pixels of a plain shot of that
+/// window: where x,y and --region point.
+pub fn in_shot((x, y, w, h): (u32, u32, u32, u32), frame_w: u32, frame_h: u32) -> (i32, i32, i32, i32) {
+    let scale = shrink_scale(frame_w, frame_h, DEFAULT_EDGE);
+    let at = |value: u32| (value as f32 / scale).round() as i32;
+    (at(x), at(y), at(w).max(1), at(h).max(1))
 }
 
 /// A region given in the pixels of a shot, as the box of the full picture it covers, cut to the
@@ -589,6 +596,14 @@ mod tests {
         // A popup far off is cut at the limit, not allowed to make a huge picture.
         let (cut, ..) = composite(solid(10, 10, 1), vec![(solid(10, 10, 2), 100_000, 100_000)]);
         assert_eq!((cut.w, cut.h), (10 + MAX_GROW as u32, 10 + MAX_GROW as u32));
+    }
+
+    #[test]
+    fn a_change_is_told_in_the_pixels_of_a_plain_shot() {
+        // A window that fits the shot keeps its own pixels, whatever the display scale.
+        assert_eq!(in_shot((94, 255, 94, 10), 640, 520), (94, 255, 94, 10));
+        // A wide window is shrunk to fit, and so is the place.
+        assert_eq!(in_shot((200, 100, 40, 2), 2712, 1000), (100, 50, 20, 1));
     }
 
     #[test]

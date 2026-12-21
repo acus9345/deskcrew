@@ -901,7 +901,6 @@ pub const READ_ONLY: &str = "that control is read-only";
 /// with a window of its own made read-only, which window messages would still change. A drop-down
 /// list reads as read-only too, but typing a letter there picks an item, so it is not counted.
 pub fn is_read_only(node: &Node) -> bool {
-    const ES_READONLY: u32 = 0x0800;
     // Only a text box's own word counts: a web page's document reports its address as a read-only
     // value, and a call that failed says nothing.
     let says = match node.parts.role.as_str() {
@@ -909,7 +908,13 @@ pub fn is_read_only(node: &Node) -> bool {
         "document" => node.element.text_read_only_known() == Some(true),
         _ => false,
     };
-    says || (is_text_box(node.native) && win::style(node.native) & ES_READONLY != 0)
+    says || is_read_only_window(node.native)
+}
+
+/// A text box with a window of its own made read-only.
+pub fn is_read_only_window(hwnd: Hwnd) -> bool {
+    const ES_READONLY: u32 = 0x0800;
+    is_text_box(hwnd) && win::style(hwnd) & ES_READONLY != 0
 }
 
 /// The text of a text box with a window of its own, read with window messages: accessibility can

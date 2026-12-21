@@ -213,6 +213,16 @@ pub fn require_target(word: &str) -> Result<&str, String> {
     Ok(word)
 }
 
+/// A step's route that did nothing to the window: a wait, or a control already as asked.
+pub fn idle_route(route: &str) -> bool {
+    matches!(route, "found" | "gone" | "waited") || route.starts_with("already ")
+}
+
+/// What a wait says when its time runs out.
+pub fn wait_timed_out(text: &str, gone: bool) -> String {
+    if gone { format!("timed out waiting for '{text}' to go") } else { format!("timed out waiting for '{text}'") }
+}
+
 /// Reject an empty or whitespace-only `wait` / `--expect` query.
 pub fn require_wait_text(text: &str) -> Result<&str, String> {
     if text.trim().is_empty() {
@@ -439,6 +449,18 @@ pub fn split_step_tokens(script: &str) -> Vec<Vec<Token>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_and_controls_already_as_asked_did_nothing() {
+        for route in ["found", "gone", "waited", "already off", "already open"] {
+            assert!(idle_route(route), "{route}");
+        }
+        for route in ["default", "show", "wheel", "message", "", "alreadyx"] {
+            assert!(!idle_route(route), "{route}");
+        }
+        assert_eq!(wait_timed_out("zzz", true), "timed out waiting for 'zzz' to go");
+        assert_eq!(wait_timed_out("zzz", false), "timed out waiting for 'zzz'");
+    }
 
     fn seen(items: &[(u32, &str)]) -> Seen {
         items.iter().map(|(id, text)| (*id, text.to_string())).collect()

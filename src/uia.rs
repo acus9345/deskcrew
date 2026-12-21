@@ -80,6 +80,13 @@ fn text(result: windows::core::Result<BSTR>) -> String {
     result.map(|s| s.to_string()).unwrap_or_default()
 }
 
+/// A text box that takes no typing, marked so in `see` as `set` and `type` refuse it: an edit box
+/// that says so, or a text box with a window of its own made read-only. A document's word is left
+/// out: a web page reports itself read-only, yet keys typed there still reach it.
+fn read_only_box(role: Option<&str>, enabled: bool, says_read_only: bool, native: Hwnd) -> bool {
+    enabled && ((role == Some("edit") && says_read_only) || (matches!(role, Some("edit" | "document")) && crate::act::is_read_only_window(native)))
+}
+
 /// UIA control types of text boxes: an edit box and a document.
 const EDIT_KIND: i32 = 50004;
 const DOCUMENT_KIND: i32 = 50030;
@@ -555,6 +562,10 @@ unsafe fn walk(
                 if password {
                     states.push("password");
                 }
+                let native = el.CachedNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0);
+                if read_only_box(role, flag(el.CachedIsEnabled()), can.value && cached_bool(el, UIA_ValueIsReadOnlyPropertyId), native) {
+                    states.push("read-only");
+                }
                 let has_text_pattern = cached_bool(el, UIA_IsTextPatternAvailablePropertyId);
                 let value = if password {
                     None
@@ -742,6 +753,10 @@ unsafe fn walk_live(
                 let password = flag(el.CurrentIsPassword());
                 if password {
                     states.push("password");
+                }
+                let native = el.CurrentNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0);
+                if read_only_box(role, flag(el.CurrentIsEnabled()), can.value && live_bool(el, UIA_ValueIsReadOnlyPropertyId), native) {
+                    states.push("read-only");
                 }
                 let has_text_pattern = live_bool(el, UIA_IsTextPatternAvailablePropertyId);
                 let value = if password {
@@ -1106,6 +1121,16 @@ impl Element {
 
     pub fn set_focus(&self) -> Result<(), String> {
         unsafe { self.0.SetFocus().map_err(say) }
+    }
+
+    /// The row of the grid this cell sits in, and the window that grid is drawn in.
+    pub fn grid_place(&self) -> Option<(i32, Hwnd)> {
+        unsafe {
+            let item = self.0.GetCurrentPatternAs::<IUIAutomationGridItemPattern>(UIA_GridItemPatternId).ok()?;
+            let row = item.CurrentRow().ok()?;
+            let hwnd = item.CurrentContainingGrid().ok()?.CurrentNativeWindowHandle().ok()?.0 as Hwnd;
+            (hwnd != 0).then_some((row, hwnd))
+        }
     }
 
     pub fn bring_into_view(&self) -> Result<(), String> {

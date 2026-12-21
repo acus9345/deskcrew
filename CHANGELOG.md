@@ -6,6 +6,16 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Fixed:** when an action changed no control, the reply `the picture changed at x,y wxh` gave window pixels, which differ from the pixels of a shot on a scaled display (1.5 times as large at 150%) and on macOS. It now gives the pixels of a plain shot of the window, where `click x,y` and `--region` point.
+- **Fixed:** `wait "text" --gone` replied `ok found`; it now replies `ok gone`, and times out with `timed out waiting for 'text' to go`.
+- **Fixed (Windows):** `show` by name now finds controls scrolled out of view, which only `see -a` lists, and a grid cell by its text. A cell that cannot scroll itself into view, as in a WinForms grid, is brought into view with the mouse wheel, sent in the background.
+- **Fixed:** a `do` of several steps that failed on its first step left out `failed at step 1:`.
+- **Fixed (Windows):** `see` said every row of a WinForms grid was off screen, and listed blank rows for a list view it could not read. Rows in view are no longer counted, and rows with no text are left out.
+- **Fixed:** `shot Name -w Window` took the control's name as a window; with `-w` a word is now a control in that window, by name or ref.
+- **Fixed:** `file copy` and `file move` into a folder that does not exist replied with a bare system error. They now name the missing folder or file, and other errors name both paths.
+- **Changed (Windows):** `see` marks read-only text boxes `[read-only]`.
+- **Changed:** a `do` whose steps did nothing, such as a refusal, a control not found, `uncheck` on a box already off or a mistyped step, no longer waits for the window to settle: such replies come about half a second sooner.
+
 ## [0.1.43] - 2026-12-21
 
 - **Fixed (Windows):** `set`, `clear`, `type` and `type --paste` on a read-only text box now reply `that control is read-only`. A classic or rich text box made read-only was changed anyway by `set` and `clear`, and `type` replied `ok` while typing nothing. A read-only rich text box in WPF or WinUI is refused too.

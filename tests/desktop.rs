@@ -203,6 +203,17 @@ fn everything_on_a_real_desktop() {
     let (_, locked) = dc(a, &["get", "#Locked"]);
     let (_, notes) = dc(a, &["get", "#Notes"]);
     r.check("and the read-only boxes keep their text", locked == "fixed" && notes.trim() == "note", format!("{locked:?} {notes:?}"));
+    let (_, marked) = dc(a, &["see", "--find", "fixed"]);
+    r.check("see marks a read-only box", marked.contains("[read-only]"), &marked);
+    let (ok, reply) = dc(a, &["wait", "no-such-text-here", "--gone"]);
+    r.check("wait --gone says gone", ok && reply.starts_with("ok gone"), &reply);
+    let (ok, reply) = dc(a, &["do", "click NoSuchControlHere; click Alpha"]);
+    r.check("a do that fails on its first step says so", !ok && reply.starts_with("failed at step 1:"), &reply);
+    let (ok, reply) = dc(a, &["do", "show 'Row 28'"]);
+    let (_, row28) = dc(a, &["see", "--find", "Row 28"]);
+    r.check("show by name finds a list row scrolled out of view", ok && row28.contains("\"Row 28\""), format!("{reply} | {row28}"));
+    let (ok, reply) = dc(a, &["shot", "Field", "-w", &title]);
+    r.check("shot with -w takes a word as a control in that window", ok && reply.contains("a picture of one control"), &reply);
     let (_, long) = dc(a, &["get", "#Long"]);
     r.check("get reads a long text box whole", long.len() == 5000 && long.bytes().all(|b| b == b'x'), format!("{} chars", long.len()));
     let (_, huge) = dc(a, &["get", "#Huge"]);

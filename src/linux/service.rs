@@ -2169,10 +2169,10 @@ impl Service {
             self.read(tracked, view, false)?;
             let shows = view.lines.values().any(|line| line.to_lowercase().contains(&wanted));
             if shows != flags.gone {
-                return Ok(if started.elapsed() < WAIT_STEP { "found".into() } else { "waited".into() });
+                return Ok(if flags.gone { "gone" } else if started.elapsed() < WAIT_STEP { "found" } else { "waited" }.into());
             }
             if started.elapsed() >= limit {
-                return Err(format!("timed out waiting for '{text}'"));
+                return Err(lines::wait_timed_out(text, flags.gone));
             }
             if STOP.load(Ordering::Relaxed) {
                 return Err(STOPPED.into());
@@ -2308,14 +2308,16 @@ impl Service {
         Ok(route)
     }
 
-    /// Where the window's picture changed since `before`, ignoring a caret.
+    /// Where the window's picture changed since `before`, in the pixels of a plain shot of it
+    /// (where x,y point), ignoring a caret.
     fn picture_change(&self, tracked: &Tracked, before: &Frame) -> Option<String> {
         let (after, _) = x::window_picture(tracked.x11?).ok()?;
-        let (cx, cy, w, h) = after.changed_from(before)?;
-        if w < LEAST_CHANGE || h < LEAST_CHANGE {
+        let change = after.changed_from(before)?;
+        if change.2 < LEAST_CHANGE || change.3 < LEAST_CHANGE {
             return None;
         }
-        Some(format!("controls unchanged; the picture changed at {cx},{cy} {w}x{h}"))
+        let (x, y, w, h) = crate::shot::in_shot(change, after.w, after.h);
+        Some(format!("controls unchanged; the picture changed at {x},{y} {w}x{h}"))
     }
 
     /// Run steps against one window, then report the result as a single set of changes.
@@ -2355,11 +2357,15 @@ impl Service {
             }
             thread::sleep(BETWEEN_STEPS);
         }
-        let waited_only = !routes.is_empty() && routes.iter().all(|r| r == "found" || r == "waited");
+        // Steps that only waited, or found nothing to do, leave nothing to settle or to look for;
+        // neither does a first step that failed, whose error is the whole reply.
+        let idle = routes.iter().all(|r| lines::idle_route(r));
         let hidden = minimized();
-        let settled = if waited_only || hidden { Ok(()) } else { self.settle(&tracked, view) };
+        let settled = if idle || hidden { Ok(()) } else { self.settle(&tracked, view) };
         let mut out = vec![if routes.len() > 1 { format!("ok {} steps", routes.len()) } else { format!("ok {}", routes.first().map_or("", String::as_str)) }];
         match settled {
+            // A first step that failed did nothing: its error is the whole reply.
+            _ if routes.is_empty() => {}
             Ok(()) if hidden => out.push("the window is minimized, so its controls were not read".into()),
             Ok(()) => {
                 let (changes, complete) = lines::change_report(&before, &view.lines);
@@ -2368,11 +2374,11 @@ impl Service {
                 if complete {
                     self.remember(who, tracked.key.clone(), view.lines.clone());
                 }
-                let picture = if nothing && !waited_only { picture_before.as_ref().map(|b| self.picture_change(&tracked, b)) } else { None };
+                let picture = if nothing && !idle { picture_before.as_ref().map(|b| self.picture_change(&tracked, b)) } else { None };
                 match picture {
                     Some(Some(note)) => out.push(note),
                     Some(None) => out.push("nothing changed, on screen either".into()),
-                    None if nothing && !waited_only => out.push(if tracked.x11.is_some() {
+                    None if nothing && !idle => out.push(if tracked.x11.is_some() {
                         "nothing changed: check with shot".into()
                     } else {
                         "nothing changed in controls".into()
@@ -2383,7 +2389,8 @@ impl Service {
             Err(error) => out.push(error),
         }
         match failure {
-            Some(error) if routes.is_empty() => Err(error),
+            Some(error) if steps.len() == 1 => Err(error),
+            Some(error) if routes.is_empty() => Err(format!("failed at step 1: {error}")),
             Some(error) => {
                 out.push(format!("failed at step {}: {error}", routes.len() + 1));
                 Err(out.join("\n"))
@@ -2638,7 +2645,16 @@ impl Service {
         }
         let word = words.first();
         let control = word.and_then(|w| is_ref(w));
-        let tracked = self.pick(who, if control.is_some() { flags.window.as_deref() } else { word.map(String::as_str).or(flags.window.as_deref()) })?;
+        // With -w naming the window, a word is a control in it, by name.
+        let named = word.filter(|w| is_ref(w).is_none() && flags.window.is_some());
+        let tracked = self.pick(who, if control.is_some() || named.is_some() { flags.window.as_deref() } else { word.map(String::as_str).or(flags.window.as_deref()) })?;
+        let control = match named {
+            Some(name) => match self.resolve(name, who, &tracked, &mut tracked.view.lock().unwrap())? {
+                Target::Control(id) => Some(id),
+                Target::Point(..) => return Err("shot takes a control by ref or name, or a window".into()),
+            },
+            None => control,
+        };
         let window = self.window_of(&tracked)?;
         let (left, top, ww, wh) = window.rect;
         let (mut frame, mut origin, units) = match tracked.x11 {
@@ -2935,7 +2951,8 @@ impl Service {
                 if !flags.screen && (flags.region.is_none() || flags.window.as_deref().is_some_and(cdp::is_direct_spec)) {
                     let first = args.first().map(String::as_str);
                     let (spec, control) = match first {
-                        Some(w) if is_ref(w).is_some() => (flags.window.as_deref(), Some(w)),
+                        // With -w naming the window, a word is a control in it.
+                        Some(w) if is_ref(w).is_some() || flags.window.is_some() => (flags.window.as_deref(), Some(w)),
                         Some(w) => (Some(w), None),
                         None => (flags.window.as_deref(), None),
                     };

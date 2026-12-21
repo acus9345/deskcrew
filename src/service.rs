@@ -748,6 +748,32 @@ enum Target {
     Menu(win::MenuEntry),
 }
 
+/// The rows of a table that no line in view shows: neither a row line with the same cells, nor
+/// lines inside the table holding all of its texts, as a grid whose cells are lines of their own
+/// shows a row. A row with no text is left out: there is nothing to tell of it.
+fn rows_not_shown<'a>(rows: &'a [Vec<String>], row_lines: &HashSet<&Vec<String>>, shown: &HashSet<&str>) -> Vec<&'a Vec<String>> {
+    rows.iter()
+        .filter(|row| row.iter().any(|cell| !cell.is_empty()))
+        .filter(|row| !row_lines.contains(row) && !row.iter().filter(|cell| !cell.is_empty()).all(|cell| shown.contains(cell.as_str())))
+        .collect()
+}
+
+/// Where a control lies against the part of the window that shows it: above it (Less), in view
+/// (Equal) or below it (Greater), by its middle. None when it has no place on screen.
+fn side_of(rect: Bounds, area: Bounds) -> Option<std::cmp::Ordering> {
+    if rect.2 <= 0 || rect.3 <= 0 {
+        return None;
+    }
+    let middle = rect.1 + rect.3 / 2;
+    Some(if middle < area.1 {
+        std::cmp::Ordering::Less
+    } else if middle >= area.1 + area.3 {
+        std::cmp::Ordering::Greater
+    } else {
+        std::cmp::Ordering::Equal
+    })
+}
+
 fn is_ref(word: &str) -> Option<u32> {
     word.strip_prefix('e').and_then(|n| n.parse().ok())
 }
@@ -1303,10 +1329,16 @@ impl Service {
 
     /// A control by ref, name or point. When a name fits several, the one that can take the action is meant.
     fn resolve_for(&self, word: &str, who: &str, tracked: &Tracked, view: &mut View, fits: impl Fn(&Node) -> bool) -> Result<Target, String> {
+        self.resolve_in(word, who, tracked, view, false, fits)
+    }
+
+    /// As `resolve_for`; with `all`, controls scrolled out of view count too, and a grid cell by
+    /// its text.
+    fn resolve_in(&self, word: &str, who: &str, tracked: &Tracked, view: &mut View, all: bool, fits: impl Fn(&Node) -> bool) -> Result<Target, String> {
         lines::require_target(word)?;
         if let Some(id) = is_ref(word) {
             if !view.nodes.contains_key(&id) {
-                self.read(tracked, view, false)?;
+                self.read(tracked, view, all)?;
             }
             return if view.nodes.contains_key(&id) { Ok(Target::Control(id)) } else { Err(format!("e{id} is gone: see")) };
         }
@@ -1324,13 +1356,16 @@ impl Service {
         let wanted = word.to_lowercase();
         let started = Instant::now();
         loop {
-            self.read(tracked, view, false)?;
+            self.read(tracked, view, all)?;
             let named = |exact: bool| -> Vec<u32> {
                 view.nodes
                     .iter()
                     .filter(|(_, node)| {
                         let name = node.parts.name.to_lowercase();
-                        if exact { name == wanted } else { name.contains(&wanted) }
+                        // Reading every control, a grid cell counts by its text too: its name
+                        // only says where it is ("Row 40, Not sorted.").
+                        let text = all && exact && node.parts.role == "row" && node.parts.value.as_ref().is_some_and(|v| v.to_lowercase() == wanted);
+                        text || if exact { name == wanted } else { name.contains(&wanted) }
                     })
                     .map(|(id, _)| *id)
                     .collect()
@@ -2839,6 +2874,63 @@ impl Service {
         act::post_wheel(tracked.hwnd, x, y, notches, sideways)
     }
 
+    /// Scroll a control into view. By name it may be one of the controls scrolled out of view,
+    /// which only `see -a` lists.
+    fn show(&self, who: &str, tracked: &Tracked, view: &mut View, word: &str) -> Reply {
+        let Target::Control(id) = self.resolve_in(word, who, tracked, view, true, |_| true)? else {
+            return Err("show needs a control".into());
+        };
+        let node = &view.nodes[&id];
+        if node.can.scroll_item {
+            return node.element.bring_into_view().map(|_| "show".to_string());
+        }
+        self.wheel_into_view(tracked, view, id)
+    }
+
+    /// Turn the wheel over the part of the window holding a control that cannot scroll itself into
+    /// view, such as a cell of a WinForms grid, until it shows.
+    fn wheel_into_view(&self, tracked: &Tracked, view: &View, id: u32) -> Reply {
+        const MOST_NOTCHES: usize = 100;
+        const CANNOT: &str = "that control cannot scroll into view: scroll the list it is in";
+        let node = &view.nodes[&id];
+        let place = node.element.grid_place();
+        let host = place.map_or(node.native, |(_, hwnd)| hwnd);
+        if host == 0 || host == tracked.hwnd {
+            return Err(CANNOT.into());
+        }
+        let area = win::rect(host);
+        let side = |rect: Bounds| side_of(rect, area);
+        let down = match node.element.rect().ok().and_then(side) {
+            Some(std::cmp::Ordering::Equal) => return Ok("show".into()),
+            Some(at) => at == std::cmp::Ordering::Greater,
+            // Out of view it has no place on screen: its row against the top row in view tells.
+            None => {
+                let in_view = |n: &&Node| side(n.rect) == Some(std::cmp::Ordering::Equal) && (area.0..area.0 + area.2).contains(&act::centre(n.rect).0);
+                let top_row = view.nodes.values().filter(in_view).filter_map(|n| n.element.grid_place()).filter(|(_, hwnd)| *hwnd == host).map(|(row, _)| row).min();
+                match (place, top_row) {
+                    (Some((row, _)), Some(top_row)) => row > top_row,
+                    _ => true,
+                }
+            }
+        };
+        let (x, y) = act::centre(area);
+        for _ in 0..MOST_NOTCHES {
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(STOPPED.into());
+            }
+            act::post_wheel(tracked.hwnd, x, y, if down { -1 } else { 1 }, false)?;
+            thread::sleep(SETTLE_STEP);
+            match node.element.rect().ok().and_then(side) {
+                Some(std::cmp::Ordering::Equal) => return Ok("wheel".into()),
+                // Past it, or the list did not move toward it.
+                Some(std::cmp::Ordering::Less) if down => break,
+                Some(std::cmp::Ordering::Greater) if !down => break,
+                _ => {}
+            }
+        }
+        Err(CANNOT.into())
+    }
+
     fn point_of(&self, word: &str, who: &str, tracked: &Tracked, view: &mut View) -> Result<(i32, i32), String> {
         match self.resolve(word, who, tracked, view)? {
             Target::Point(x, y) => Ok((x, y)),
@@ -3195,10 +3287,10 @@ impl Service {
             self.read(tracked, view, false)?;
             let present = view.lines.values().any(|line| line.to_lowercase().contains(&wanted));
             if present != flags.gone {
-                return Ok("found".into());
+                return Ok(if flags.gone { "gone" } else { "found" }.into());
             }
             if Instant::now() >= until {
-                return Err(format!("timed out waiting for '{text}'"));
+                return Err(lines::wait_timed_out(text, flags.gone));
             }
             if self.stop.load(Ordering::Relaxed) {
                 return Err(STOPPED.into());
@@ -3283,11 +3375,7 @@ impl Service {
             ("key", [spec]) => self.key(flags, tracked, view, spec),
             ("select", [word, item]) => self.select(who, flags, tracked, view, word, item),
             ("scroll", _) => self.scroll(who, flags, tracked, view, rest),
-            ("show", [word]) => match self.resolve(word, who, tracked, view)? {
-                Target::Control(id) if view.nodes[&id].can.scroll_item => view.nodes[&id].element.bring_into_view().map(|_| "show".to_string()),
-                Target::Control(_) => Err("that control cannot scroll into view".into()),
-                _ => Err("show needs a control".into()),
-            },
+            ("show", [word]) => self.show(who, tracked, view, word),
             ("drag", [from, to]) => self.drag(who, flags, tracked, view, from, to),
             ("draw", _) => self.draw(who, flags, tracked, view, rest),
             ("wait", [text]) => self.wait(flags, tracked, view, text),
@@ -3326,7 +3414,7 @@ impl Service {
         let before = self.seen(who, tracked.hwnd).unwrap_or_else(|| view.lines.clone());
         let title_before = win::title(tracked.hwnd);
         // A brief reply has no picture check, so no picture is taken to compare with.
-        let picture_before = if flags.brief { None } else { shot::window(tracked.hwnd).ok().filter(|(frame, _)| !frame.is_blank()) };
+        let picture_before = if flags.brief { None } else { shot::window(tracked.hwnd).ok().map(|(frame, _)| frame).filter(|frame| !frame.is_blank()) };
         self.focus_in(&view.pids);
         let mut routes = Vec::new();
         let mut failure = None;
@@ -3344,9 +3432,11 @@ impl Service {
             }
             thread::sleep(BETWEEN_STEPS);
         }
-        let waited_only = routes.iter().all(|r| r == "found" || r == "waited") && !routes.is_empty();
+        // Steps that only waited, or found nothing to do, leave nothing to settle or to look for;
+        // neither does a first step that failed, whose error is the whole reply.
+        let idle = routes.iter().all(|r| lines::idle_route(r));
         // A brief reply skips waiting for the window to settle and reading it again.
-        let settled = if waited_only || flags.brief { Ok(Vec::new()) } else { self.settle(&tracked, view) };
+        let settled = if idle || flags.brief { Ok(Vec::new()) } else { self.settle(&tracked, view) };
         self.focus_out();
         win::stop_flashing(tracked.hwnd);
 
@@ -3355,7 +3445,9 @@ impl Service {
         // A dialog that closed itself stays a window for a moment, hidden, and reading it throws.
         let gone = !win::exists(tracked.hwnd) || !win::visible(tracked.hwnd);
         match settled {
-            _ if flags.brief => {}
+            // A first step that failed did nothing: its error is the whole reply, and what the
+            // agent saw last stays what later replies compare with.
+            _ if flags.brief || routes.is_empty() => {}
             Ok(_) if gone => out.push("window closed".into()),
             Err(error) if gone || uia::is_server_gone(&error) => out.push(read_failure_note(gone, &error)),
             Ok(notes) => {
@@ -3373,7 +3465,7 @@ impl Service {
                 // every step; a plain `see` still lists what was left out.
                 self.agents.lock().unwrap().entry(who.to_string()).or_default().note_seen(tracked.hwnd, view.lines.clone(), complete);
                 // The controls tell nothing: the picture still can, without sending one.
-                let picture = if nothing && !waited_only && !routes.iter().any(|r| r.starts_with("dialog") || r == "focus") { picture_before.as_ref().map(|before| self.picture_change(&tracked, before)) } else { None };
+                let picture = if nothing && !idle && !routes.iter().any(|r| r.starts_with("dialog") || r == "focus") { picture_before.as_ref().map(|before| self.picture_change(&tracked, before)) } else { None };
                 match picture {
                     Some(Some(note)) => out.push(note),
                     Some(None) if routes.iter().any(|r| r == "message") => out.push("nothing changed, on screen either: ask the person before trying --real (which brings the window forward and takes their focus)".into()),
@@ -3389,7 +3481,8 @@ impl Service {
         }
         let failure = failure.map(|error| if gone && uia::is_server_gone(&error) { "window closed".to_string() } else { error });
         match failure {
-            Some(error) if routes.is_empty() => Err(error),
+            Some(error) if steps.len() == 1 => Err(error),
+            Some(error) if routes.is_empty() => Err(format!("failed at step 1: {error}")),
             Some(error) => {
                 out.push(format!("failed at step {}: {error}", routes.len() + 1));
                 Err(out.join("\n"))
@@ -3398,15 +3491,16 @@ impl Service {
         }
     }
 
-    /// Where the window's picture changed since `before`, in window pixels, ignoring a caret.
-    fn picture_change(&self, tracked: &Tracked, (before, units): &(Frame, f32)) -> Option<String> {
+    /// Where the window's picture changed since `before`, in the pixels of a plain shot of it
+    /// (where x,y point), ignoring a caret.
+    fn picture_change(&self, tracked: &Tracked, before: &Frame) -> Option<String> {
         let (after, _) = shot::window(tracked.hwnd).ok()?;
-        let (x, y, w, h) = after.changed_from(before)?;
-        if w < LEAST_CHANGE || h < LEAST_CHANGE {
+        let change = after.changed_from(before)?;
+        if change.2 < LEAST_CHANGE || change.3 < LEAST_CHANGE {
             return None;
         }
-        let at = |value: u32| (value as f32 * units).round() as i32;
-        Some(format!("controls unchanged; the picture changed at {},{} {}x{}", at(x), at(y), at(w), at(h)))
+        let (x, y, w, h) = shot::in_shot(change, after.w, after.h);
+        Some(format!("controls unchanged; the picture changed at {x},{y} {w}x{h}"))
     }
 
     fn windows_list(&self, who: &str, filter: Option<&String>) -> Reply {
@@ -3470,7 +3564,8 @@ impl Service {
         for (id, node) in view.nodes.iter().filter(|(_, n)| n.parts.role == "table") {
             let Ok(table) = node.element.grid(0, MAX_TABLE_ROWS, MAX_TABLE_COLUMNS, &self.uia) else { continue };
             let listed: HashSet<&Vec<String>> = view.nodes.values().filter(|n| n.parts.role == "row" && !n.parts.cells.is_empty()).map(|n| &n.parts.cells).collect();
-            let rest: Vec<String> = table.rows.iter().filter(|row| !listed.contains(row)).map(|row| row.iter().map(|cell| lines::clip(cell, MAX_CELL_CHARS)).collect::<Vec<_>>().join(" | ")).collect();
+            let shown: HashSet<&str> = view.nodes.values().filter(|n| uia::encloses(node.rect, n.rect)).flat_map(|n| std::iter::once(n.parts.name.as_str()).chain(n.parts.value.as_deref())).collect();
+            let rest: Vec<String> = rows_not_shown(&table.rows, &listed, &shown).into_iter().map(|row| row.iter().map(|cell| lines::clip(cell, MAX_CELL_CHARS)).collect::<Vec<_>>().join(" | ")).collect();
             if rest.is_empty() || table.rows.len() < table.total_rows && table.total_rows > MAX_TABLE_ROWS {
                 continue;
             }
@@ -3659,6 +3754,8 @@ impl Service {
         let edge = flags.edge.unwrap_or(shot::DEFAULT_EDGE);
         let word = words.first();
         let control = word.and_then(|w| is_ref(w));
+        // With -w naming the window, a word is a control in it, by name.
+        let named = word.filter(|w| is_ref(w).is_none() && flags.window.is_some());
         // With a window the region is part of that window's picture. Without one, or with a
         // control, it is a part of the screen.
         let mut window_region = None;
@@ -3666,7 +3763,7 @@ impl Service {
             let Some(rect) = lines::parse_rect(region) else {
                 return Err("--region x,y,w,h (width and height >= 1)".into());
             };
-            if control.is_none() && (word.is_some() || flags.window.is_some()) && !flags.screen {
+            if control.is_none() && named.is_none() && (word.is_some() || flags.window.is_some()) && !flags.screen {
                 window_region = Some(rect);
             } else {
                 let (x, y, w, h) = rect;
@@ -3691,7 +3788,14 @@ impl Service {
             small.save(&path)?;
             return Ok(format!("{} {}x{} scale {scale:.2}", path.display(), small.w, small.h));
         }
-        let tracked = self.pick(who, if control.is_some() { flags.window.as_deref() } else { word.map(String::as_str).or(flags.window.as_deref()) })?;
+        let tracked = self.pick(who, if control.is_some() || named.is_some() { flags.window.as_deref() } else { word.map(String::as_str).or(flags.window.as_deref()) })?;
+        let control = match named {
+            Some(name) => match self.resolve(name, who, &tracked, &mut tracked.view.lock().unwrap())? {
+                Target::Control(id) => Some(id),
+                _ => return Err("shot takes a control by ref or name, or a window".into()),
+            },
+            None => control,
+        };
         // A covered browser window is drawn and takes input while an agent works in it.
         let _drawn = win::keep_drawn(tracked.hwnd, true);
         let window_rect = win::rect(tracked.hwnd);
@@ -3978,7 +4082,8 @@ impl Service {
                 if !flags.screen && (flags.region.is_none() || flags.window.as_deref().is_some_and(cdp::is_direct_spec)) {
                     let first = args.first().map(String::as_str);
                     let (spec, control) = match first {
-                        Some(w) if is_ref(w).is_some() => (flags.window.as_deref(), Some(w)),
+                        // With -w naming the window, a word is a control in it.
+                        Some(w) if is_ref(w).is_some() || flags.window.is_some() => (flags.window.as_deref(), Some(w)),
                         Some(w) => (Some(w), None),
                         None => (flags.window.as_deref(), None),
                     };
@@ -4724,6 +4829,35 @@ mod tests {
         assert!(parse_do("click Filter ''").is_err());
         assert_eq!(parse_do("click 'Filter Blur'").unwrap().len(), 1);
         assert_eq!(parse_do("click e1 e2 e3").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn table_rows_in_view_are_not_counted_as_off_screen() {
+        let row = |cells: &[&str]| cells.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let rows: Vec<Vec<String>> = (1..=10).map(|n| row(&[&format!("Plum {n}"), &n.to_string()])).collect();
+        // A grid whose cells are lines of their own, three rows in view.
+        let shown: HashSet<&str> = ["Row 1, Not sorted.", "Plum 1", "1", "Plum 2", "2", "Plum 3", "3"].into_iter().collect();
+        let off = rows_not_shown(&rows, &HashSet::new(), &shown);
+        assert_eq!(off.len(), 7);
+        assert_eq!(off[0], &row(&["Plum 4", "4"]));
+        // A grid whose rows read as one line each.
+        let first = row(&["Plum 1", "1"]);
+        let lines: HashSet<&Vec<String>> = [&first].into_iter().collect();
+        assert_eq!(rows_not_shown(&rows, &lines, &HashSet::new()).len(), 9);
+        // Rows with no text say nothing.
+        let blank = vec![row(&["", ""]); 60];
+        assert!(rows_not_shown(&blank, &HashSet::new(), &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn a_control_is_above_in_or_below_the_part_that_shows_it() {
+        use std::cmp::Ordering::*;
+        let area = (0, 100, 300, 200);
+        assert_eq!(side_of((10, 120, 100, 20), area), Some(Equal));
+        assert_eq!(side_of((10, 60, 100, 20), area), Some(Less));
+        assert_eq!(side_of((10, 310, 100, 20), area), Some(Greater));
+        assert_eq!(side_of((10, 290, 100, 20), area), Some(Greater), "by its middle");
+        assert_eq!(side_of((0, 0, 0, 0), area), None, "out of view it has no place");
     }
 
     #[test]
