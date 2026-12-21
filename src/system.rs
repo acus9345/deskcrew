@@ -397,16 +397,25 @@ fn file_text(bytes: &[u8]) -> Option<String> {
         // Plain text in UTF-16 without a mark has a zero beside nearly every Latin letter.
         let zeros = |odd: usize| head.iter().skip(odd).step_by(2).filter(|b| **b == 0).count();
         let (half, paired) = (head.len() / 2, bytes.len().is_multiple_of(2));
-        return match (zeros(0), zeros(1)) {
+        let guess = match (zeros(0), zeros(1)) {
             (even, odd) if paired && odd * 10 >= half * 4 && even * 10 < half => Some(utf16(bytes, false)),
             (even, odd) if paired && even * 10 >= half * 4 && odd * 10 < half => Some(utf16(bytes, true)),
             _ => None,
         };
+        // Numbers stored two bytes at a time look the same: text has few control characters.
+        return guess.filter(|text| reads_as_text(text));
     }
     match std::str::from_utf8(bytes) {
         Ok(text) => Some(text.to_string()),
         Err(_) => Some(system_code_page(bytes)),
     }
+}
+
+/// Whether decoded text looks like writing: at most one in twenty of its characters is a control
+/// character other than a tab or line break, or a letter that could not be decoded.
+fn reads_as_text(text: &str) -> bool {
+    let odd = text.chars().filter(|c| (c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\x0c')) || *c == '\u{FFFD}').count();
+    odd * 20 <= text.chars().count()
 }
 
 /// Text in the code page Windows uses for programs that are not Unicode, such as GBK on a Chinese
@@ -1057,6 +1066,9 @@ mod tests {
         assert_eq!(file_text(&utf16("no mark here", true)).as_deref(), Some("no mark here"));
         // A picture or program is not text.
         assert_eq!(file_text(&[0x89, b'P', b'N', b'G', 0, 0, 0, 13, 1, 2, 3, 0, 0, 7]), None);
+        // Nor are small numbers stored two bytes each, as in quiet sound.
+        let samples: Vec<u8> = (0u16..64).flat_map(|n| (n % 7 + 1).to_le_bytes()).collect();
+        assert_eq!(file_text(&samples), None);
         // Bytes that are not UTF-8 are read in the system's own code page, never refused.
         assert!(file_text(&[0xC4, 0xE3, 0xBA, 0xC3]).is_some_and(|text| !text.is_empty()));
     }

@@ -103,9 +103,10 @@ apps | screens | notifications [close] | clip [set "text"|clear] | status | resu
 cursor [off|ask|session|always] | quiet [on|off|status]
 Flags: -w win, --agent name, --expect "text", --fast, --force, --real (focus last resort), --mouse (cursor last resort). Ctrl+Alt+Esc stops all."#;
 
-/// The text `get` replies with: at most MAX_GET_CHARS characters, saying so when there were more.
-fn clip_get(text: &str) -> String {
-    let total = text.chars().count();
+/// The text `get` replies with, of `total` characters in all: at most MAX_GET_CHARS, saying so
+/// when there were more.
+fn clip_get(text: &str, total: usize) -> String {
+    let total = total.max(text.chars().count());
     if total <= MAX_GET_CHARS {
         return text.to_string();
     }
@@ -324,6 +325,8 @@ struct LastShot {
     frames: Frames,
     /// The picture's size in its own pixels, which x,y must lie in; None when x,y are window pixels.
     size: Option<(i32, i32)>,
+    /// Only the changed part was pictured: the next shot shows the whole window again.
+    cropped: bool,
 }
 
 #[derive(Default)]
@@ -640,10 +643,17 @@ fn read_failure_note(gone: bool, error: &str) -> String {
 /// Keep what a plain shot of the window left: its fingerprint, picture and where x,y lie. A picture
 /// of one control is saved under its own name and leaves all of that alone, so x,y and `unchanged`
 /// keep following the window's own shot.
-fn record_shot(shots: &mut HashMap<Hwnd, LastShot>, hwnd: Hwnd, control: bool, hash: u64, frame: Frame, frames: Frames, size: (i32, i32)) {
+fn record_shot(shots: &mut HashMap<Hwnd, LastShot>, hwnd: Hwnd, control: bool, shot: LastShot) {
     if !control {
-        shots.insert(hwnd, LastShot { hash, frame, frames, size: Some(size) });
+        shots.insert(hwnd, shot);
     }
+}
+
+/// Whether a plain shot can answer `unchanged`: the window looks as it did, and the last picture
+/// showed all of it. After a picture of only the changed part, the whole window is pictured again,
+/// so x,y mean its pixels once more.
+fn is_unchanged(last: &LastShot, hash: u64) -> bool {
+    last.hash == hash && !last.cropped
 }
 
 /// Whether x,y lie in a shot of `size` pixels; any point does when x,y are window pixels.
@@ -1278,14 +1288,9 @@ impl Service {
         }
     }
 
-    /// Where the agent's last shot of this window lies on screen now. Shots keep their place in the
-    /// window, so x,y still fit after the window moves, or while a minimized one is shown off screen.
-    fn shot_frames(&self, who: &str, tracked: &Tracked) -> Option<Frames> {
-        self.last_shot(who, tracked).map(|(frames, _)| frames)
-    }
-
-    /// The agent's last shot of this window: where it lies on screen now (see [`Self::shot_frames`])
-    /// and its size, which x,y must lie in (None when x,y are window pixels).
+    /// The agent's last shot of this window: where it lies on screen now, and its size, which x,y
+    /// must lie in (None when x,y are window pixels). Shots keep their place in the window, so x,y
+    /// still fit after the window moves, or while a minimized one is shown off screen.
     fn last_shot(&self, who: &str, tracked: &Tracked) -> Option<(Frames, Option<(i32, i32)>)> {
         let (kept, size) = self.agents.lock().unwrap().get(who).and_then(|a| a.shots.get(&tracked.hwnd).map(|s| (s.frames, s.size)))?;
         let (left, top, ..) = win::rect(tracked.hwnd);
@@ -1308,7 +1313,7 @@ impl Service {
         if let Some((x, y)) = is_point(word) {
             let (frames, size) = self.last_shot(who, tracked).ok_or("x,y are pixels in a shot: take one first")?;
             if let Some((w, h)) = size.filter(|_| !in_picture(size, x, y)) {
-                return Err(format!("refused: {word} is outside the last shot, which is {w}x{h}: x,y are pixels in that picture. Take a whole shot (without --changed or --region) to point elsewhere"));
+                return Err(format!("refused: {word} is outside the last shot, which is {w}x{h}: x,y are pixels in that picture. A plain shot of the whole window lets x,y point anywhere in it"));
             }
             let (x, y) = frames.to_screen(x, y);
             if !win::inside(tracked.hwnd, x, y) {
@@ -2439,7 +2444,7 @@ impl Service {
         if let Some(word) = target {
             let Target::Control(id) = self.resolve_for(word, who, tracked, view, |n| n.can.value)? else { return Err("type needs a control".into()) };
             let (node, rect) = self.locate(id, tracked, view)?;
-            if act::is_read_only(&node) {
+            if act::is_read_only(&node) && !node.can.range {
                 return Err(act::READ_ONLY.into());
             }
             self.cursor_on(who, flags, rect);
@@ -2551,9 +2556,9 @@ impl Service {
                     },
                 },
                 (Some(_), Some(hwnd)) => {
-                    // A text box keeps its caret where it was, at the start after its text was set:
-                    // typing adds to the end, as it does with --real.
-                    if act::is_text_box(hwnd) {
+                    // A rich text box keeps its caret where it was, often at the start: typing adds to
+                    // the end, as it does elsewhere.
+                    if act::is_rich_text(hwnd) {
                         act::caret_to_end(hwnd)?;
                     }
                     act::post_text_watched(hwnd, text, &self.stop, follow)
@@ -3107,12 +3112,17 @@ impl Service {
             },
             None => None,
         };
-        let frames = self.shot_frames(who, tracked);
+        let shot = self.last_shot(who, tracked);
+        let frames = shot.map(|(frames, _)| frames);
         let (offset, scale) = match (origin, frames) {
             (Some(rect), _) => ((rect.0 as f32, rect.1 as f32), 1.0_f32),
             (None, Some(frames)) => ((frames.x as f32, frames.y as f32), frames.scale),
             (None, None) => return Err("draw on a control, or take a shot first".into()),
         };
+        // Points in the last shot's pixels must lie in that picture, as for a click.
+        let picture = if origin.is_none() { shot.and_then(|(_, size)| size) } else { None };
+        let outside = |x: f32, y: f32| picture.is_some_and(|(w, h)| x < 0.0 || y < 0.0 || x > w as f32 || y > h as f32);
+        let refuse = |(w, h): (i32, i32)| format!("refused: the drawing reaches outside the last shot, which is {w}x{h}: x,y are pixels in that picture. A plain shot of the whole window lets x,y point anywhere in it");
 
         let mut strokes = Vec::new();
         let mut pressures = Vec::new();
@@ -3120,12 +3130,21 @@ impl Service {
             let (stroke, pressure) = motion::split_pressure(stroke.trim())?;
             let stroke = stroke.as_str();
             if let Some(shape) = motion::parse_shape(stroke)? {
-                let transformed = shape.with_flags(flags.fill, flags.close).transform(offset, scale);
+                let shape = shape.with_flags(flags.fill, flags.close);
+                if let Some(size) = picture
+                    && motion::generate_shape(&shape).iter().flatten().any(|p| outside(p.0, p.1))
+                {
+                    return Err(refuse(size));
+                }
+                let transformed = shape.transform(offset, scale);
                 strokes.extend(motion::generate_shape(&transformed));
             } else {
                 let mut points = Vec::new();
                 for word in stroke.split_whitespace() {
                     let (x, y) = is_point(word).ok_or(format!("'{word}' is not x,y"))?;
+                    if let Some(size) = picture.filter(|_| outside(x as f32, y as f32)) {
+                        return Err(refuse(size));
+                    }
                     points.push(match (origin, frames) {
                         (Some(rect), _) => (rect.0 + x, rect.1 + y),
                         (None, Some(frames)) => frames.to_screen(x, y),
@@ -3480,6 +3499,10 @@ impl Service {
         if let Some((seen, said)) = &view.blind
             && *seen == hash
         {
+            // Text read there gives x,y in window pixels, again.
+            if said.len() > 1 {
+                self.use_window_pixels(who, tracked.hwnd);
+            }
             return said.clone();
         }
         // The smallest control holding the area, so a picture of it covers the area and little else.
@@ -3502,24 +3525,29 @@ impl Service {
                 said.push(format!("\"{}\" {},{}", lines::clip(&text.text, 60), centre(tx, tw, left), centre(ty, th, top)));
             }
             said.push(format!("for drawings: {picture}"));
-            // These x,y are window pixels: clicks read them that way until the next shot.
-            let mut agents = self.agents.lock().unwrap();
-            let state = agents.entry(who.to_string()).or_default();
-            let frames = Frames { x: 0, y: 0, scale: 1.0 };
-            match state.shots.get_mut(&tracked.hwnd) {
-                Some(last) => {
-                    last.frames = frames;
-                    last.hash = 0;
-                    last.size = None;
-                }
-                None => {
-                    state.shots.insert(tracked.hwnd, LastShot { hash: 0, frame: Frame { w: 0, h: 0, pixels: Vec::new() }, frames, size: None });
-                }
-            }
+            self.use_window_pixels(who, tracked.hwnd);
             said
         };
         view.blind = Some((hash, said.clone()));
         said
+    }
+
+    /// x,y given as window pixels (read text's places): clicks read them that way until the next shot.
+    fn use_window_pixels(&self, who: &str, hwnd: Hwnd) {
+        let mut agents = self.agents.lock().unwrap();
+        let state = agents.entry(who.to_string()).or_default();
+        let frames = Frames { x: 0, y: 0, scale: 1.0 };
+        match state.shots.get_mut(&hwnd) {
+            Some(last) => {
+                last.frames = frames;
+                last.hash = 0;
+                last.size = None;
+                last.cropped = false;
+            }
+            None => {
+                state.shots.insert(hwnd, LastShot { hash: 0, frame: Frame { w: 0, h: 0, pixels: Vec::new() }, frames, size: None, cropped: false });
+            }
+        }
     }
 
     /// A table or grid as tab-separated rows, headers first, so a list of files or a data grid
@@ -3607,9 +3635,14 @@ impl Service {
         let node = &view.nodes[&id];
         // A text box with a window of its own is read whole with window messages: accessibility
         // can stop short of the end of a long one.
+        // Its own text only when it says at least as much: some editors take the name of a text box
+        // and answer with their caption.
+        let said = node.element.full_text();
         let own_window = Some(node.native).filter(|hwnd| act::is_text_box(*hwnd) && !win::draws_itself(tracked.hwnd));
-        let text = own_window.and_then(act::text_box_text).unwrap_or_else(|| node.element.full_text());
-        Ok(clip_get(&text))
+        match own_window.and_then(|hwnd| act::text_box_text(hwnd, MAX_GET_CHARS + 1)) {
+            Some((text, total)) if total >= said.chars().count() => Ok(clip_get(&text, total)),
+            _ => Ok(clip_get(&said, 0)),
+        }
     }
 
     fn capture_screen(&self, x: i32, y: i32, w: i32, h: i32) -> Result<Frame, String> {
@@ -3742,7 +3775,7 @@ impl Service {
         let mut agents = self.agents.lock().unwrap();
         let state = agents.entry(who.to_string()).or_default();
         let last = state.shots.get(&tracked.hwnd);
-        if control.is_none() && !flags.full && !flags.marks && !flags.rulers && last.is_some_and(|l| l.hash == hash) {
+        if control.is_none() && !flags.full && !flags.marks && !flags.rulers && last.is_some_and(|l| is_unchanged(l, hash)) {
             return Ok("unchanged".into());
         }
         let mut crop = None;
@@ -3773,7 +3806,7 @@ impl Service {
         };
         small.save(&path)?;
         let frames = Frames { x: origin.0 - left, y: origin.1 - top, scale: scale * units };
-        record_shot(&mut state.shots, tracked.hwnd, control.is_some(), hash, frame, frames, (small.w as i32, small.h as i32));
+        record_shot(&mut state.shots, tracked.hwnd, control.is_some(), LastShot { hash, frame, frames, size: Some((small.w as i32, small.h as i32)), cropped: crop.is_some() });
         // An agent taking pictures of a window it has never read is pointed to the cheaper way.
         let unread = if control.is_none() && !flags.marks && !state.seen.contains_key(&tracked.hwnd) { READ_FIRST } else { "" };
         let part = if crop.is_some() { " changed part" } else { "" };
@@ -4700,6 +4733,23 @@ mod tests {
         assert!(!in_picture(Some((48, 13)), -1, 0));
         // Text read from a window with no controls gives window pixels.
         assert!(in_picture(None, 300, 290));
+        // After a picture of the changed part, a plain shot of the same window is taken again in
+        // full rather than answered `unchanged`, so x,y can point anywhere in the window again.
+        let picture = |cropped: bool| LastShot { hash: 7, frame: Frame { w: 1, h: 1, pixels: vec![0; 4] }, frames: Frames { x: 0, y: 0, scale: 1.0 }, size: Some((48, 13)), cropped };
+        assert!(!is_unchanged(&picture(true), 7));
+        assert!(is_unchanged(&picture(false), 7));
+        assert!(!is_unchanged(&picture(false), 8), "the window changed");
+    }
+
+    #[test]
+    fn a_reply_cut_short_says_so() {
+        assert_eq!(clip_get("short", 5), "short");
+        let long = "x".repeat(MAX_GET_CHARS + 5);
+        let cut = clip_get(&long, MAX_GET_CHARS + 5);
+        assert!(cut.starts_with(&"x".repeat(MAX_GET_CHARS)));
+        assert!(cut.ends_with(&format!("[cut: the first {MAX_GET_CHARS} of {} characters]", MAX_GET_CHARS + 5)));
+        // A text box read only in part says how long it is in all.
+        assert!(clip_get(&"x".repeat(MAX_GET_CHARS + 1), 90_000).ends_with("of 90000 characters]"));
     }
 
     #[test]
@@ -4707,16 +4757,17 @@ mod tests {
         let window = Frames { x: 0, y: 0, scale: 1.5 };
         let frame = || Frame { w: 2, h: 2, pixels: vec![7; 16] };
         let mut shots = HashMap::new();
-        record_shot(&mut shots, 5, false, 42, frame(), window, (2, 2));
+        let shot = |hash: u64, frame: Frame, frames: Frames, size: (i32, i32)| LastShot { hash, frame, frames, size: Some(size), cropped: false };
+        record_shot(&mut shots, 5, false, shot(42, frame(), window, (2, 2)));
         // A control shot, with its own hash and origin, changes nothing about the window's shot.
-        record_shot(&mut shots, 5, true, 99, Frame { w: 1, h: 1, pixels: vec![1; 4] }, Frames { x: 300, y: 200, scale: 1.0 }, (1, 1));
+        record_shot(&mut shots, 5, true, shot(99, Frame { w: 1, h: 1, pixels: vec![1; 4] }, Frames { x: 300, y: 200, scale: 1.0 }, (1, 1)));
         let last = &shots[&5];
         assert_eq!((last.hash, last.frames, last.frame.w, last.size), (42, window, 2, Some((2, 2))));
         // So a plain shot of the unchanged window is still `unchanged`.
         assert!(shots.get(&5).is_some_and(|l| l.hash == 42));
         // With no window shot yet a control shot records nothing: x,y need a window shot.
         let mut none = HashMap::new();
-        record_shot(&mut none, 5, true, 99, frame(), window, (2, 2));
+        record_shot(&mut none, 5, true, shot(99, frame(), window, (2, 2)));
         assert!(none.is_empty());
         let a = shot::control_path("Claude", 3, 12);
         assert_ne!(a, shot::path_for("Claude", 3));

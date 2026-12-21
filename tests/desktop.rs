@@ -184,6 +184,18 @@ fn everything_on_a_real_desktop() {
     let field = ref_of(&dc(a, &["see", "--find", "hello"]).1, "hello");
     let (_, text) = dc(a, &["get", &field]);
     r.check("get returns a control's text", text == "hello there", &text);
+    let (ok, reply) = dc(a, &["clear", &field]);
+    let (_, text) = dc(a, &["get", &field]);
+    r.check("get on an emptied box returns nothing, not its name", ok && text.is_empty(), format!("{reply} | {text}"));
+    let (ok, reply) = dc(a, &["set", &field, "hello there"]);
+    r.check("and it takes text again", ok && form.wait_for("field hello there"), &reply);
+    for locked in ["#Locked", "#Notes"] {
+        for words in [vec!["set", locked, "changed"], vec!["clear", locked], vec!["type", locked, "typed"]] {
+            let (ok, reply) = dc(a, &words);
+            r.check(&format!("{} on read-only {locked} is refused", words[0]), !ok && reply.contains("read-only"), &reply);
+        }
+    }
+    r.check("and the read-only boxes keep their text", !form.text().contains("locked ") && !form.text().contains("notes "), form.text().lines().rev().take(3).collect::<Vec<_>>().join(" / "));
     let (ok, reply) = dc(a, &["select", "#Colour", "Green"]);
     r.check("select picks a dropdown entry", ok && form.wait_for("colour Green"), &reply);
     let row = ref_of(&dc(a, &["see", "--find", "Row 2"]).1, "Row 2");

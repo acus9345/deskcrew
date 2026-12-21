@@ -67,6 +67,16 @@ $field.Add_TextChanged({ Note "field $($field.Text)" })
 $field.Add_KeyDown({ Note "key $($_.KeyCode)" })
 $form.Controls.Add($field)
 
+$locked = New-Object System.Windows.Forms.TextBox
+$locked.Name = 'Locked'; $locked.Text = 'fixed'; $locked.ReadOnly = $true; $locked.Location = New-Object System.Drawing.Point(440, 180); $locked.Width = 180
+$locked.Add_TextChanged({ Note "locked $($locked.Text)" })
+$form.Controls.Add($locked)
+
+$notes = New-Object System.Windows.Forms.RichTextBox
+$notes.Name = 'Notes'; $notes.Text = 'note'; $notes.ReadOnly = $true; $notes.Location = New-Object System.Drawing.Point(440, 210); $notes.Size = New-Object System.Drawing.Size(180, 60)
+$notes.Add_TextChanged({ Note "notes $($notes.Text)" })
+$form.Controls.Add($notes)
+
 $combo = New-Object System.Windows.Forms.ComboBox
 $combo.Name = 'Colour'; $combo.DropDownStyle = 'DropDownList'; $combo.Location = New-Object System.Drawing.Point(310, 90)
 [void]$combo.Items.AddRange(@('Red', 'Green', 'Blue')); $combo.SelectedIndex = 0

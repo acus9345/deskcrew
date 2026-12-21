@@ -1059,6 +1059,11 @@ impl Element {
         unsafe { self.0.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).and_then(|p| p.SetValue(&value)).map_err(say) }
     }
 
+    /// Whether the control says its value cannot be changed; None when it could not be asked.
+    pub fn value_read_only_known(&self) -> Option<bool> {
+        unsafe { self.0.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).and_then(|p| p.CurrentIsReadOnly()) }.ok().map(|b| b.as_bool())
+    }
+
     pub fn value_read_only(&self) -> bool {
         unsafe { self.0.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).and_then(|p| p.CurrentIsReadOnly()) }
             .map(|b| b.as_bool())
@@ -1159,7 +1164,8 @@ impl Element {
     pub fn full_text(&self) -> String {
         unsafe {
             let body = self.0.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).and_then(|p| p.DocumentRange()).and_then(|r| r.GetText(MAX_TEXT)).ok().map(|b| b.to_string());
-            let value = self.0.GetCurrentPropertyValue(UIA_ValueValuePropertyId).ok().and_then(|v| BSTR::try_from(&v).ok()).map(|v| v.to_string());
+            // A control without a value reads as an empty one unless defaults are left out.
+            let value = self.0.GetCurrentPropertyValueEx(UIA_ValueValuePropertyId, true).ok().and_then(|v| BSTR::try_from(&v).ok()).map(|v| v.to_string());
             let kind = self.0.CurrentControlType().map(|k| k.0).unwrap_or(0);
             pick_text(body, value, kind, || text(self.0.CurrentName()))
         }
