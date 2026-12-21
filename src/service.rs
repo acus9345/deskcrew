@@ -2888,90 +2888,57 @@ impl Service {
         done
     }
 
-    /// Scroll the list or grid holding a control that cannot scroll itself into view, such as a
-    /// row of a classic list or a cell of a WinForms grid, until it shows: through the list's own
-    /// scrolling where it has it, or else by turning the wheel over it. A list it never shows in
-    /// is put back where it was.
+    /// Scroll the list holding a control that cannot scroll itself into view, such as a row of a
+    /// classic list, through the list's own scrolling until it shows. A list it never shows in
+    /// is put back where it was. Grids that only the wheel moves (WinForms) are left alone: their
+    /// cells out of view may never say where they are.
     fn scroll_into_view(&self, tracked: &Tracked, view: &View, id: u32) -> Reply {
         use std::cmp::Ordering::{Equal, Greater, Less};
-        const MOST_STEPS: usize = 100;
+        const MOST_STEPS: usize = 200;
         const CANNOT: &str = "that control cannot scroll into view: scroll the list it is in";
         let node = &view.nodes[&id];
+        let area = node.element.shown_within(&self.uia, tracked.hwnd);
+        let side = |rect: Bounds| area.and_then(|area| side_of(rect, area));
+        let at = || node.element.rect().ok().and_then(side);
         let Some(list) = node.element.scroller(&self.uia, tracked.hwnd) else {
             // Nothing scrolls it: in view already, or out of reach.
-            return if node.element.offscreen() { Err(CANNOT.into()) } else { Ok("show".into()) };
+            return if at() == Some(Equal) && !node.element.offscreen() { Ok("show".into()) } else { Err(CANNOT.into()) };
         };
-        let area = list.rect().ok().filter(|r| r.2 > 0 && r.3 > 0).ok_or(CANNOT)?;
-        let side = |rect: Bounds| side_of(rect, area);
-        let place = node.element.grid_place();
-        // Down, up, or both in turn when nothing tells which way it lies.
-        let ways: &[bool] = match node.element.rect_now().and_then(side) {
+        // Down, up, or both in turn when it has no place on screen to tell by.
+        let ways: &[bool] = match at() {
             Some(Equal) => return Ok("show".into()),
             Some(Greater) => &[true],
             Some(Less) => &[false],
-            // Out of view it has no place on screen: its row against the top row in view tells.
-            None => {
-                let in_view = |n: &&Node| side(n.rect) == Some(Equal) && (area.0..area.0 + area.2).contains(&act::centre(n.rect).0);
-                let grid = place.map(|(_, hwnd)| hwnd);
-                let top_row = view.nodes.values().filter(in_view).filter_map(|n| n.element.grid_place()).filter(|(_, hwnd)| Some(*hwnd) == grid).map(|(row, _)| row).min();
-                match (place, top_row) {
-                    (Some((row, _)), Some(top_row)) if row > top_row => &[true],
-                    (Some(_), Some(_)) => &[false],
-                    _ => &[true, false],
+            None => &[true, false],
+        };
+        let start = list.vertical_percent();
+        for &down in ways {
+            let mut last = start;
+            for _ in 0..MOST_STEPS {
+                if self.stop.load(Ordering::Relaxed) {
+                    return Err(STOPPED.into());
+                }
+                // A list at its end does not move, or refuses.
+                let moved = list.scroll(down, false, false).is_ok();
+                let now = list.vertical_percent();
+                if !moved || (now.is_some() && now == last) {
+                    break;
+                }
+                last = now;
+                match at() {
+                    Some(Equal) => return Ok("scroll".into()),
+                    // Past it: it lies the other way.
+                    Some(Less) if down => break,
+                    Some(Greater) if !down => break,
+                    _ => {}
                 }
             }
-        };
-        let (x, y) = act::centre(area);
-        let wheel = !list.scrolls_vertically();
-        let start = if wheel { None } else { list.vertical_percent() };
-        // Wheel notches turned so far, down counting below zero, to turn back if it never shows.
-        let mut turned = 0;
-        let found = 'ways: {
-            for &down in ways {
-                let mut last = start;
-                for _ in 0..MOST_STEPS {
-                    if self.stop.load(Ordering::Relaxed) {
-                        break 'ways Err(STOPPED.to_string());
-                    }
-                    if wheel {
-                        let notch = if down { -1 } else { 1 };
-                        if let Err(error) = act::post_wheel(tracked.hwnd, x, y, notch, false) {
-                            break 'ways Err(error);
-                        }
-                        turned += notch;
-                        thread::sleep(SETTLE_STEP);
-                    } else {
-                        // A list at its end does not move, or refuses.
-                        let scrolled = list.scroll(down, false, false).is_ok();
-                        let now = list.vertical_percent();
-                        if !scrolled || (now.is_some() && now == last) {
-                            break;
-                        }
-                        last = now;
-                    }
-                    match node.element.rect_now().and_then(side) {
-                        Some(Equal) => break 'ways Ok(if wheel { "wheel" } else { "scroll" }.to_string()),
-                        // Past it: the list moved the other way, or it lies the other way.
-                        Some(Less) if down => break,
-                        Some(Greater) if !down => break,
-                        _ => {}
-                    }
-                }
-            }
-            Err(CANNOT.to_string())
-        };
-        if found.is_err() {
-            match start {
-                Some(percent) => drop(list.set_vertical_percent(percent)),
-                // One notch at a time, as they were turned: some lists take a big turn as one.
-                None => {
-                    for _ in 0..turned.unsigned_abs() {
-                        let _ = act::post_wheel(tracked.hwnd, x, y, -turned.signum(), false);
-                    }
-                }
+            // Each way starts from where the list was, and it is left there if it never shows.
+            if let Some(percent) = start {
+                let _ = list.set_vertical_percent(percent);
             }
         }
-        found
+        Err(CANNOT.into())
     }
 
     fn point_of(&self, word: &str, who: &str, tracked: &Tracked, view: &mut View) -> Result<(i32, i32), String> {
@@ -3542,7 +3509,15 @@ impl Service {
             return None;
         }
         let (left, top, ..) = win::rect(tracked.hwnd);
-        let (x, y, w, h) = shot::change_at(change, (after.w, after.h), units, (left, top), self.last_shot(who, tracked).map(|(frames, _)| frames));
+        let last = self.last_shot(who, tracked);
+        let (x, y, w, h) = shot::change_at(change, (after.w, after.h), units, (left, top), last.map(|(frames, _)| frames));
+        // Outside a small last picture (shot --changed), x,y cannot point there: tell it in a
+        // plain shot, which lets them.
+        if let Some((_, size)) = last.filter(|(_, size)| !in_picture(*size, x, y)) {
+            let (x, y, w, h) = shot::in_shot(change, after.w, after.h);
+            let (sw, sh) = size.unwrap_or_default();
+            return Some(format!("controls unchanged; the picture changed at {x},{y} {w}x{h} of a plain shot, outside the last one ({sw}x{sh}): take a plain shot to point there"));
+        }
         Some(format!("controls unchanged; the picture changed at {x},{y} {w}x{h}"))
     }
 
@@ -3610,7 +3585,11 @@ impl Service {
             // Lines inside the table, by the top of their row: a grid whose cells are lines of their
             // own shows a row as one band of them.
             let mut bands: HashMap<i32, HashSet<&str>> = HashMap::new();
-            for inside in view.nodes.values().filter(|n| uia::encloses(node.rect, n.rect)) {
+            // By height alone: a last column cut off by the table's edge still belongs to its row.
+            let (top, bottom) = (node.rect.1, node.rect.1.saturating_add(node.rect.3));
+            let (left, right) = (node.rect.0, node.rect.0.saturating_add(node.rect.2));
+            let within = |r: &Bounds| r.3 > 0 && r.1 >= top && r.1.saturating_add(r.3) <= bottom && r.0 < right && r.0.saturating_add(r.2) > left && *r != node.rect;
+            for inside in view.nodes.values().filter(|n| within(&n.rect)) {
                 bands.entry(inside.rect.1).or_default().extend(std::iter::once(inside.parts.name.as_str()).chain(inside.parts.value.as_deref()));
             }
             let bands: Vec<HashSet<&str>> = bands.into_values().collect();
@@ -3804,7 +3783,7 @@ impl Service {
         let word = words.first();
         let control = word.and_then(|w| is_ref(w));
         // With -w naming the window, a word is a control in it, by name.
-        let named = word.filter(|w| is_ref(w).is_none() && flags.window.as_deref().is_some_and(|window| window != w.as_str()));
+        let named = word.filter(|w| is_ref(w).is_none() && flags.window.as_deref().is_some_and(|window| !window.eq_ignore_ascii_case(w)));
         // With a window the region is part of that window's picture. Without one, or with a
         // control, it is a part of the screen.
         let mut window_region = None;
@@ -4132,7 +4111,7 @@ impl Service {
                     let first = args.first().map(String::as_str);
                     let (spec, control) = match first {
                         // With -w naming the window, a word is a control in it.
-                        Some(w) if is_ref(w).is_some() || flags.window.as_deref().is_some_and(|window| window != w) => (flags.window.as_deref(), Some(w)),
+                        Some(w) if is_ref(w).is_some() || flags.window.as_deref().is_some_and(|window| !window.eq_ignore_ascii_case(w)) => (flags.window.as_deref(), Some(w)),
                         Some(w) => (Some(w), None),
                         None => (flags.window.as_deref(), None),
                     };

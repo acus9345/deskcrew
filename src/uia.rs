@@ -408,6 +408,14 @@ unsafe fn cells_of(el: &IUIAutomationElement) -> Option<(Vec<String>, IUIAutomat
 }
 
 /// True if `outer` holds all of `inner`.
+/// The part two boxes share; None when they share none.
+pub fn cut(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    let (left, top) = (a.0.max(b.0), a.1.max(b.1));
+    let right = (a.0 as i64 + a.2 as i64).min(b.0 as i64 + b.2 as i64);
+    let bottom = (a.1 as i64 + a.3 as i64).min(b.1 as i64 + b.3 as i64);
+    (right > left as i64 && bottom > top as i64).then(|| (left, top, (right - left as i64) as i32, (bottom - top as i64) as i32))
+}
+
 pub fn encloses(outer: (i32, i32, i32, i32), inner: (i32, i32, i32, i32)) -> bool {
     outer != inner
         && outer.0 <= inner.0
@@ -1124,57 +1132,46 @@ impl Element {
         unsafe { self.0.SetFocus().map_err(say) }
     }
 
-    /// The row of the grid this cell sits in, and the window that grid is drawn in.
-    pub fn grid_place(&self) -> Option<(i32, Hwnd)> {
-        unsafe {
-            let item = self.0.GetCurrentPatternAs::<IUIAutomationGridItemPattern>(UIA_GridItemPatternId).ok()?;
-            let row = item.CurrentRow().ok()?;
-            let hwnd = item.CurrentContainingGrid().ok()?.CurrentNativeWindowHandle().ok()?.0 as Hwnd;
-            (hwnd != 0).then_some((row, hwnd))
-        }
-    }
-
     /// Whether this control scrolls through accessibility, up and down.
     pub fn scrolls_vertically(&self) -> bool {
         unsafe { live_bool(&self.0, UIA_IsScrollPatternAvailablePropertyId) && live_bool(&self.0, UIA_ScrollVerticallyScrollablePropertyId) }
     }
 
-    /// The list, grid or pane above this control that scrolls it: the nearest one that scrolls
-    /// through accessibility, is a list or grid, or has a scroll bar of its own. None when the
-    /// window `top` comes first.
-    pub fn scroller(&self, auto: &Uia, top: Hwnd) -> Option<Element> {
-        const WS_VSCROLL: u32 = 0x0020_0000;
+    /// The controls above this one, nearest first, up to the window `top` (left out); none when
+    /// `top` is not above it.
+    fn above(&self, auto: &Uia, top: Hwnd) -> Vec<IUIAutomationElement> {
+        const MOST_LEVELS: usize = 32;
+        let mut out = Vec::new();
         unsafe {
-            let walker = auto.auto.ControlViewWalker().ok()?;
-            let mut at = walker.GetParentElement(&self.0).ok()?;
-            for _ in 0..8 {
-                let hwnd = at.CurrentNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0);
-                if hwnd == top {
-                    return None;
+            let Ok(walker) = auto.auto.ControlViewWalker() else { return out };
+            let mut at = self.0.clone();
+            while out.len() < MOST_LEVELS {
+                let Ok(parent) = walker.GetParentElement(&at) else { return Vec::new() };
+                if parent.CurrentNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0) == top {
+                    return out;
                 }
-                let kind = at.CurrentControlType().map(|k| k.0).unwrap_or(0);
-                // List, data grid, table and tree.
-                let list = matches!(kind, 50008 | 50028 | 50036 | 50023) || live_bool(&at, UIA_IsGridPatternAvailablePropertyId);
-                let element = Element(at.clone());
-                if list || element.scrolls_vertically() || (hwnd != 0 && crate::win::style(hwnd) & WS_VSCROLL != 0) {
-                    return Some(element);
-                }
-                at = walker.GetParentElement(&at).ok()?;
+                out.push(parent.clone());
+                at = parent;
             }
-            None
         }
+        Vec::new()
     }
 
-    /// Where this control is on screen now. A grid cell is asked for again through its grid:
-    /// some grids (WinForms) make new cells as they scroll, and the old one keeps no place.
-    pub fn rect_now(&self) -> Option<(i32, i32, i32, i32)> {
-        unsafe {
-            let fresh = self.0.GetCurrentPatternAs::<IUIAutomationGridItemPattern>(UIA_GridItemPatternId).ok().and_then(|item| {
-                let (row, column) = (item.CurrentRow().ok()?, item.CurrentColumn().ok()?);
-                item.CurrentContainingGrid().ok()?.GetCurrentPatternAs::<IUIAutomationGridPattern>(UIA_GridPatternId).ok()?.GetItem(row, column).ok()
-            });
-            fresh.unwrap_or_else(|| self.0.clone()).CurrentBoundingRectangle().map(rect_of).ok()
+    /// What scrolls this control into view: the nearest control above it that scrolls up and
+    /// down through accessibility. None when the window comes first.
+    pub fn scroller(&self, auto: &Uia, top: Hwnd) -> Option<Element> {
+        self.above(auto, top).into_iter().map(Element).find(Element::scrolls_vertically)
+    }
+
+    /// The part of the screen where this control can show: the boxes of the controls above it
+    /// and of the window `top`, cut to one another. None when they share no part.
+    pub fn shown_within(&self, auto: &Uia, top: Hwnd) -> Option<(i32, i32, i32, i32)> {
+        let mut area = crate::win::rect(top);
+        for parent in self.above(auto, top) {
+            let rect = unsafe { parent.CurrentBoundingRectangle() }.map(rect_of).ok()?;
+            area = cut(area, rect)?;
         }
+        Some(area)
     }
 
     /// Whether this control says it is out of view now.
@@ -1390,6 +1387,14 @@ fn grid_row_range(skip: usize, rows: usize, total_rows: usize) -> std::ops::Rang
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boxes_cut_to_the_part_they_share() {
+        assert_eq!(cut((0, 0, 100, 100), (50, 50, 100, 100)), Some((50, 50, 50, 50)));
+        assert_eq!(cut((0, 0, 100, 100), (20, 30, 10, 10)), Some((20, 30, 10, 10)));
+        assert_eq!(cut((0, 0, 10, 10), (10, 0, 10, 10)), None, "touching is not sharing");
+        assert_eq!(cut((0, 0, 10, 10), (0, 50, 10, 10)), None);
+    }
 
     #[test]
     fn an_empty_text_box_reads_empty_and_not_as_its_label() {

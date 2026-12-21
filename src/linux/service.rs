@@ -2647,7 +2647,7 @@ impl Service {
         let word = words.first();
         let control = word.and_then(|w| is_ref(w));
         // With -w naming the window, a word is a control in it, by name.
-        let named = word.filter(|w| is_ref(w).is_none() && flags.window.as_deref().is_some_and(|window| window != w.as_str()));
+        let named = word.filter(|w| is_ref(w).is_none() && flags.window.as_deref().is_some_and(|window| !window.eq_ignore_ascii_case(w)));
         let tracked = self.pick(who, if control.is_some() || named.is_some() { flags.window.as_deref() } else { word.map(String::as_str).or(flags.window.as_deref()) })?;
         let control = match named {
             Some(name) => match self.resolve(name, who, &tracked, &mut tracked.view.lock().unwrap())? {
@@ -2953,7 +2953,7 @@ impl Service {
                     let first = args.first().map(String::as_str);
                     let (spec, control) = match first {
                         // With -w naming the window, a word is a control in it.
-                        Some(w) if is_ref(w).is_some() || flags.window.as_deref().is_some_and(|window| window != w) => (flags.window.as_deref(), Some(w)),
+                        Some(w) if is_ref(w).is_some() || flags.window.as_deref().is_some_and(|window| !window.eq_ignore_ascii_case(w)) => (flags.window.as_deref(), Some(w)),
                         Some(w) => (Some(w), None),
                         None => (flags.window.as_deref(), None),
                     };
