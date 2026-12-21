@@ -890,6 +890,36 @@ pub fn is_rich_text(hwnd: Hwnd) -> bool {
     hwnd != 0 && win::class(hwnd).to_uppercase().contains("RICHEDIT")
 }
 
+/// A text box with a window of its own, plain or rich, which takes the edit box messages.
+pub fn is_text_box(hwnd: Hwnd) -> bool {
+    hwnd != 0 && win::class(hwnd).to_uppercase().contains("EDIT")
+}
+
+pub const READ_ONLY: &str = "that control is read-only";
+
+/// A text box that takes no typing: one that says so through accessibility, or a text box with a
+/// window of its own made read-only, which window messages would still change. A drop-down list
+/// reads as read-only too, but typing a letter there picks an item, so it is not counted.
+pub fn is_read_only(node: &Node) -> bool {
+    const ES_READONLY: u32 = 0x0800;
+    if node.parts.role == "combobox" {
+        return false;
+    }
+    let says = node.can.value && node.element.value_read_only();
+    says || (is_text_box(node.native) && win::style(node.native) & ES_READONLY != 0)
+}
+
+/// All the text of a text box with a window of its own, read with window messages: accessibility
+/// can stop short of the end of a long one. None if the window does not answer.
+pub fn text_box_text(hwnd: Hwnd) -> Option<String> {
+    const WM_GETTEXT: u32 = 0x000D;
+    const WM_GETTEXTLENGTH: u32 = 0x000E;
+    let length = usize::try_from(send(hwnd, WM_GETTEXTLENGTH, 0, 0).ok()?).ok()?;
+    let mut buffer = vec![0u16; length + 1];
+    let copied = usize::try_from(send(hwnd, WM_GETTEXT, buffer.len(), buffer.as_mut_ptr() as isize).ok()?).ok()?;
+    Some(String::from_utf16_lossy(&buffer[..copied.min(length)]))
+}
+
 /// A key's release, which has nowhere to go once its press closed the window, as Escape closes a
 /// dialog, and needs nowhere then.
 fn release(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> Result<(), String> {
@@ -930,6 +960,9 @@ fn replace_rich_text(hwnd: Hwnd, value: &str) -> Result<String, String> {
 }
 
 pub fn set(node: &Node, root: Hwnd, value: &str) -> Result<String, String> {
+    if is_read_only(node) && !node.can.range {
+        return Err(READ_ONLY.into());
+    }
     if win::is_qt(root)
         && node.can.value
         && !node.element.value_read_only()

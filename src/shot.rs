@@ -372,6 +372,27 @@ pub fn region_path(agent: &str, window: u32, (x, y, w, h): (i32, i32, i32, i32))
     home().join("shots").join(format!("{}-w{window}-r{x}_{y}_{w}x{h}.png", slug(agent)))
 }
 
+/// How long a picture is kept: one named for a window of an earlier service is never replaced.
+const SHOTS_KEPT: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Remove pictures older than a week from the shots folder, and only those: no other file, and
+/// nothing in folders inside it.
+pub fn prune_old() {
+    let Ok(entries) = std::fs::read_dir(home().join("shots")) else { return };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        let modified = meta.modified().ok().and_then(|at| now.duration_since(at).ok());
+        if is_old_picture(&entry.file_name().to_string_lossy(), meta.is_file(), modified) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn is_old_picture(name: &str, is_file: bool, age: Option<std::time::Duration>) -> bool {
+    is_file && name.to_ascii_lowercase().ends_with(".png") && age.is_some_and(|age| age > SHOTS_KEPT)
+}
+
 fn slug(agent: &str) -> String {
     agent.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect()
 }
@@ -480,6 +501,17 @@ mod tests {
 
     fn solid(w: u32, h: u32, value: u8) -> Frame {
         Frame { w, h, pixels: vec![value; (w * h * 4) as usize] }
+    }
+
+    #[test]
+    fn only_pictures_older_than_a_week_are_removed() {
+        let days = |n: u64| Some(std::time::Duration::from_secs(n * 24 * 60 * 60));
+        assert!(is_old_picture("Claude-Code-w3.png", true, days(8)));
+        assert!(is_old_picture("Claude-Code-w3-e12.PNG", true, days(30)));
+        assert!(!is_old_picture("Claude-Code-w3.png", true, days(6)), "this week's");
+        assert!(!is_old_picture("Claude-Code-w3.png", true, None), "a time that cannot be read");
+        assert!(!is_old_picture("notes.txt", true, days(30)), "not a picture");
+        assert!(!is_old_picture("kept.png", false, days(30)), "a folder");
     }
 
     #[test]

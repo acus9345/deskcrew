@@ -1610,8 +1610,15 @@ pub fn parent_and_id(hwnd: Hwnd) -> (Hwnd, i32) {
 pub fn self_drawn_button(hwnd: Hwnd) -> bool {
     const BS_TYPEMASK: u32 = 0x0F;
     const BS_OWNERDRAW: u32 = 0x0B;
-    let style = unsafe { GetWindowLongPtrW(raw(hwnd), windows_sys::Win32::UI::WindowsAndMessaging::GWL_STYLE) } as u32;
-    hwnd != 0 && class(hwnd).to_uppercase().contains("BUTTON") && style & BS_TYPEMASK == BS_OWNERDRAW
+    hwnd != 0 && class(hwnd).to_uppercase().contains("BUTTON") && style(hwnd) & BS_TYPEMASK == BS_OWNERDRAW
+}
+
+/// A window's style bits, or 0 for no window.
+pub fn style(hwnd: Hwnd) -> u32 {
+    if hwnd == 0 {
+        return 0;
+    }
+    unsafe { GetWindowLongPtrW(raw(hwnd), GWL_STYLE) as u32 }
 }
 
 /// Screen pixels per app unit. An app that predates high-DPI screens works in larger units than

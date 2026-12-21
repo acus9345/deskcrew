@@ -3173,6 +3173,8 @@ impl Service {
 
 pub fn run() {
     let Ok(listener) = Pipe::bind() else { return };
+    // Pictures named for windows of earlier services are never replaced: old ones go.
+    thread::spawn(crate::shot::prune_old);
     let service = Arc::new(Service {
         held: Mutex::new(HashMap::new()),
         real_input: Mutex::new(()),

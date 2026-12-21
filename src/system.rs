@@ -343,6 +343,94 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
+/// Whether a lower-case file name fits what `file find` was given: a pattern with `*` or `?`
+/// matches the whole name, anything else any part of it.
+fn name_fits(name: &str, wanted: &str) -> bool {
+    if !wanted.contains(['*', '?']) {
+        return name.contains(wanted);
+    }
+    let (name, pattern): (Vec<char>, Vec<char>) = (name.chars().collect(), wanted.chars().collect());
+    // The classic wildcard walk: on a mismatch, let the last `*` take one more letter.
+    let (mut at, mut want, mut star, mut taken) = (0, 0, None, 0);
+    while at < name.len() {
+        match pattern.get(want) {
+            Some('*') => {
+                star = Some(want);
+                taken = at;
+                want += 1;
+            }
+            Some(&letter) if letter == '?' || letter == name[at] => {
+                at += 1;
+                want += 1;
+            }
+            _ => match star {
+                Some(from) => {
+                    want = from + 1;
+                    taken += 1;
+                    at = taken;
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[want..].iter().all(|c| *c == '*')
+}
+
+/// A file's text: UTF-8 or UTF-16 by its byte order mark, UTF-8, UTF-16 without a mark, and
+/// otherwise the system's own code page on Windows. None for a file that is not text.
+fn file_text(bytes: &[u8]) -> Option<String> {
+    let utf16 = |bytes: &[u8], big: bool| {
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| if big { u16::from_be_bytes(*pair) } else { u16::from_le_bytes(*pair) }).collect();
+        String::from_utf16_lossy(&units)
+    };
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return Some(String::from_utf8_lossy(rest).into_owned());
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return Some(utf16(rest, false));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return Some(utf16(rest, true));
+    }
+    let head = &bytes[..bytes.len().min(4096)];
+    if head.contains(&0) {
+        // Plain text in UTF-16 without a mark has a zero beside nearly every Latin letter.
+        let zeros = |odd: usize| head.iter().skip(odd).step_by(2).filter(|b| **b == 0).count();
+        let (half, paired) = (head.len() / 2, bytes.len().is_multiple_of(2));
+        return match (zeros(0), zeros(1)) {
+            (even, odd) if paired && odd * 10 >= half * 4 && even * 10 < half => Some(utf16(bytes, false)),
+            (even, odd) if paired && even * 10 >= half * 4 && odd * 10 < half => Some(utf16(bytes, true)),
+            _ => None,
+        };
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text.to_string()),
+        Err(_) => Some(system_code_page(bytes)),
+    }
+}
+
+/// Text in the code page Windows uses for programs that are not Unicode, such as GBK on a Chinese
+/// system. Elsewhere, UTF-8 with the bytes that do not fit replaced.
+#[cfg(windows)]
+fn system_code_page(bytes: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
+    let Ok(length) = i32::try_from(bytes.len()) else { return String::from_utf8_lossy(bytes).into_owned() };
+    unsafe {
+        let needed = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), length, std::ptr::null_mut(), 0);
+        if needed <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), length, wide.as_mut_ptr(), needed);
+        String::from_utf16_lossy(&wide[..written.max(0) as usize])
+    }
+}
+
+#[cfg(not(windows))]
+fn system_code_page(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 fn find(root: &Path, wanted: &str, depth: usize, found: &mut Vec<String>) {
     if depth > MAX_FIND_DEPTH || found.len() >= MAX_FOUND {
         return;
@@ -351,7 +439,7 @@ fn find(root: &Path, wanted: &str, depth: usize, found: &mut Vec<String>) {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_lowercase();
-        if name.contains(wanted) {
+        if name_fits(&name, wanted) {
             found.push(path.display().to_string());
             if found.len() >= MAX_FOUND {
                 return;
@@ -392,11 +480,11 @@ fn file(words: &[String], force: bool, from: usize) -> Result<String, String> {
         }
         "read" => {
             let file = path(0)?;
-            let bytes = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            if bytes.iter().take(4096).any(|b| *b == 0) {
-                return Err(format!("{} is not text ({})", file.display(), size_text(bytes.len() as u64)));
+            if file.is_dir() {
+                return Err(format!("{} is a folder: file list shows what is in it", file.display()));
             }
-            let text = String::from_utf8_lossy(&bytes);
+            let bytes = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let text = file_text(&bytes).ok_or_else(|| format!("{} is not text ({})", file.display(), size_text(bytes.len() as u64)))?;
             let body: Vec<&str> = text.lines().skip(from).collect();
             Ok(cut(&body.join("\n")))
         }
@@ -422,7 +510,7 @@ fn file(words: &[String], force: bool, from: usize) -> Result<String, String> {
             let (root, wanted) = match rest {
                 [wanted] => (PathBuf::from("."), wanted),
                 [root, wanted, ..] => (PathBuf::from(root), wanted),
-                _ => return Err("file find [folder] name-part".into()),
+                _ => return Err("file find [folder] name-part or pattern such as *.txt".into()),
             };
             let mut found = Vec::new();
             find(&root, &wanted.to_lowercase(), 0, &mut found);
@@ -942,6 +1030,38 @@ mod tests {
     }
 
     #[test]
+    fn a_pattern_matches_the_whole_name_and_a_word_any_part() {
+        assert!(name_fits("notes.txt", "*.txt"));
+        assert!(name_fits("notes.txt", "note?.txt"));
+        assert!(name_fits("notes.txt", "*"));
+        assert!(name_fits("a.b.txt", "*.txt"));
+        assert!(name_fits("report-2026.txt", "report*2026*"));
+        assert!(!name_fits("notes.txt.bak", "*.txt"), "the whole name");
+        assert!(!name_fits("notes.md", "*.txt"));
+        assert!(!name_fits("note.txt", "note?.txt"), "? is one letter");
+        assert!(name_fits("notes.txt", "otes"), "no wildcard: any part");
+        assert!(name_fits("报告.txt", "*.txt"));
+    }
+
+    #[test]
+    fn file_text_reads_marks_utf16_and_the_system_code_page() {
+        let utf16 = |text: &str, big: bool| -> Vec<u8> { text.encode_utf16().flat_map(|u| if big { u.to_be_bytes() } else { u.to_le_bytes() }).collect() };
+        let marked = |mark: &[u8], body: Vec<u8>| [mark.to_vec(), body].concat();
+        // What PowerShell's Out-File writes: UTF-16 with its mark.
+        assert_eq!(file_text(&marked(&[0xFF, 0xFE], utf16("hello 你好\r\n", false))).as_deref(), Some("hello 你好\r\n"));
+        assert_eq!(file_text(&marked(&[0xFE, 0xFF], utf16("big", true))).as_deref(), Some("big"));
+        assert_eq!(file_text(&marked(&[0xEF, 0xBB, 0xBF], "marked".as_bytes().to_vec())).as_deref(), Some("marked"));
+        assert_eq!(file_text("plain 你好".as_bytes()).as_deref(), Some("plain 你好"));
+        // UTF-16 without a mark.
+        assert_eq!(file_text(&utf16("no mark here", false)).as_deref(), Some("no mark here"));
+        assert_eq!(file_text(&utf16("no mark here", true)).as_deref(), Some("no mark here"));
+        // A picture or program is not text.
+        assert_eq!(file_text(&[0x89, b'P', b'N', b'G', 0, 0, 0, 13, 1, 2, 3, 0, 0, 7]), None);
+        // Bytes that are not UTF-8 are read in the system's own code page, never refused.
+        assert!(file_text(&[0xC4, 0xE3, 0xBA, 0xC3]).is_some_and(|text| !text.is_empty()));
+    }
+
+    #[test]
     fn files_are_written_once_and_trashed_not_deleted() {
         let dir = std::env::temp_dir().join(format!("deskcrew-files-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -952,6 +1072,9 @@ mod tests {
         assert!(file(&words(&["append", &file_path, " world"]), false, 0).is_ok());
         assert_eq!(file(&words(&["read", &file_path]), false, 0).unwrap(), "hello world");
         assert!(file(&words(&["find", &dir.display().to_string(), "A.T"]), false, 0).unwrap().ends_with("a.txt"));
+        assert!(file(&words(&["find", &dir.display().to_string(), "*.txt"]), false, 0).unwrap().ends_with("a.txt"));
+        assert_eq!(file(&words(&["find", &dir.display().to_string(), "*.md"]), false, 0).unwrap(), "nothing found");
+        assert!(file(&words(&["read", &dir.display().to_string()]), false, 0).unwrap_err().contains("is a folder"));
         let _ = fs::remove_dir_all(&dir);
     }
 

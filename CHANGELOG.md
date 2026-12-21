@@ -6,6 +6,14 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Fixed (Windows):** `set`, `clear` and `type` on a read-only text box now reply `that control is read-only`. A classic or rich text box made read-only was changed anyway by `set` and `clear`, and `type` replied `ok` while typing nothing.
+- **Fixed (Windows):** `get` on an empty text box replied with the box's name; it now replies with nothing. A text box with a window of its own is read whole with window messages, and a reply cut at 20,000 characters now says so on its last line.
+- **Fixed (Windows):** `click x,y` and the other x,y actions after `shot --changed` or a `--region` shot took points outside that small picture as window pixels and pressed wherever they fell. They now refuse points outside the last picture.
+- **Fixed (Windows):** `type` into a classic text box after `set` added the text at the start; it now adds it at the end, as `--real` does.
+- **Fixed:** `file read` refused UTF-16 files, such as PowerShell's `Out-File`, as not text, and garbled files saved in the system's code page (Big5, GBK and others) on Windows. It now reads byte order marks, UTF-16 without a mark, and the system code page. On a folder it says it is one.
+- **Changed:** `file find` takes a pattern with `*` and `?` that matches the whole name, such as `*.txt`; a word without them still matches any part of a name.
+- **Changed:** pictures in the shots folder older than a week are removed when the service starts. Pictures of windows from earlier services were never replaced and piled up.
+
 ## [0.1.42] - 2026-12-19
 
 - **Fixed:** `quit` with no service running started one only to stop it; it now starts nothing and replies `no deskcrew service was running`. On Linux it no longer needs a display for that.

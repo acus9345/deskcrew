@@ -103,6 +103,16 @@ apps | screens | notifications [close] | clip [set "text"|clear] | status | resu
 cursor [off|ask|session|always] | quiet [on|off|status]
 Flags: -w win, --agent name, --expect "text", --fast, --force, --real (focus last resort), --mouse (cursor last resort). Ctrl+Alt+Esc stops all."#;
 
+/// The text `get` replies with: at most MAX_GET_CHARS characters, saying so when there were more.
+fn clip_get(text: &str) -> String {
+    let total = text.chars().count();
+    if total <= MAX_GET_CHARS {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(MAX_GET_CHARS).collect();
+    format!("{kept}\n[cut: the first {MAX_GET_CHARS} of {total} characters]")
+}
+
 /// Add text to the end of a control through the value it reports, for a control that takes no
 /// window messages. None if it has no value that can be set.
 fn append_value(node: &Node, root: Hwnd, text: &str) -> Option<Reply> {
@@ -312,6 +322,8 @@ struct LastShot {
     hash: u64,
     frame: Frame,
     frames: Frames,
+    /// The picture's size in its own pixels, which x,y must lie in; None when x,y are window pixels.
+    size: Option<(i32, i32)>,
 }
 
 #[derive(Default)]
@@ -628,10 +640,15 @@ fn read_failure_note(gone: bool, error: &str) -> String {
 /// Keep what a plain shot of the window left: its fingerprint, picture and where x,y lie. A picture
 /// of one control is saved under its own name and leaves all of that alone, so x,y and `unchanged`
 /// keep following the window's own shot.
-fn record_shot(shots: &mut HashMap<Hwnd, LastShot>, hwnd: Hwnd, control: bool, hash: u64, frame: Frame, frames: Frames) {
+fn record_shot(shots: &mut HashMap<Hwnd, LastShot>, hwnd: Hwnd, control: bool, hash: u64, frame: Frame, frames: Frames, size: (i32, i32)) {
     if !control {
-        shots.insert(hwnd, LastShot { hash, frame, frames });
+        shots.insert(hwnd, LastShot { hash, frame, frames, size: Some(size) });
     }
+}
+
+/// Whether x,y lie in a shot of `size` pixels; any point does when x,y are window pixels.
+fn in_picture(size: Option<(i32, i32)>, x: i32, y: i32) -> bool {
+    size.is_none_or(|(w, h)| x >= 0 && y >= 0 && x < w && y < h)
 }
 
 /// Whether a popup lies over or beside the window (within margin pixels), as menus and drop-downs do.
@@ -1264,9 +1281,15 @@ impl Service {
     /// Where the agent's last shot of this window lies on screen now. Shots keep their place in the
     /// window, so x,y still fit after the window moves, or while a minimized one is shown off screen.
     fn shot_frames(&self, who: &str, tracked: &Tracked) -> Option<Frames> {
-        let kept = self.agents.lock().unwrap().get(who).and_then(|a| a.shots.get(&tracked.hwnd).map(|s| s.frames))?;
+        self.last_shot(who, tracked).map(|(frames, _)| frames)
+    }
+
+    /// The agent's last shot of this window: where it lies on screen now (see [`Self::shot_frames`])
+    /// and its size, which x,y must lie in (None when x,y are window pixels).
+    fn last_shot(&self, who: &str, tracked: &Tracked) -> Option<(Frames, Option<(i32, i32)>)> {
+        let (kept, size) = self.agents.lock().unwrap().get(who).and_then(|a| a.shots.get(&tracked.hwnd).map(|s| (s.frames, s.size)))?;
         let (left, top, ..) = win::rect(tracked.hwnd);
-        Some(Frames { x: kept.x + left, y: kept.y + top, ..kept })
+        Some((Frames { x: kept.x + left, y: kept.y + top, ..kept }, size))
     }
 
     fn resolve(&self, word: &str, who: &str, tracked: &Tracked, view: &mut View) -> Result<Target, String> {
@@ -1283,7 +1306,10 @@ impl Service {
             return if view.nodes.contains_key(&id) { Ok(Target::Control(id)) } else { Err(format!("e{id} is gone: see")) };
         }
         if let Some((x, y)) = is_point(word) {
-            let frames = self.shot_frames(who, tracked).ok_or("x,y are pixels in a shot: take one first")?;
+            let (frames, size) = self.last_shot(who, tracked).ok_or("x,y are pixels in a shot: take one first")?;
+            if let Some((w, h)) = size.filter(|_| !in_picture(size, x, y)) {
+                return Err(format!("refused: {word} is outside the last shot, which is {w}x{h}: x,y are pixels in that picture. Take a whole shot (without --changed or --region) to point elsewhere"));
+            }
             let (x, y) = frames.to_screen(x, y);
             if !win::inside(tracked.hwnd, x, y) {
                 return Err(if win::minimized(tracked.hwnd) { MINIMIZED_POINT.into() } else { format!("refused: {word} is not on this window: x,y are pixels in its last shot") });
@@ -2328,6 +2354,9 @@ impl Service {
     fn set(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, word: &str, value: &str) -> Reply {
         let Target::Control(id) = self.resolve_for(word, who, tracked, view, |n| n.can.value || n.can.range)? else { return Err("set needs a control".into()) };
         let (node, rect) = self.locate(id, tracked, view)?;
+        if act::is_read_only(&node) && !node.can.range {
+            return Err(act::READ_ONLY.into());
+        }
         self.cursor_on(who, flags, rect);
         self.overlay.typing(who, value.chars().count());
         if flags.real {
@@ -2410,6 +2439,9 @@ impl Service {
         if let Some(word) = target {
             let Target::Control(id) = self.resolve_for(word, who, tracked, view, |n| n.can.value)? else { return Err("type needs a control".into()) };
             let (node, rect) = self.locate(id, tracked, view)?;
+            if act::is_read_only(&node) {
+                return Err(act::READ_ONLY.into());
+            }
             self.cursor_on(who, flags, rect);
             place = Some(act::centre(rect));
             hwnd = act::native_window(&node, tracked.hwnd);
@@ -2519,9 +2551,9 @@ impl Service {
                     },
                 },
                 (Some(_), Some(hwnd)) => {
-                    // A rich text box keeps its caret where it was, often at the start: typing adds to
-                    // the end, as it does elsewhere.
-                    if act::is_rich_text(hwnd) {
+                    // A text box keeps its caret where it was, at the start after its text was set:
+                    // typing adds to the end, as it does with --real.
+                    if act::is_text_box(hwnd) {
                         act::caret_to_end(hwnd)?;
                     }
                     act::post_text_watched(hwnd, text, &self.stop, follow)
@@ -3478,9 +3510,10 @@ impl Service {
                 Some(last) => {
                     last.frames = frames;
                     last.hash = 0;
+                    last.size = None;
                 }
                 None => {
-                    state.shots.insert(tracked.hwnd, LastShot { hash: 0, frame: Frame { w: 0, h: 0, pixels: Vec::new() }, frames });
+                    state.shots.insert(tracked.hwnd, LastShot { hash: 0, frame: Frame { w: 0, h: 0, pixels: Vec::new() }, frames, size: None });
                 }
             }
             said
@@ -3571,8 +3604,12 @@ impl Service {
         if view.nodes[&id].parts.states.contains(&"password") {
             return Err("that is a password field: its text stays hidden".into());
         }
-        let text = view.nodes[&id].element.full_text();
-        Ok(text.chars().take(MAX_GET_CHARS).collect())
+        let node = &view.nodes[&id];
+        // A text box with a window of its own is read whole with window messages: accessibility
+        // can stop short of the end of a long one.
+        let own_window = Some(node.native).filter(|hwnd| act::is_text_box(*hwnd) && !win::draws_itself(tracked.hwnd));
+        let text = own_window.and_then(act::text_box_text).unwrap_or_else(|| node.element.full_text());
+        Ok(clip_get(&text))
     }
 
     fn capture_screen(&self, x: i32, y: i32, w: i32, h: i32) -> Result<Frame, String> {
@@ -3736,7 +3773,7 @@ impl Service {
         };
         small.save(&path)?;
         let frames = Frames { x: origin.0 - left, y: origin.1 - top, scale: scale * units };
-        record_shot(&mut state.shots, tracked.hwnd, control.is_some(), hash, frame, frames);
+        record_shot(&mut state.shots, tracked.hwnd, control.is_some(), hash, frame, frames, (small.w as i32, small.h as i32));
         // An agent taking pictures of a window it has never read is pointed to the cheaper way.
         let unread = if control.is_none() && !flags.marks && !state.seen.contains_key(&tracked.hwnd) { READ_FIRST } else { "" };
         let part = if crop.is_some() { " changed part" } else { "" };
@@ -4245,6 +4282,8 @@ pub fn run() {
     // its original style/z-order/placement back, and a panic now restores windows before aborting.
     win::recover_ghost_targets();
     win::recover_no_activate();
+    // Pictures named for windows of earlier services are never replaced: old ones go.
+    thread::spawn(shot::prune_old);
     let earlier = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         win::release_all_foreground_locks();
@@ -4652,20 +4691,32 @@ mod tests {
     }
 
     #[test]
+    fn a_point_must_lie_in_the_last_shot() {
+        // A changed part of 48x13: its own pixels only.
+        assert!(in_picture(Some((48, 13)), 0, 0));
+        assert!(in_picture(Some((48, 13)), 47, 12));
+        assert!(!in_picture(Some((48, 13)), 48, 5), "past its right edge");
+        assert!(!in_picture(Some((48, 13)), 300, 290), "a point of the whole window");
+        assert!(!in_picture(Some((48, 13)), -1, 0));
+        // Text read from a window with no controls gives window pixels.
+        assert!(in_picture(None, 300, 290));
+    }
+
+    #[test]
     fn a_control_shot_leaves_the_window_shot_alone() {
         let window = Frames { x: 0, y: 0, scale: 1.5 };
         let frame = || Frame { w: 2, h: 2, pixels: vec![7; 16] };
         let mut shots = HashMap::new();
-        record_shot(&mut shots, 5, false, 42, frame(), window);
+        record_shot(&mut shots, 5, false, 42, frame(), window, (2, 2));
         // A control shot, with its own hash and origin, changes nothing about the window's shot.
-        record_shot(&mut shots, 5, true, 99, Frame { w: 1, h: 1, pixels: vec![1; 4] }, Frames { x: 300, y: 200, scale: 1.0 });
+        record_shot(&mut shots, 5, true, 99, Frame { w: 1, h: 1, pixels: vec![1; 4] }, Frames { x: 300, y: 200, scale: 1.0 }, (1, 1));
         let last = &shots[&5];
-        assert_eq!((last.hash, last.frames, last.frame.w), (42, window, 2));
+        assert_eq!((last.hash, last.frames, last.frame.w, last.size), (42, window, 2, Some((2, 2))));
         // So a plain shot of the unchanged window is still `unchanged`.
         assert!(shots.get(&5).is_some_and(|l| l.hash == 42));
         // With no window shot yet a control shot records nothing: x,y need a window shot.
         let mut none = HashMap::new();
-        record_shot(&mut none, 5, true, 99, frame(), window);
+        record_shot(&mut none, 5, true, 99, frame(), window, (2, 2));
         assert!(none.is_empty());
         let a = shot::control_path("Claude", 3, 12);
         assert_ne!(a, shot::path_for("Claude", 3));

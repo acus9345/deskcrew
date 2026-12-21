@@ -80,6 +80,24 @@ fn text(result: windows::core::Result<BSTR>) -> String {
     result.map(|s| s.to_string()).unwrap_or_default()
 }
 
+/// UIA control types of text boxes: an edit box and a document.
+const EDIT_KIND: i32 = 50004;
+const DOCUMENT_KIND: i32 = 50030;
+
+/// What a control's text is, from its document `body`, its `value` (each None when it has none)
+/// and its UIA control type: the first that holds text, else its name. An empty text box is
+/// empty: its name is only its label.
+fn pick_text(body: Option<String>, value: Option<String>, kind: i32, name: impl FnOnce() -> String) -> String {
+    if let Some(body) = body.as_ref().filter(|b| !b.is_empty()) {
+        return body.clone();
+    }
+    if let Some(value) = value.as_ref().filter(|v| !v.is_empty()) {
+        return value.clone();
+    }
+    let text_box = matches!(kind, EDIT_KIND | DOCUMENT_KIND);
+    if text_box && (body.is_some() || value.is_some()) { String::new() } else { name() }
+}
+
 fn flag(result: windows::core::Result<windows::core::BOOL>) -> bool {
     result.map(|b| b.as_bool()).unwrap_or(false)
 }
@@ -1136,20 +1154,14 @@ impl Element {
         }
     }
 
-    /// All of a control's text: its document, then its value, then its name.
+    /// All of a control's text: its document, then its value, then its name. An empty text box
+    /// gives an empty string, not its name.
     pub fn full_text(&self) -> String {
         unsafe {
-            if let Ok(pattern) = self.0.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-                && let Ok(body) = pattern.DocumentRange().and_then(|r| r.GetText(MAX_TEXT))
-                    && !body.is_empty() {
-                        return body.to_string();
-                    }
-            if let Ok(value) = self.0.GetCurrentPropertyValue(UIA_ValueValuePropertyId)
-                && let Ok(value) = BSTR::try_from(&value)
-                    && !value.is_empty() {
-                        return value.to_string();
-                    }
-            text(self.0.CurrentName())
+            let body = self.0.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).and_then(|p| p.DocumentRange()).and_then(|r| r.GetText(MAX_TEXT)).ok().map(|b| b.to_string());
+            let value = self.0.GetCurrentPropertyValue(UIA_ValueValuePropertyId).ok().and_then(|v| BSTR::try_from(&v).ok()).map(|v| v.to_string());
+            let kind = self.0.CurrentControlType().map(|k| k.0).unwrap_or(0);
+            pick_text(body, value, kind, || text(self.0.CurrentName()))
         }
     }
 
@@ -1272,6 +1284,22 @@ fn grid_row_range(skip: usize, rows: usize, total_rows: usize) -> std::ops::Rang
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_text_box_reads_empty_and_not_as_its_label() {
+        let some = |text: &str| Some(text.to_string());
+        let name = || "Name".to_string();
+        assert_eq!(pick_text(None, some(""), EDIT_KIND, name), "", "an emptied edit box");
+        assert_eq!(pick_text(some(""), some(""), DOCUMENT_KIND, name), "", "an empty rich text box");
+        assert_eq!(pick_text(some(""), None, DOCUMENT_KIND, name), "", "an empty document");
+        assert_eq!(pick_text(None, some("abc"), EDIT_KIND, name), "abc");
+        assert_eq!(pick_text(some("body"), some("value"), EDIT_KIND, name), "body", "the document first");
+        assert_eq!(pick_text(some(""), some("value"), EDIT_KIND, name), "value");
+        assert_eq!(pick_text(None, None, EDIT_KIND, name), "Name", "a box that cannot be read");
+        // Anything else keeps its name as its text: a label, a button, a list item.
+        assert_eq!(pick_text(None, some(""), 50000, name), "Name", "a button with an empty value");
+        assert_eq!(pick_text(None, None, 50020, name), "Name", "a label");
+    }
 
     #[test]
     fn a_window_closing_mid_read_is_told_apart_from_other_refusals() {

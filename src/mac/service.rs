@@ -2511,6 +2511,8 @@ fn watch_stop_keys() {
 
 pub fn run() {
     let Ok(listener) = Pipe::bind() else { return };
+    // Pictures named for windows of earlier services are never replaced: old ones go.
+    thread::spawn(crate::shot::prune_old);
     let (overlay, inbox) = Overlay::new();
     let service = Arc::new(Service {
         held: Mutex::new(HashMap::new()),
