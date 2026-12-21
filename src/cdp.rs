@@ -3074,11 +3074,7 @@ fn self_step(page: &mut PageState, who: &str, ws_url: &str, verb: &str, flags: &
                 }
                 let now = Instant::now();
                 if now >= deadline {
-                    return Err(if gone {
-                        format!("timed out waiting for '{wanted}' to disappear")
-                    } else {
-                        format!("timed out waiting for '{wanted}'")
-                    });
+                    return Err(lines::wait_timed_out(wanted, gone));
                 }
                 sleep_stoppable(WAIT_STEP.min(deadline - now), stop)?;
             }

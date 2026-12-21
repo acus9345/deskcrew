@@ -6,12 +6,12 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- **Fixed:** when an action changed no control, the reply `the picture changed at x,y wxh` gave window pixels, which differ from the pixels of a shot on a scaled display (1.5 times as large at 150%) and on macOS. It now gives the pixels of a plain shot of the window, where `click x,y` and `--region` point.
-- **Fixed:** `wait "text" --gone` replied `ok found`; it now replies `ok gone`, and times out with `timed out waiting for 'text' to go`.
-- **Fixed (Windows):** `show` by name now finds controls scrolled out of view, which only `see -a` lists, and a grid cell by its text. A row or cell that cannot scroll itself into view, as in a classic list or a WinForms grid, is brought into view by scrolling its list, or by the mouse wheel sent in the background.
-- **Fixed:** a `do` of several steps that failed on its first step left out `failed at step 1:`.
+- **Fixed:** when an action changed no control, the reply `the picture changed at x,y wxh` gave window pixels, which differ from the pixels of a shot on a scaled display (1.5 times as large at 150%) and on macOS. It now gives the place as `click x,y` reads it: in the agent's last shot of the window, or in a plain shot when there is none yet.
+- **Fixed:** `wait "text" --gone` replied `ok found`; it now replies `ok gone`, and times out with `timed out waiting for 'text' to go`, as over CDP too.
+- **Fixed (Windows):** `show` by name now finds controls scrolled out of view, which only `see -a` lists, and a grid cell by its text. A row or cell that cannot scroll itself into view, as in a classic list or a WinForms grid, is brought into view by scrolling its list, or by the mouse wheel sent in the background, and the list is put back if it never shows. A control in view that no list holds no longer gets `cannot scroll into view`.
+- **Fixed:** a `do` of several steps (or a step with `--expect`) that failed on its first step left out `failed at step 1:`.
 - **Fixed (Windows):** `see` said every row of a WinForms grid was off screen, and listed blank rows for a list view it could not read. Rows in view are no longer counted, and rows with no text are left out.
-- **Fixed:** `shot Name -w Window` took the control's name as a window; with `-w` a word is now a control in that window, by name or ref.
+- **Fixed:** `shot Name -w Window` took the control's name as a window; with `-w` a word other than the window's own name is now a control in that window, by name or ref.
 - **Fixed:** `file copy` and `file move` into a folder that does not exist replied with a bare system error. They now name the missing folder or file, and other errors name both paths.
 - **Changed (Windows):** `see` marks read-only text boxes `[read-only]`.
 - **Changed:** a `do` whose steps did nothing, such as a refusal, a control not found, `uncheck` on a box already off or a mistyped step, no longer waits for the window to settle: such replies come about half a second sooner.

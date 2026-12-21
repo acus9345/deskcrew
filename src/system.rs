@@ -531,11 +531,13 @@ fn file(words: &[String], force: bool, from: usize) -> Result<String, String> {
         }
         "copy" | "move" => {
             let (from_path, to) = (path(0)?, path(1)?);
-            if from_path.symlink_metadata().is_err() {
-                return Err(format!("{} does not exist", from_path.display()));
+            match from_path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("{} does not exist", from_path.display())),
+                Err(e) => return Err(format!("{}: {e}", from_path.display())),
+                Ok(_) => {}
             }
             // A path ending in a slash names a folder, which must be there.
-            if rest[1].ends_with(['/', '\\']) && !to.is_dir() {
+            if rest[1].chars().last().is_some_and(std::path::is_separator) && !to.is_dir() {
                 return Err(format!("the folder {} does not exist", to.display()));
             }
             let to = if to.is_dir() { to.join(from_path.file_name().ok_or("that path has no file name")?) } else { to };

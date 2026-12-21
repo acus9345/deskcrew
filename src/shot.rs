@@ -466,6 +466,20 @@ pub fn in_shot((x, y, w, h): (u32, u32, u32, u32), frame_w: u32, frame_h: u32) -
     (at(x), at(y), at(w).max(1), at(h).max(1))
 }
 
+/// A part of a window's picture, given in its own pixels, as x,y point at it now: through the
+/// agent's last shot of the window (`frames`: its top left on screen and screen pixels per
+/// picture pixel, or window pixels after `see` read text), or else in a plain shot of it.
+/// `units` are screen pixels per pixel of the window's picture, `origin` its top left on screen.
+pub fn change_at(change: (u32, u32, u32, u32), frame: (u32, u32), units: f32, origin: (i32, i32), frames: Option<Frames>) -> (i32, i32, i32, i32) {
+    let Some(frames) = frames.filter(|f| f.scale.is_finite() && f.scale > 0.0) else {
+        return in_shot(change, frame.0, frame.1);
+    };
+    let units = if units.is_finite() && units > 0.0 { units } else { 1.0 };
+    let at = |start: i32, value: u32, from: i32| ((start as f32 + value as f32 * units - from as f32) / frames.scale).round() as i32;
+    let size = |value: u32| ((value as f32 * units / frames.scale).round() as i32).max(1);
+    (at(origin.0, change.0, frames.x), at(origin.1, change.1, frames.y), size(change.2), size(change.3))
+}
+
 /// A region given in the pixels of a shot, as the box of the full picture it covers, cut to the
 /// picture. None when no part of it is in the picture.
 #[cfg(windows)]
@@ -604,6 +618,20 @@ mod tests {
         assert_eq!(in_shot((94, 255, 94, 10), 640, 520), (94, 255, 94, 10));
         // A wide window is shrunk to fit, and so is the place.
         assert_eq!(in_shot((200, 100, 40, 2), 2712, 1000), (100, 50, 20, 1));
+        // With no shot yet, that is where a first plain shot will put it.
+        assert_eq!(change_at((94, 255, 94, 10), (640, 520), 1.5, (100, 50), None), (94, 255, 94, 10));
+        // A plain shot of a window drawn at half the screen's pixels (150%): its own pixels.
+        let plain = Frames { x: 100, y: 50, scale: 1.5 };
+        assert_eq!(change_at((94, 255, 94, 10), (640, 520), 1.5, (100, 50), Some(plain)), (94, 255, 94, 10));
+        // A shrunk shot of a wide window.
+        let shrunk = Frames { x: 0, y: 0, scale: 2.0 };
+        assert_eq!(change_at((200, 100, 40, 2), (2712, 1000), 1.0, (0, 0), Some(shrunk)), (100, 50, 20, 1));
+        // Window pixels, after `see` read text where no control is: screen pixels from the window.
+        let window = Frames { x: 100, y: 50, scale: 1.0 };
+        assert_eq!(change_at((94, 255, 94, 10), (640, 520), 1.5, (100, 50), Some(window)), (141, 383, 141, 15));
+        // A changed part shot from 300,200 of the window, in its own pixels.
+        let part = Frames { x: 400, y: 250, scale: 1.0 };
+        assert_eq!(change_at((310, 210, 5, 5), (640, 520), 1.0, (100, 50), Some(part)), (10, 10, 5, 5));
     }
 
     #[test]

@@ -599,7 +599,7 @@ unsafe fn walk(
                     control_id,
                     parts,
                     rect: el.CachedBoundingRectangle().map(rect_of).unwrap_or_default(),
-                    native: el.CachedNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0),
+                    native,
                     can,
                     element: Element(el.clone()),
                 });
@@ -730,7 +730,8 @@ unsafe fn walk_live(
                     return;
                 }
                 let mut states = Vec::new();
-                if !flag(el.CurrentIsEnabled()) {
+                let enabled = flag(el.CurrentIsEnabled());
+                if !enabled {
                     states.push("disabled");
                 }
                 match live_i32(el, UIA_ToggleToggleStatePropertyId) {
@@ -755,7 +756,7 @@ unsafe fn walk_live(
                     states.push("password");
                 }
                 let native = el.CurrentNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0);
-                if read_only_box(role, flag(el.CurrentIsEnabled()), can.value && live_bool(el, UIA_ValueIsReadOnlyPropertyId), native) {
+                if read_only_box(role, enabled, can.value && live_bool(el, UIA_ValueIsReadOnlyPropertyId), native) {
                     states.push("read-only");
                 }
                 let has_text_pattern = live_bool(el, UIA_IsTextPatternAvailablePropertyId);
@@ -791,7 +792,7 @@ unsafe fn walk_live(
                     control_id,
                     parts,
                     rect: el.CurrentBoundingRectangle().map(rect_of).unwrap_or_default(),
-                    native: el.CurrentNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0),
+                    native,
                     can,
                     element: Element(el.clone()),
                 });
@@ -1138,22 +1139,58 @@ impl Element {
         unsafe { live_bool(&self.0, UIA_IsScrollPatternAvailablePropertyId) && live_bool(&self.0, UIA_ScrollVerticallyScrollablePropertyId) }
     }
 
-    /// The control with a window of its own that this one is drawn in, such as the list of a
-    /// row or the grid of a cell, and that window: itself when it has one.
-    pub fn host(&self, auto: &Uia) -> Option<(Element, Hwnd)> {
+    /// The list, grid or pane above this control that scrolls it: the nearest one that scrolls
+    /// through accessibility, is a list or grid, or has a scroll bar of its own. None when the
+    /// window `top` comes first.
+    pub fn scroller(&self, auto: &Uia, top: Hwnd) -> Option<Element> {
+        const WS_VSCROLL: u32 = 0x0020_0000;
         unsafe {
             let walker = auto.auto.ControlViewWalker().ok()?;
-            let mut at = self.0.clone();
-            for _ in 0..6 {
-                if let Ok(handle) = at.CurrentNativeWindowHandle()
-                    && handle.0 as Hwnd != 0
-                {
-                    return Some((Element(at), handle.0 as Hwnd));
+            let mut at = walker.GetParentElement(&self.0).ok()?;
+            for _ in 0..8 {
+                let hwnd = at.CurrentNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0);
+                if hwnd == top {
+                    return None;
+                }
+                let kind = at.CurrentControlType().map(|k| k.0).unwrap_or(0);
+                // List, data grid, table and tree.
+                let list = matches!(kind, 50008 | 50028 | 50036 | 50023) || live_bool(&at, UIA_IsGridPatternAvailablePropertyId);
+                let element = Element(at.clone());
+                if list || element.scrolls_vertically() || (hwnd != 0 && crate::win::style(hwnd) & WS_VSCROLL != 0) {
+                    return Some(element);
                 }
                 at = walker.GetParentElement(&at).ok()?;
             }
             None
         }
+    }
+
+    /// Where this control is on screen now. A grid cell is asked for again through its grid:
+    /// some grids (WinForms) make new cells as they scroll, and the old one keeps no place.
+    pub fn rect_now(&self) -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            let fresh = self.0.GetCurrentPatternAs::<IUIAutomationGridItemPattern>(UIA_GridItemPatternId).ok().and_then(|item| {
+                let (row, column) = (item.CurrentRow().ok()?, item.CurrentColumn().ok()?);
+                item.CurrentContainingGrid().ok()?.GetCurrentPatternAs::<IUIAutomationGridPattern>(UIA_GridPatternId).ok()?.GetItem(row, column).ok()
+            });
+            fresh.unwrap_or_else(|| self.0.clone()).CurrentBoundingRectangle().map(rect_of).ok()
+        }
+    }
+
+    /// Whether this control says it is out of view now.
+    pub fn offscreen(&self) -> bool {
+        unsafe { live_bool(&self.0, UIA_IsOffscreenPropertyId) }
+    }
+
+    /// How far down this control is scrolled, in percent; None when it does not say.
+    pub fn vertical_percent(&self) -> Option<f64> {
+        unsafe { self.0.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId).and_then(|p| p.CurrentVerticalScrollPercent()).ok() }
+    }
+
+    /// Scroll this control down to `percent`, leaving it where it is sideways.
+    pub fn set_vertical_percent(&self, percent: f64) -> Result<(), String> {
+        // UIA_ScrollPatternNoScroll: not sideways.
+        unsafe { self.0.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId).and_then(|p| p.SetScrollPercent(-1.0, percent)).map_err(say) }
     }
 
     pub fn bring_into_view(&self) -> Result<(), String> {

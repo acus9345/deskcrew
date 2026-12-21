@@ -29,7 +29,7 @@ use std::{
 pub const HELP: &str = "\
 deskcrew: background macOS & CDP browser control. Read once (`see`), batch steps (`do`).
 windows [filter] | see [win] [-f] [-a] [--find w] [--from N] | get e3 | table e3 [--from N]
-shot [win|e3] [-f] [--marks] [--rulers] [--screen [-a]] [--region x,y,w,h] [--changed] [--edge N]
+shot [win|e3|name -w win] [-f] [--marks] [--rulers] [--screen [-a]] [--region x,y,w,h] [--changed] [--edge N]
 click e3 [e4..]|\"Name\"|x,y [--right|--double|--triple|--middle|--back|--forward] [--with ctrl+shift] [--hold ms]
 hover e3|x,y | check|uncheck|toggle|expand|collapse|clear|show e3 | is e3 on|off|open|closed|selected|enabled|disabled
 set e3 \"val\" | type [e3] \"text\" [--paste] | key enter [--hold ms] | select e3 \"Item\" | pick-file \"path\"
@@ -1706,9 +1706,8 @@ impl Service {
         Ok(route)
     }
 
-    /// Where the window's picture changed since `before`, in the pixels of a plain shot of it
-    /// (where x,y point), ignoring a caret.
-    fn picture_change(&self, tracked: &Tracked, size: (i32, i32), (before, units): &(Frame, f32)) -> Option<String> {
+    /// Where the window's picture changed since `before`, as x,y point at it, ignoring a caret.
+    fn picture_change(&self, who: &str, tracked: &Tracked, size: (i32, i32), (before, units): &(Frame, f32)) -> Option<String> {
         let (after, _) = capture::window(tracked.window, size).ok()?;
         let change = after.changed_from(before)?;
         // Smaller than a caret in points, whatever the display's pixels per point.
@@ -1716,7 +1715,8 @@ impl Service {
         if points(change.2) < LEAST_CHANGE as i32 || points(change.3) < LEAST_CHANGE as i32 {
             return None;
         }
-        let (x, y, w, h) = crate::shot::in_shot(change, after.w, after.h);
+        let (left, top, ..) = self.window_of(tracked).ok()?.rect;
+        let (x, y, w, h) = crate::shot::change_at(change, (after.w, after.h), *units, (left, top), self.shot_frames(who, tracked));
         Some(format!("controls unchanged; the picture changed at {x},{y} {w}x{h}"))
     }
 
@@ -1759,7 +1759,7 @@ impl Service {
         }
         // Steps that only waited, or found nothing to do, leave nothing to settle or to look for;
         // neither does a first step that failed, whose error is the whole reply.
-        let idle = routes.iter().all(|r| lines::idle_route(r));
+        let idle = routes.iter().all(|r| lines::idle_route(r)) && (failure.is_none() || routes.is_empty());
         let settled = if idle { Ok(()) } else { self.settle(&tracked, view) };
         let mut out = vec![if routes.len() > 1 { format!("ok {} steps", routes.len()) } else { format!("ok {}", routes.first().map_or("", String::as_str)) }];
         match settled {
@@ -1772,7 +1772,7 @@ impl Service {
                 if complete {
                     self.remember(who, tracked.window, view.lines.clone());
                 }
-                let picture = if nothing && !idle { picture_before.as_ref().map(|b| self.picture_change(&tracked, size, b)) } else { None };
+                let picture = if nothing && !idle { picture_before.as_ref().map(|b| self.picture_change(who, &tracked, size, b)) } else { None };
                 match picture {
                     Some(Some(note)) => out.push(note),
                     Some(None) => out.push("nothing changed, on screen either".into()),
@@ -2001,7 +2001,7 @@ impl Service {
         let word = words.first();
         let control = word.and_then(|w| is_ref(w));
         // With -w naming the window, a word is a control in it, by name.
-        let named = word.filter(|w| is_ref(w).is_none() && flags.window.is_some());
+        let named = word.filter(|w| is_ref(w).is_none() && flags.window.as_deref().is_some_and(|window| window != w.as_str()));
         let tracked = self.pick(who, if control.is_some() || named.is_some() { flags.window.as_deref() } else { word.map(String::as_str).or(flags.window.as_deref()) })?;
         let control = match named {
             Some(name) => match self.resolve(name, who, &tracked, &mut tracked.view.lock().unwrap())? {
@@ -2284,7 +2284,7 @@ impl Service {
                     let first = args.first().map(String::as_str);
                     let (spec, control) = match first {
                         // With -w naming the window, a word is a control in it.
-                        Some(w) if is_ref(w).is_some() || flags.window.is_some() => (flags.window.as_deref(), Some(w)),
+                        Some(w) if is_ref(w).is_some() || flags.window.as_deref().is_some_and(|window| window != w) => (flags.window.as_deref(), Some(w)),
                         Some(w) => (Some(w), None),
                         None => (flags.window.as_deref(), None),
                     };

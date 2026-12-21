@@ -97,6 +97,13 @@ foreach ($i in 1..30) { [void]$rows.Items.Add("Row $i") }
 $rows.Add_SelectedIndexChanged({ Note "row $($rows.SelectedItem)" })
 $form.Controls.Add($rows)
 
+# A grid of 60 rows with room for two: its cells cannot scroll themselves into view.
+$plums = New-Object System.Windows.Forms.DataGridView
+$plums.Name = 'Plums'; $plums.AccessibleName = 'Plums'; $plums.ColumnCount = 2; $plums.AllowUserToAddRows = $false; $plums.RowHeadersVisible = $false
+$plums.Location = New-Object System.Drawing.Point(440, 340); $plums.Size = New-Object System.Drawing.Size(180, 75)
+foreach ($i in 1..60) { [void]$plums.Rows.Add("Plum $i", "$i") }
+$form.Controls.Add($plums)
+
 # A canvas: no accessibility actions at all, only mouse events.
 $pad = New-Object System.Windows.Forms.Panel
 $pad.Name = 'Pad'; $pad.BackColor = [System.Drawing.Color]::FromArgb(250, 240, 0)
