@@ -6,6 +6,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.44] - 2026-12-22
+
 - **Fixed:** when an action changed no control, the reply `the picture changed at x,y wxh` gave window pixels, which differ from the pixels of a shot on a scaled display (1.5 times as large at 150%) and on macOS. It now gives the place as `click x,y` reads it: in the agent's last shot of the window, or in a plain shot when there is none yet or the place is outside the last one.
 - **Fixed:** `wait "text" --gone` replied `ok found`; it now replies `ok gone`, and times out with `timed out waiting for 'text' to go`, as over CDP too.
 - **Fixed (Windows):** `show` by name now finds controls scrolled out of view, which only `see -a` lists, and a grid cell by its text. A row that cannot scroll itself into view, as in a classic list, is brought into view by scrolling its list, which is put back if the row never shows. A control in view that no list holds no longer gets `cannot scroll into view`. Cells of grids that only the mouse wheel moves, such as a WinForms grid, still reply `cannot scroll into view`.
