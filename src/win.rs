@@ -88,6 +88,11 @@ pub fn minimized(hwnd: Hwnd) -> bool {
     unsafe { IsIconic(raw(hwnd)) != 0 }
 }
 
+/// The window is open but was minimized or hidden, as by its minimize button or by closing to the tray.
+pub fn put_away(hwnd: Hwnd) -> bool {
+    exists(hwnd) && (minimized(hwnd) || !visible(hwnd))
+}
+
 pub fn app(hwnd: Hwnd) -> String {
     image_name(content_pid(hwnd))
 }
@@ -4166,6 +4171,8 @@ pub struct FocusSample {
     pub now_ms: u64,
     pub guard_front: Hwnd,
     pub guard_is_target: bool,
+    /// The person's window is minimized or hidden.
+    pub guard_put_away: bool,
     pub front_root: Hwnd,
     pub front_is_target: bool,
     pub front_is_shell: bool,
@@ -4305,7 +4312,10 @@ impl FocusTracker {
             return FocusDecision::OtherApp;
         }
 
-        if self.is_switch_for(front, sample.now_ms) || self.chosen_front == Some(front) {
+        // The person put their window away and Windows brought the next one forward. An app that
+        // steals the front is caught within a poll or two, before the window it took it from can
+        // minimize itself, as full screen games do.
+        if self.is_switch_for(front, sample.now_ms) || self.chosen_front == Some(front) || sample.guard_put_away {
             self.chosen_front = Some(front);
             if !sample.mouse_down && !sample.switch_key_down {
                 self.last_mouse_click_on = None;
@@ -4616,7 +4626,7 @@ impl FocusGuard {
     /// While an app starts: a window that did not exist before taking the front is that app, so
     /// the person gets it back. Going to a window that already existed was their own doing.
     pub fn hold_against(&self, existing: &HashSet<Hwnd>) {
-        if is_shell_switch_window(self.front) {
+        if is_shell_switch_window(self.front) || put_away(self.front) {
             return;
         }
         let now = foreground();
@@ -4628,7 +4638,7 @@ impl FocusGuard {
 
     /// Put a window directly behind the person's, if it has landed in front of it.
     pub fn keep_behind(&self, hwnd: Hwnd) {
-        if self.front == 0 || !exists(self.front) {
+        if self.front == 0 || !exists(self.front) || put_away(self.front) {
             return;
         }
         unsafe {
@@ -4690,6 +4700,7 @@ impl FocusGuard {
             now_ms,
             guard_front: self.front,
             guard_is_target,
+            guard_put_away: put_away(self.front),
             front_root,
             front_is_target,
             front_is_shell,
@@ -5231,6 +5242,7 @@ mod tests {
             now_ms,
             guard_front,
             guard_is_target: false,
+            guard_put_away: false,
             front_root,
             front_is_target,
             front_is_shell: false,
@@ -5307,6 +5319,27 @@ mod tests {
         let mut steal = base_sample(30, 100, 200, true);
         steal.pointer_root = 100;
         assert_eq!(tracker.observe(steal), FocusDecision::StoleFocus);
+    }
+
+    #[test]
+    fn a_window_the_person_puts_away_is_not_brought_back() {
+        let mut tracker = FocusTracker::default();
+        // The person clicks the minimize button of A (100): a click on A, not on B.
+        let click = FocusSample { mouse_edge: true, pointer_root: 100, ..base_sample(10, 100, 100, false) };
+        assert_eq!(tracker.observe(click), FocusDecision::Same);
+        // Windows minimizes A and brings the next window forward, which is the agent's.
+        let next = FocusSample { guard_put_away: true, pointer_root: 200, ..base_sample(14, 100, 200, true) };
+        assert_eq!(tracker.observe(next), FocusDecision::ChosenByPerson(200));
+
+        // Back in A, B taking the front on its own is still caught.
+        let back = FocusSample { guard_is_target: true, mouse_edge: true, pointer_root: 900, pointer_is_shell: true, ..base_sample(5000, 200, 100, false) };
+        assert_eq!(tracker.observe(back), FocusDecision::ChosenByPerson(100));
+        assert_eq!(tracker.observe(base_sample(9000, 100, 100, false)), FocusDecision::Same);
+        assert_eq!(tracker.observe(base_sample(9002, 100, 200, true)), FocusDecision::StoleFocus);
+
+        // Another app coming forward instead is left alone, as before.
+        let other = FocusSample { guard_put_away: true, ..base_sample(9100, 100, 300, false) };
+        assert_eq!(FocusTracker::default().observe(other), FocusDecision::OtherApp);
     }
 
     #[test]
