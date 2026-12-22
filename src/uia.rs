@@ -66,6 +66,9 @@ pub struct Node {
     pub native: Hwnd,
     pub can: Can,
     pub element: Element,
+    // Scrolled out of its list's box, though the app does not say so: kept to be found by name,
+    // but not listed.
+    pub outside: bool,
 }
 
 pub struct Uia {
@@ -305,7 +308,7 @@ impl Uia {
             match root.BuildUpdatedCache(&self.cache) {
                 Ok(tree) => {
                     let mut visited = 0usize;
-                    walk(&tree, "", 0, None, all, nodes, hidden, 0, &mut visited);
+                    walk(&tree, "", 0, None, all, nodes, hidden, Clip::default(), 0, &mut visited);
                 }
                 Err(error) => {
                     // Large or cross-process trees (e.g. Electron/Chromium) can occasionally fail
@@ -315,7 +318,7 @@ impl Uia {
                     };
                     let mut visited = 0usize;
                     let mut seen_ids = std::collections::HashSet::new();
-                    walk_live(&walker, &root, "", 0, None, all, nodes, hidden, 0, &mut visited, &mut seen_ids);
+                    walk_live(&walker, &root, "", 0, None, all, nodes, hidden, Clip::default(), 0, &mut visited, &mut seen_ids);
                 }
             }
             if !all {
@@ -424,6 +427,42 @@ pub fn encloses(outer: (i32, i32, i32, i32), inner: (i32, i32, i32, i32)) -> boo
         && (outer.1 as i64) + (outer.3 as i64) >= (inner.1 as i64) + (inner.3 as i64)
 }
 
+/// The column headers of a list, by the number Windows gives them.
+const HEADER: i32 = 50034;
+
+/// Where the rows of the list being read can show, when that list is a window of its own, and
+/// whether the row being read lies outside it. Such a window draws nothing beyond its box, so a row
+/// there is out of view even when the app calls every row on screen, as WinForms list views do.
+#[derive(Clone, Copy, Default)]
+struct Clip {
+    area: Option<(i32, i32, i32, i32)>,
+    out: bool,
+}
+
+impl Clip {
+    /// The clip for a control of this kind and box, and for what is inside it. `header` gives the
+    /// box of the column headers at a list's top, which cover the rows scrolled under them.
+    fn enter(self, kind: i32, native: bool, rect: (i32, i32, i32, i32), header: impl FnOnce() -> Option<(i32, i32, i32, i32)>) -> Clip {
+        let placed = rect.2 > 0 && rect.3 > 0;
+        if native {
+            // Any window of its own may show elsewhere, as a dropdown's list does.
+            let area = (lines::is_list(kind) && placed).then(|| match header().and_then(|header| cut(rect, header)) {
+                Some(header) => {
+                    let top = header.1 + header.3;
+                    (rect.0, top, rect.2, rect.1 + rect.3 - top)
+                }
+                None => rect,
+            });
+            return Clip { area, out: false };
+        }
+        match self.area {
+            // The edge of a row, left showing between the headers and the first row, is not a row in view.
+            Some(area) if lines::is_row(kind) && placed => Clip { out: cut(area, rect).is_none_or(|part| part.3 < rect.3.min(area.3) / 4), ..self },
+            _ => self,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk(
     el: &IUIAutomationElement,
@@ -433,6 +472,7 @@ unsafe fn walk(
     all: bool,
     nodes: &mut Vec<Node>,
     hidden: &mut usize,
+    clip: Clip,
     depth: usize,
     visited: &mut usize,
 ) {
@@ -445,6 +485,11 @@ unsafe fn walk(
         if lines::skipped(kind) {
             return;
         }
+        let native = el.CachedNativeWindowHandle().is_ok_and(|h| !h.is_invalid());
+        let clip = clip.enter(kind, native, el.CachedBoundingRectangle().map(rect_of).unwrap_or_default(), || {
+            let first = el.GetCachedChildren().and_then(|all| all.GetElement(0)).ok()?;
+            (first.CachedControlType().ok()?.0 == HEADER).then(|| first.CachedBoundingRectangle().map(rect_of).ok())?
+        });
         let name = {
             let primary = text(el.CachedName());
             if !primary.is_empty() {
@@ -482,7 +527,7 @@ unsafe fn walk(
                 if !shown.is_empty() && shown != parent && !nodes[at].parts.cells.contains(&shown) {
                     nodes[at].parts.cells.push(shown);
                 }
-                walk_children(el, &name, kind, row, all, nodes, hidden, depth, visited);
+                walk_children(el, &name, kind, row, all, nodes, hidden, clip, depth, visited);
                 return;
             }
 
@@ -528,6 +573,7 @@ unsafe fn walk(
                             && !cached_text(&first, UIA_LegacyIAccessibleDefaultActionPropertyId).is_empty(),
                     },
                     element: Element(first.clone()),
+                    outside: clip.out,
                 });
             }
             return;
@@ -542,7 +588,7 @@ unsafe fn walk(
                 let control_id = text(el.CachedAutomationId());
                 let automation_id = Some(control_id.clone()).filter(|id| !id.bytes().all(|b| b.is_ascii_digit())).unwrap_or_default();
                 if lines::is_window_chrome(&automation_id) {
-                    walk_children(el, parent, kind, row, all, nodes, hidden, depth, visited);
+                    walk_children(el, parent, kind, row, all, nodes, hidden, clip, depth, visited);
                     return;
                 }
                 let mut states = Vec::new();
@@ -610,6 +656,7 @@ unsafe fn walk(
                     native,
                     can,
                     element: Element(el.clone()),
+                    outside: clip.out,
                 });
                 if lines::is_row(kind) {
                     own = Some(nodes.len() - 1);
@@ -617,7 +664,7 @@ unsafe fn walk(
             }
         }
         let carried = if listed { name.as_str() } else { parent };
-        walk_children(el, carried, kind, own, all, nodes, hidden, depth, visited);
+        walk_children(el, carried, kind, own, all, nodes, hidden, clip, depth, visited);
     }
 }
 
@@ -657,6 +704,7 @@ unsafe fn walk_live(
     all: bool,
     nodes: &mut Vec<Node>,
     hidden: &mut usize,
+    clip: Clip,
     depth: usize,
     visited: &mut usize,
     seen_ids: &mut std::collections::HashSet<Vec<i32>>,
@@ -674,6 +722,11 @@ unsafe fn walk_live(
         if lines::skipped(kind) {
             return;
         }
+        let native = el.CurrentNativeWindowHandle().is_ok_and(|h| !h.is_invalid());
+        let clip = clip.enter(kind, native, el.CurrentBoundingRectangle().map(rect_of).unwrap_or_default(), || {
+            let first = walker.GetFirstChildElement(el).ok()?;
+            (first.CurrentControlType().ok()?.0 == HEADER).then(|| first.CurrentBoundingRectangle().map(rect_of).ok())?
+        });
         let name = {
             let primary = text(el.CurrentName());
             if !primary.is_empty() {
@@ -710,7 +763,7 @@ unsafe fn walk_live(
                 if !shown.is_empty() && shown != parent && !nodes[at].parts.cells.contains(&shown) {
                     nodes[at].parts.cells.push(shown);
                 }
-                walk_live_children(walker, el, &name, kind, row, all, nodes, hidden, depth, visited, seen_ids);
+                walk_live_children(walker, el, &name, kind, row, all, nodes, hidden, clip, depth, visited, seen_ids);
                 return;
             }
 
@@ -734,7 +787,7 @@ unsafe fn walk_live(
                 let control_id = text(el.CurrentAutomationId());
                 let automation_id = Some(control_id.clone()).filter(|id| !id.bytes().all(|b| b.is_ascii_digit())).unwrap_or_default();
                 if lines::is_window_chrome(&automation_id) {
-                    walk_live_children(walker, el, parent, kind, row, all, nodes, hidden, depth, visited, seen_ids);
+                    walk_live_children(walker, el, parent, kind, row, all, nodes, hidden, clip, depth, visited, seen_ids);
                     return;
                 }
                 let mut states = Vec::new();
@@ -803,6 +856,7 @@ unsafe fn walk_live(
                     native,
                     can,
                     element: Element(el.clone()),
+                    outside: clip.out,
                 });
                 if lines::is_row(kind) {
                     own = Some(nodes.len() - 1);
@@ -810,7 +864,7 @@ unsafe fn walk_live(
             }
         }
         let carried = if listed { name.as_str() } else { parent };
-        walk_live_children(walker, el, carried, kind, own, all, nodes, hidden, depth, visited, seen_ids);
+        walk_live_children(walker, el, carried, kind, own, all, nodes, hidden, clip, depth, visited, seen_ids);
     }
 }
 
@@ -824,6 +878,7 @@ unsafe fn walk_live_children(
     all: bool,
     nodes: &mut Vec<Node>,
     hidden: &mut usize,
+    clip: Clip,
     depth: usize,
     visited: &mut usize,
     seen_ids: &mut std::collections::HashSet<Vec<i32>>,
@@ -834,7 +889,7 @@ unsafe fn walk_live_children(
             if nodes.len() >= MAX_LIVE_NODES || *visited >= MAX_LIVE_VISITED {
                 break;
             }
-            walk_live(walker, &child, parent, parent_kind, row, all, nodes, hidden, depth + 1, visited, seen_ids);
+            walk_live(walker, &child, parent, parent_kind, row, all, nodes, hidden, clip, depth + 1, visited, seen_ids);
             if nodes.len() >= MAX_LIVE_NODES || *visited >= MAX_LIVE_VISITED {
                 break;
             }
@@ -853,6 +908,7 @@ unsafe fn walk_children(
     all: bool,
     nodes: &mut Vec<Node>,
     hidden: &mut usize,
+    clip: Clip,
     depth: usize,
     visited: &mut usize,
 ) {
@@ -863,7 +919,7 @@ unsafe fn walk_children(
                 break;
             }
             if let Ok(child) = children.GetElement(at) {
-                walk(&child, parent, parent_kind, row, all, nodes, hidden, depth + 1, visited);
+                walk(&child, parent, parent_kind, row, all, nodes, hidden, clip, depth + 1, visited);
             }
         }
     }
@@ -940,6 +996,52 @@ fn rows_of(element: &IUIAutomationElement, skip: usize, rows: usize, columns: us
         let headers: Vec<String> = headers.into_iter().enumerate().filter(|(at, _)| keep(at)).map(|(_, h)| h).collect();
         Ok(Table { headers, rows: cells, total_rows, total_columns: total_columns.saturating_sub(empty.len()) })
     }
+}
+
+/// The cells of a list read from its items, by the column each part of an item says it is in. None
+/// when it has no items at `wanted`.
+fn cells_of_items(list: &IUIAutomationElement, wanted: std::ops::Range<usize>, columns: usize, auto: &Uia) -> Option<Vec<Vec<String>>> {
+    unsafe {
+        let cache = auto.auto.CreateCacheRequest().ok()?;
+        for id in [UIA_NamePropertyId, UIA_ValueValuePropertyId, UIA_GridItemColumnPropertyId, UIA_IsGridItemPatternAvailablePropertyId] {
+            cache.AddProperty(id).ok()?;
+        }
+        cache.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0)).ok()?;
+        let is_item = auto.auto.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ListItemControlTypeId.0)).ok()?;
+        // Below the list, not only in it: its items may sit in groups.
+        let items = list.FindAllBuildCache(TreeScope_Descendants, &is_item, &cache).ok()?;
+        let all = 0..items.Length().unwrap_or(0) as usize;
+        let mut out = Vec::new();
+        for at in wanted.start..wanted.end.min(all.end) {
+            let item = items.GetElement(at as i32).ok()?;
+            let mut parts = Vec::new();
+            if let Ok(children) = item.GetCachedChildren() {
+                for at in 0..children.Length().unwrap_or(0) {
+                    let part = children.GetElement(at).ok()?;
+                    let column = cached_i32(&part, UIA_GridItemColumnPropertyId).filter(|_| cached_bool(&part, UIA_IsGridItemPatternAvailablePropertyId));
+                    let value = cached_text(&part, UIA_ValueValuePropertyId);
+                    parts.push((column, if value.is_empty() { text(part.CachedName()) } else { value }));
+                }
+            }
+            out.push(item_row(&text(item.CachedName()), parts, columns));
+        }
+        (!out.is_empty()).then_some(out)
+    }
+}
+
+/// One row of a list from the parts of an item: each in the column it names, else in the order
+/// they come. The item's own name is the first column when no part is.
+fn item_row(name: &str, parts: Vec<(Option<i32>, String)>, columns: usize) -> Vec<String> {
+    let mut row = vec![String::new(); columns];
+    for (at, (column, said)) in parts.into_iter().enumerate() {
+        if let Some(cell) = row.get_mut(column.and_then(|c| usize::try_from(c).ok()).unwrap_or(at)) {
+            *cell = said;
+        }
+    }
+    if let Some(first) = row.first_mut().filter(|first| first.is_empty()) {
+        *first = name.to_string();
+    }
+    row
 }
 
 /// The table or grid this control sits in: itself, or one of the few elements above it.
@@ -1137,37 +1239,39 @@ impl Element {
         unsafe { live_bool(&self.0, UIA_IsScrollPatternAvailablePropertyId) && live_bool(&self.0, UIA_ScrollVerticallyScrollablePropertyId) }
     }
 
-    /// The controls above this one, nearest first, up to the window `top` (left out); none when
-    /// `top` is not above it.
-    fn above(&self, auto: &Uia, top: Hwnd) -> Vec<IUIAutomationElement> {
+    /// The controls above this one, nearest first, up to the first of `windows` met (left out),
+    /// and that window. None when no such window is above it.
+    fn above(&self, auto: &Uia, windows: &[Hwnd]) -> Option<(Vec<IUIAutomationElement>, Hwnd)> {
         const MOST_LEVELS: usize = 32;
         let mut out = Vec::new();
         unsafe {
-            let Ok(walker) = auto.auto.ControlViewWalker() else { return out };
+            let walker = auto.auto.ControlViewWalker().ok()?;
             let mut at = self.0.clone();
             while out.len() < MOST_LEVELS {
-                let Ok(parent) = walker.GetParentElement(&at) else { return Vec::new() };
-                if parent.CurrentNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0) == top {
-                    return out;
+                let parent = walker.GetParentElement(&at).ok()?;
+                let window = parent.CurrentNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0);
+                if windows.contains(&window) {
+                    return Some((out, window));
                 }
                 out.push(parent.clone());
                 at = parent;
             }
         }
-        Vec::new()
+        None
     }
 
     /// What scrolls this control into view: the nearest control above it that scrolls up and
     /// down through accessibility. None when the window comes first.
-    pub fn scroller(&self, auto: &Uia, top: Hwnd) -> Option<Element> {
-        self.above(auto, top).into_iter().map(Element).find(Element::scrolls_vertically)
+    pub fn scroller(&self, auto: &Uia, windows: &[Hwnd]) -> Option<Element> {
+        self.above(auto, windows)?.0.into_iter().map(Element).find(Element::scrolls_vertically)
     }
 
     /// The part of the screen where this control can show: the boxes of the controls above it
-    /// and of the window `top`, cut to one another. None when they share no part.
-    pub fn shown_within(&self, auto: &Uia, top: Hwnd) -> Option<(i32, i32, i32, i32)> {
-        let mut area = crate::win::rect(top);
-        for parent in self.above(auto, top) {
+    /// and of the one of `windows` it is in, cut to one another. None when they share no part.
+    pub fn shown_within(&self, auto: &Uia, windows: &[Hwnd]) -> Option<(i32, i32, i32, i32)> {
+        let (above, window) = self.above(auto, windows).unwrap_or_else(|| (Vec::new(), windows.first().copied().unwrap_or(0)));
+        let mut area = crate::win::rect(window);
+        for parent in above {
             let rect = unsafe { parent.CurrentBoundingRectangle() }.map(rect_of).ok()?;
             area = cut(area, rect)?;
         }
@@ -1299,8 +1403,17 @@ impl Element {
                     }
                 }
             }
+            let wanted = grid_row_range(skip, rows, total_rows);
+            // Some lists count their rows and columns but hand out none of the cells.
+            let hands_out = |row: usize| (0..total_columns.min(columns)).any(|column| grid.GetItem(row as i32, column as i32).is_ok());
+            if !wanted.is_empty()
+                && !hands_out(wanted.start)
+                && let Some(cells) = cells_of_items(&owner, wanted.clone(), total_columns.min(columns), auto)
+            {
+                return Ok(Table { headers, rows: cells, total_rows, total_columns });
+            }
             let mut cells = Vec::new();
-            for row in grid_row_range(skip, rows, total_rows) {
+            for row in wanted {
                 let Ok(r) = i32::try_from(row) else { break };
                 let mut line = Vec::new();
                 for column in 0..total_columns.min(columns) {
@@ -1437,6 +1550,64 @@ mod tests {
         assert_eq!(rect_of(RECT { left: -100, top: 0, right: i32::MAX, bottom: i32::MIN }), (-100, 0, i32::MAX, i32::MIN));
         assert_eq!(grid_row_range(usize::MAX - 1, 20, 50), 50..50);
         assert_eq!(grid_row_range(10, 20, 50), 10..30);
+    }
+
+    #[test]
+    fn rows_beyond_a_lists_own_window_are_out_of_view() {
+        const LIST: i32 = 50008;
+        const ITEM: i32 = 50007;
+        const TEXT: i32 = 50020;
+        const GRID: i32 = 50036;
+        let none = || None;
+        let list = Clip::default().enter(LIST, true, (100, 100, 200, 180), none);
+        let row = |top: i32| (102, top, 160, 26);
+        assert!(!list.out);
+        assert!(!list.enter(ITEM, false, row(100), none).out);
+        assert!(!list.enter(ITEM, false, row(270), none).out, "cut off by the edge, with a third showing");
+        assert!(list.enter(ITEM, false, row(277), none).out, "a sliver is not a row in view");
+        assert!(list.enter(ITEM, false, row(280), none).out);
+        assert!(list.enter(ITEM, false, row(1192), none).out);
+        assert!(list.enter(ITEM, false, row(-500), none).out);
+        assert!(list.enter(ITEM, false, (400, 120, 160, 26), none).out, "beside the box");
+        assert!(!list.enter(ITEM, false, (102, -400, 160, 2000), none).out, "taller than the list");
+        assert!(!list.enter(ITEM, false, (0, 0, 0, 0), none).out, "a row with no place says nothing");
+        // What is in a row goes with it.
+        assert!(list.enter(ITEM, false, row(1192), none).enter(TEXT, false, (200, 1192, 60, 26), none).out);
+        assert!(!list.enter(ITEM, false, row(120), none).enter(TEXT, false, (200, 120, 60, 26), none).out);
+        // A row inside another (a tree's) is judged by its own place.
+        assert!(!list.enter(ITEM, false, row(-500), none).enter(ITEM, false, row(120), none).out);
+        // Column headers cover the rows scrolled under them.
+        let headed = Clip::default().enter(GRID, true, (100, 100, 200, 180), || Some((102, 102, 196, 30)));
+        assert!(headed.enter(ITEM, false, row(106), none).out);
+        assert!(!headed.enter(ITEM, false, row(134), none).out);
+    }
+
+    #[test]
+    fn only_a_list_that_is_a_window_of_its_own_clips_its_rows() {
+        const COMBO: i32 = 50003;
+        const LIST: i32 = 50008;
+        const ITEM: i32 = 50007;
+        let none = || None;
+        let far = (100, 1000, 160, 26);
+        // A list drawn by its app (WPF, a web page) may show rows in a popup, and says what is on screen itself.
+        assert!(!Clip::default().enter(LIST, false, (100, 100, 200, 180), none).enter(ITEM, false, far, none).out);
+        // A dropdown with a window of its own inside a list's row opens beyond the list.
+        let row = Clip::default().enter(LIST, true, (100, 100, 200, 180), none).enter(ITEM, false, (100, 120, 160, 26), none);
+        assert!(!row.enter(COMBO, true, (100, 120, 80, 26), none).enter(ITEM, false, far, none).out);
+        assert!(!row.enter(LIST, true, (100, 990, 160, 200), none).enter(ITEM, false, far, none).out);
+        // A list with no box says nothing about its rows.
+        assert!(!Clip::default().enter(LIST, true, (0, 0, 0, 0), none).enter(ITEM, false, far, none).out);
+    }
+
+    #[test]
+    fn a_list_items_parts_go_to_the_columns_they_name() {
+        let said = |parts: &[(Option<i32>, &str)]| parts.iter().map(|(at, text)| (*at, text.to_string())).collect::<Vec<_>>();
+        assert_eq!(item_row("Berry 1", said(&[(Some(0), "Berry 1"), (Some(1), "7")]), 2), ["Berry 1", "7"]);
+        assert_eq!(item_row("Berry 1", said(&[(Some(2), "7")]), 3), ["Berry 1", "", "7"]);
+        assert_eq!(item_row("Berry 1", said(&[(None, "Berry 1"), (None, "7")]), 2), ["Berry 1", "7"]);
+        assert_eq!(item_row("Berry 1", Vec::new(), 2), ["Berry 1", ""]);
+        assert_eq!(item_row("Berry 1", said(&[(Some(5), "far"), (Some(-1), "odd")]), 2), ["Berry 1", "odd"]);
+        assert!(item_row("Berry 1", said(&[(Some(0), "x")]), 0).is_empty());
     }
 
     #[test]

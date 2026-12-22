@@ -738,6 +738,72 @@ fn python_with_qt() -> Option<std::path::PathBuf> {
     None
 }
 
+/// Lists longer than their box, as the .NET Framework and as modern .NET show them.
+#[test]
+#[ignore = "drives real windows"]
+fn lists_on_a_real_desktop() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let work = WorkDir::new("deskcrew-e2e-lists");
+    let mut r = Report::new();
+    let _ = dc("t", &["quit"]);
+    thread::sleep(Duration::from_millis(300));
+    for (host, dotnet) in [("powershell.exe", ".NET Framework"), ("pwsh.exe", "modern .NET")] {
+        if Command::new(host).args(["-NoProfile", "-Command", "exit"]).stdin(Stdio::null()).status().is_err() {
+            r.skip(&format!("lists of {dotnet}"), format!("no {host} on this machine"));
+            continue;
+        }
+        long_lists(&mut r, &work, host, dotnet);
+    }
+    let _ = dc("lists", &["quit"]);
+    r.finish();
+}
+
+fn long_lists(r: &mut Report, work: &WorkDir, host: &str, dotnet: &str) {
+    let a = "lists";
+    let title = format!("deskcrew-lists-{}-{}", host.trim_end_matches(".exe"), work.stamp());
+    let log = work.join(format!("{title}.log"));
+    let mut cmd = Command::new(host);
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File"]).arg(test_script("lists.ps1")).args(["-Title", &title, "-Log"]).arg(&log);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let form = ThrowawayWindow::spawn(cmd, log, "ready", Duration::from_secs(40));
+    let mut check = |name: &str, ok: bool, detail: &str| r.check(&format!("{dotnet}: {name}"), ok, detail);
+    let item = |list: &str, name: &str| list.lines().any(|l| l.contains(&format!("item \"{name}\"")));
+
+    let (_, seen) = dc(a, &["see", &title, "-f"]);
+    check("a list view's rows in view are listed", item(&seen, "Berry 1") && item(&seen, "Berry 2"), &seen);
+    check("and its rows below the box are not", !item(&seen, "Berry 30") && !item(&seen, "Berry 60"), seen.lines().next().unwrap_or(""));
+    let (ok, table) = dc(a, &["table", "Berries", "-w", &title]);
+    let rows: Vec<&str> = table.lines().collect();
+    check("table reads the cells of a list view", ok && rows.contains(&"Berry\tCount") && rows.contains(&"Berry 1\t101") && rows.contains(&"Berry 60\t160"), &table);
+    let (ok, rest) = dc(a, &["table", "Berries", "-w", &title, "--from", "59"]);
+    check("and from a later row on", ok && !rest.contains("Berry 58") && rest.contains("Berry 59\t159"), &rest);
+
+    let (ok, reply) = dc(a, &["do", "show 'Berry 50'; click 'Berry 50'", "-w", &title]);
+    check("a list view's row out of view is shown and clicked", ok && form.wait_for("berry Berry 50") && item(&reply, "Berry 50"), &reply);
+    let (_, seen) = dc(a, &["see", &title, "-f"]);
+    check("rows scrolled above the box, under the headers, are not listed", !item(&seen, "Berry 1") && !item(&seen, "Berry 40") && item(&seen, "Berry 50"), &seen);
+
+    let (_, reply) = dc(a, &["click", "Pick", "-w", &title]);
+    check("a dialog opens", form.wait_for("dialog open"), &reply);
+    let (ok, reply) = dc(a, &["do", "show 'Person 40'", "-w", &title]);
+    let (_, found) = dc(a, &["see", &title, "--find", "Person 40"]);
+    check("show finds a row of a list in a dialog, once", ok && found.lines().filter(|l| l.contains("item \"Person 40\"")).count() == 1, &format!("{reply} | {found}"));
+    let (ok, reply) = dc(a, &["do", "click 'Person 40'", "-w", &title]);
+    check("and a click selects it", ok && form.wait_for("name Person 40"), &reply);
+    let (ok, reply) = dc(a, &["do", "show 'Person 2'", "-w", &title]);
+    let (_, found) = dc(a, &["see", &title, "--find", "Person 2"]);
+    check("show scrolls the dialog's list back up", ok && item(&found, "Person 2"), &format!("{reply} | {found}"));
+    let (ok, reply) = dc(a, &["do", "show Accept; click Accept", "-w", &title]);
+    check("show takes a control in view in a dialog", ok && form.wait_for("accepted"), &reply);
+    check("nothing was pressed beside the lists", !form.text().contains("missed"), &form.text());
+    if dotnet == "modern .NET" {
+        // Rows this list view calls on screen, though they are not, can still be named.
+        let (ok, reply) = dc(a, &["do", "click 'Berry 5'", "-w", &title]);
+        check("a click on a row out of view scrolls it into view first", ok && form.wait_for("berry Berry 5") && item(&reply, "Berry 5"), &reply);
+    }
+    form.close();
+}
+
 #[test]
 #[ignore = "drives real windows"]
 fn new_behaviours_on_a_real_desktop() {

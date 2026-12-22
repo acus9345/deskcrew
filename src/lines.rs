@@ -88,6 +88,12 @@ pub fn is_row(kind: i32) -> bool {
     matches!(kind, 50007 | 50024 | 50029)
 }
 
+/// Containers that hold rows: a list, a tree, a data grid or a table.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_list(kind: i32) -> bool {
+    matches!(kind, 50008 | 50023 | 50028 | 50036)
+}
+
 /// A role for a container only worth listing because it can be acted on.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn container_role(kind: i32) -> &'static str {

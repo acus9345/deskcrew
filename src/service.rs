@@ -756,6 +756,21 @@ fn rows_not_shown<'a>(rows: &'a [Vec<String>], row_lines: &HashSet<&Vec<String>>
     rows.iter().filter(|row| row.iter().any(|cell| !cell.is_empty()) && !row_lines.contains(row) && !shown(row)).collect()
 }
 
+/// Windows lists a dialog under its owner too, so the same control can arrive twice: drop what is
+/// after `from` and was `met` before, by runtime id. A window that repeats any control was read
+/// before as a whole, so its controls without an id (rows of a classic WinForms list) are repeats too.
+/// True if it was.
+fn drop_repeats<T>(nodes: &mut Vec<T>, from: usize, met: &mut HashSet<Vec<i32>>, runtime: impl Fn(&T) -> &Vec<i32>) -> bool {
+    let repeated = nodes[from..].iter().any(|node| met.contains(runtime(node)));
+    let mut at = 0;
+    nodes.retain(|node| {
+        at += 1;
+        let id = runtime(node);
+        at <= from || if id.is_empty() { !repeated } else { met.insert(id.clone()) }
+    });
+    repeated
+}
+
 /// Where a control lies against the part of the window that shows it: above it (Less), in view
 /// (Equal) or below it (Greater), by its middle. None when it has no place on screen.
 fn side_of(rect: Bounds, area: Bounds) -> Option<std::cmp::Ordering> {
@@ -1048,19 +1063,21 @@ impl Service {
         let mut hidden = 0;
         let mut quiet = Vec::new();
         self.uia.read(tracked.hwnd, all, &mut nodes, &mut hidden, &mut quiet)?;
+        let mut met = HashSet::new();
+        drop_repeats(&mut nodes, 0, &mut met, |node| &node.runtime);
         for hwnd in view.surfaces.clone() {
-            let before = nodes.len();
-            if self.uia.read(hwnd, all, &mut nodes, &mut hidden, &mut quiet).is_err() {
+            let (before, mut more) = (nodes.len(), 0);
+            if self.uia.read(hwnd, all, &mut nodes, &mut more, &mut quiet).is_err() {
                 nodes.truncate(before);
+            } else if !drop_repeats(&mut nodes, before, &mut met, |node| &node.runtime) {
+                hidden += more;
             }
         }
-        // Windows lists a dialog under its owner too, so the same control can arrive twice.
-        let mut met = HashSet::new();
-        nodes.retain(|node| node.runtime.is_empty() || met.insert(node.runtime.clone()));
         view.quiet = quiet;
         view.nodes = view.refs.assign(nodes);
-        view.lines = view.nodes.iter().map(|(id, node)| (*id, lines::line(&node.parts))).collect();
-        view.hidden = hidden;
+        let listed = |node: &Node| all || !node.outside;
+        view.lines = view.nodes.iter().filter(|(_, node)| listed(node)).map(|(id, node)| (*id, lines::line(&node.parts))).collect();
+        view.hidden = hidden + view.nodes.len() - view.lines.len();
         Ok(notes)
     }
 
@@ -1404,7 +1421,7 @@ impl Service {
                         return Ok(Target::Control(*only));
                     }
                     let mut out = vec![format!("'{word}' matches {} controls:", many.len())];
-                    out.extend(many.iter().take(8).map(|id| format!("e{id} {}", view.lines[id])));
+                    out.extend(many.iter().take(8).map(|id| format!("e{id} {}", lines::line(&view.nodes[id].parts))));
                     return Err(out.join("\n"));
                 }
             }
@@ -1414,6 +1431,10 @@ impl Service {
     /// A control's place on screen now, reading again if it was rebuilt since the last read.
     fn locate(&self, id: u32, tracked: &Tracked, view: &mut View) -> Result<(Node, Bounds), String> {
         let node = view.nodes[&id].clone();
+        // Out of its list's view, its place on screen belongs to something else.
+        if node.outside {
+            self.bring_into_view(tracked, view, id)?;
+        }
         if let Ok(rect) = node.element.rect() {
             return Ok((node, rect));
         }
@@ -1868,6 +1889,13 @@ impl Service {
                 && !store_control
                 && view.surfaces.is_empty()
                 && node.as_ref().is_some_and(|node| node.parts.role != "menuitem"));
+        // A row of a classic list in a dialog read with this window is clicked in that dialog.
+        if !by_message && !view.surfaces.is_empty() {
+            let home = win::own_window_at(tracked.hwnd, x, y);
+            if view.surfaces.contains(&home) && node.as_ref().is_some_and(|node| act::is_classic_row(node, home)) {
+                return act::post_click(home, x, y, flags.right, flags.double);
+            }
+        }
         let node = node.filter(|node| !act::is_classic_row(node, tracked.hwnd) && !by_message);
         if let (Some(node), true) = (&node, plain) {
             let classic = !act::needs_pen_at(tracked.hwnd, x, y) && !store_control;
@@ -2307,7 +2335,7 @@ impl Service {
         self.set_current(who, front);
         let mut view = tracked.view.lock().unwrap();
         self.first_read(&tracked, &mut view, false)?;
-        Ok(view.nodes.iter().map(|(id, node)| format!("e{id} {}", lines::line(&node.parts))).collect::<Vec<_>>().join("\n"))
+        Ok(view.lines.iter().map(|(id, line)| format!("e{id} {line}")).collect::<Vec<_>>().join("\n"))
     }
 
     fn is(&self, who: &str, flags: &Flags, words: &[String]) -> Reply {
@@ -2877,8 +2905,7 @@ impl Service {
     fn show(&self, who: &str, tracked: &Tracked, view: &mut View, word: &str) -> Reply {
         let found = self.resolve_in(word, who, tracked, view, true, |_| true);
         let done = match found {
-            Ok(Target::Control(id)) if view.nodes[&id].can.scroll_item => view.nodes[&id].element.bring_into_view().map(|_| "show".to_string()),
-            Ok(Target::Control(id)) => self.scroll_into_view(tracked, view, id),
+            Ok(Target::Control(id)) => self.bring_into_view(tracked, view, id),
             Ok(_) => Err("show needs a control".into()),
             Err(error) => Err(error),
         };
@@ -2886,6 +2913,11 @@ impl Service {
         // with stays the controls in view.
         self.read(tracked, view, false)?;
         done
+    }
+
+    fn bring_into_view(&self, tracked: &Tracked, view: &View, id: u32) -> Reply {
+        let node = &view.nodes[&id];
+        if node.can.scroll_item { node.element.bring_into_view().map(|_| "show".to_string()) } else { self.scroll_into_view(tracked, view, id) }
     }
 
     /// Scroll the list holding a control that cannot scroll itself into view, such as a row of a
@@ -2897,12 +2929,14 @@ impl Service {
         const MOST_STEPS: usize = 200;
         const CANNOT: &str = "that control cannot scroll into view: scroll the list it is in";
         let node = &view.nodes[&id];
-        let list = node.element.scroller(&self.uia, tracked.hwnd);
+        // It may be in a dialog or popup read with the window, which is a window of its own.
+        let windows: Vec<Hwnd> = std::iter::once(tracked.hwnd).chain(view.surfaces.iter().copied()).collect();
+        let list = node.element.scroller(&self.uia, &windows);
         // Where it can show: the part of the list on screen, which stays put as the list scrolls
         // the controls inside it; with no list, the part every control above it leaves.
         let area = match &list {
-            Some(list) => list.rect().ok().zip(list.shown_within(&self.uia, tracked.hwnd)).and_then(|(own, above)| uia::cut(own, above)),
-            None => node.element.shown_within(&self.uia, tracked.hwnd),
+            Some(list) => list.rect().ok().zip(list.shown_within(&self.uia, &windows)).and_then(|(own, above)| uia::cut(own, above)),
+            None => node.element.shown_within(&self.uia, &windows),
         };
         // Up or down of the part on screen by its middle; in view only when sideways too, and
         // out of it only sideways says nothing of up or down.
@@ -3601,8 +3635,10 @@ impl Service {
             // By height alone: a last column cut off by the table's edge still belongs to its row.
             let (top, bottom) = (node.rect.1, node.rect.1.saturating_add(node.rect.3));
             let (left, right) = (node.rect.0, node.rect.0.saturating_add(node.rect.2));
-            let within = |r: &Bounds| r.3 > 0 && r.1 >= top && r.1.saturating_add(r.3) <= bottom && r.0 < right && r.0.saturating_add(r.2) > left && *r != node.rect;
-            for inside in view.nodes.values().filter(|n| within(&n.rect)) {
+            // A last row cut off by its bottom edge is in view too.
+            let within = |r: &Bounds| r.3 > 0 && (top..bottom).contains(&r.1) && r.0 < right && r.0.saturating_add(r.2) > left && *r != node.rect;
+            // `see -a` lists the rows beyond the table's edge too.
+            for inside in view.nodes.iter().filter(|(id, n)| view.lines.contains_key(id) && (n.outside || within(&n.rect))).map(|(_, n)| n) {
                 bands.entry(inside.rect.1).or_default().extend(std::iter::once(inside.parts.name.as_str()).chain(inside.parts.value.as_deref()));
             }
             let bands: Vec<HashSet<&str>> = bands.into_values().collect();
@@ -3624,7 +3660,7 @@ impl Service {
     /// so the agent knows when the list falls short and needs a picture of only that part.
     fn blind_spot(&self, who: &str, tracked: &Tracked, view: &mut View) -> Vec<String> {
         let window = win::rect(tracked.hwnd);
-        let mut rects: Vec<_> = view.nodes.values().map(|n| (n.rect, CONTAINERS.contains(&n.parts.role.as_str()))).collect();
+        let mut rects: Vec<_> = view.nodes.values().filter(|n| !n.outside).map(|n| (n.rect, CONTAINERS.contains(&n.parts.role.as_str()))).collect();
         rects.extend(view.quiet.iter().map(|rect| (*rect, false)));
         let Some((x, y, w, h)) = look::empty_area(window, &rects) else { return Vec::new() };
         let Ok((frame, units)) = shot::window(tracked.hwnd) else { return Vec::new() };
@@ -3893,6 +3929,9 @@ impl Service {
                 self.read(&tracked, &mut view, false)?;
             }
             let node = view.nodes.get(&id).ok_or(format!("e{id} is gone: see"))?;
+            if node.outside {
+                return Err(format!("e{id} is scrolled out of view: show e{id} first"));
+            }
             let rect = node.element.rect()?;
             if rect.2 <= 0 || rect.3 <= 0 {
                 return Err(format!("e{id} has no visible size"));
@@ -3916,7 +3955,7 @@ impl Service {
         // The view before the agents: every other command takes the two locks in that order.
         let marked: Vec<(u32, (i32, i32, i32, i32))> = if flags.marks {
             let view = tracked.view.lock().unwrap();
-            view.nodes.iter().filter(|(_, node)| MARKED.contains(&node.parts.role.as_str())).map(|(id, node)| (*id, node.rect)).collect()
+            view.nodes.iter().filter(|(_, node)| !node.outside && MARKED.contains(&node.parts.role.as_str())).map(|(id, node)| (*id, node.rect)).collect()
         } else {
             Vec::new()
         };
@@ -4588,6 +4627,31 @@ fn clamp_caret((x, y, h): (i32, i32, i32), bounds: Option<(i32, i32, i32, i32)>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dialog_read_twice_adds_nothing_the_second_time() {
+        let read = |batches: &[&[&[i32]]]| {
+            let (mut nodes, mut met, mut repeats) = (Vec::new(), HashSet::new(), Vec::new());
+            for batch in batches {
+                let from = nodes.len();
+                nodes.extend(batch.iter().map(|id| id.to_vec()));
+                repeats.push(drop_repeats(&mut nodes, from, &mut met, |id| id));
+            }
+            (nodes, repeats)
+        };
+        // The dialog [2] with its rows, which have no id, under its owner [1], then on its own.
+        let (nodes, repeats) = read(&[&[&[1], &[2], &[], &[]], &[&[2], &[], &[]]]);
+        assert_eq!(nodes, [vec![1], vec![2], vec![], vec![]]);
+        assert_eq!(repeats, [false, true]);
+        // A popup of its own keeps all it holds.
+        let (nodes, repeats) = read(&[&[&[1], &[]], &[&[3], &[], &[]]]);
+        assert_eq!(nodes, [vec![1], vec![], vec![3], vec![], vec![]]);
+        assert_eq!(repeats, [false, false]);
+        // What a repeated window shows new is kept.
+        assert_eq!(read(&[&[&[1], &[2]], &[&[2], &[4], &[]]]).0, [vec![1], vec![2], vec![4]]);
+        // Within one window the same control counts once.
+        assert_eq!(read(&[&[&[1], &[1], &[]]]).0, [vec![1], vec![]]);
+    }
 
     #[test]
     fn test_flags_parsing_fill_and_close() {
