@@ -246,11 +246,22 @@ fn own_windows(root: Hwnd) -> impl Iterator<Item = Hwnd> {
 
 /// Where a window draws, on screen: its box without its borders and scroll bars.
 pub fn client_on_screen(hwnd: Hwnd) -> Option<(i32, i32, i32, i32)> {
-    use windows_sys::Win32::{Graphics::Gdi::ClientToScreen, UI::WindowsAndMessaging::GetClientRect};
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, SetLastError},
+        Graphics::Gdi::MapWindowPoints,
+        UI::WindowsAndMessaging::GetClientRect,
+    };
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    let mut at = POINT { x: 0, y: 0 };
-    let known = unsafe { GetClientRect(raw(hwnd), &mut rect) != 0 && ClientToScreen(raw(hwnd), &mut at) != 0 };
-    (known && rect.right > 0 && rect.bottom > 0).then_some((at.x, at.y, rect.right, rect.bottom))
+    // Both corners in one call: a right-to-left window counts from its right edge, and only then
+    // does Windows swap the sides. Zero is an answer too, for a window at the screen's corner.
+    let known = unsafe {
+        GetClientRect(raw(hwnd), &mut rect) != 0 && {
+            SetLastError(0);
+            MapWindowPoints(raw(hwnd), null_mut(), (&raw mut rect).cast(), 2) != 0 || GetLastError() == 0
+        }
+    };
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    (known && width > 0 && height > 0).then_some((rect.left, rect.top, width, height))
 }
 
 /// The app's own window at this point: a dialog or menu `root` opened over itself is where a real

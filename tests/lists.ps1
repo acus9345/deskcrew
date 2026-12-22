@@ -16,7 +16,7 @@ $form = New-Object QuietForm
 $form.Text = $Title
 $form.StartPosition = 'Manual'
 $form.Location = New-Object System.Drawing.Point($X, $Y)
-$form.ClientSize = New-Object System.Drawing.Size(300, 300)
+$form.ClientSize = New-Object System.Drawing.Size(300, 410)
 
 $pick = New-Object System.Windows.Forms.Button
 $pick.Text = 'Pick'; $pick.Location = New-Object System.Drawing.Point(10, 10)
@@ -29,11 +29,12 @@ $berries.Location = New-Object System.Drawing.Point(10, 45); $berries.Size = New
 foreach ($i in 1..60) { [void]$berries.Items.Add("Berry $i").SubItems.Add("$($i + 100)") }
 $berries.Add_SelectedIndexChanged({ foreach ($item in $berries.SelectedItems) { Note "berry $($item.Text)"; Note "top $($berries.TopItem.Text)" } })
 $form.Controls.Add($berries)
-# A second list whose last row shows only its top third.
+# A second list whose last row shows only its top third, above a scroll bar: its rows are so wide
+# that their middle lies outside the window.
 $short = New-Object System.Windows.Forms.ListView
 $short.Name = 'Cherries'; $short.AccessibleName = 'Cherries'; $short.View = 'Details'; $short.FullRowSelect = $true
 $short.Location = New-Object System.Drawing.Point(215, 45); $short.Size = New-Object System.Drawing.Size(80, 120)
-[void]$short.Columns.Add('Cherry', 55)
+[void]$short.Columns.Add('Cherry', 400)
 foreach ($i in 1..30) { [void]$short.Items.Add("Cherry $i") }
 $short.Add_SelectedIndexChanged({ foreach ($item in $short.SelectedItems) { Note "cherry $($item.Text)" } })
 $form.Controls.Add($short)
@@ -41,6 +42,16 @@ $form.Add_Load({
     $row = $short.GetItemRect(3)
     $short.Height += $row.Top + [int]($row.Height / 3) - $short.ClientSize.Height
 })
+
+# A right-to-left list, which counts from its right edge.
+$dates = New-Object System.Windows.Forms.ListView
+$dates.Name = 'Dates'; $dates.AccessibleName = 'Dates'; $dates.View = 'Details'; $dates.FullRowSelect = $true
+$dates.RightToLeft = 'Yes'; $dates.RightToLeftLayout = $true
+$dates.Location = New-Object System.Drawing.Point(10, 295); $dates.Size = New-Object System.Drawing.Size(150, 105)
+[void]$dates.Columns.Add('Date', 100)
+foreach ($i in 1..30) { [void]$dates.Items.Add("Date $i") }
+$dates.Add_SelectedIndexChanged({ foreach ($item in $dates.SelectedItems) { Note "date $($item.Text)" } })
+$form.Controls.Add($dates)
 
 # Where rows below the list's box would lie: a press aimed there by mistake lands on it.
 $under = New-Object System.Windows.Forms.Panel

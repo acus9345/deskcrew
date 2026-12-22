@@ -1446,7 +1446,8 @@ impl Service {
         }
         let (node, rect) = found?;
         if !node.beyond(rect) {
-            return Ok((node, rect));
+            let rect = node.pressed_at(rect);
+            return Ok((Node { rect, ..node }, rect));
         }
         if node_disabled(&node) {
             return Err("that control is disabled".into());
@@ -1460,7 +1461,7 @@ impl Service {
         self.read(tracked, view, false)?;
         let (node, rect) = place(view)?;
         // A row that stays cut off by its list's edge is pressed on the part that shows.
-        let rect = if node.beyond(rect) { node.part_in_view(rect).ok_or(CANNOT_SHOW)? } else { rect };
+        let rect = if node.beyond(rect) { node.part_in_view(rect).ok_or(CANNOT_SHOW)? } else { node.pressed_at(rect) };
         Ok((Node { rect, ..node }, rect))
     }
 
@@ -3026,7 +3027,7 @@ impl Service {
         let between = view.scrolls;
         let (end, _) = self.place_of(to, who, tracked, view)?;
         // A point is a place in a picture taken before anything scrolled.
-        let still = |node: Node| node.element.rect().is_ok_and(|rect| act::centre(rect) == start);
+        let still = |node: Node| node.element.rect().is_ok_and(|rect| act::centre(node.pressed_at(rect)) == start);
         let lost = view.scrolls != between && !held.is_some_and(still) || between != before && is_point(to).is_some();
         if lost {
             return Err(format!("refused: bringing one end into view moved the list under the other: '{from}' and '{to}' must both show at once"));

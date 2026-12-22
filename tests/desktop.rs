@@ -806,6 +806,10 @@ fn long_lists(r: &mut Report, work: &WorkDir, host: &str, dotnet: &str) {
     let (ok, reply) = dc(a, &["do", "show 'Cherry 20'; show 'Cherry 1'; click 'Cherry 4' --right; click 'Cherry 2'; click 'Cherry 4' --right", "-w", &title]);
     check("as does a right-click", ok && form.wait_for_count("cherry Cherry 4\n", 2, Duration::from_secs(3)), &reply);
 
+    check("a right-to-left list lists its rows in view", item(&seen, "Date 1") && item(&seen, "Date 3") && !item(&seen, "Date 20"), &seen);
+    let (ok, reply) = dc(a, &["do", "click 'Date 2'; click 'Date 3' --right", "-w", &title]);
+    check("and both clicks reach them", ok && told("date Date 2") && told("date Date 3"), &reply);
+
     let (_, reply) = dc(a, &["click", "Pick", "-w", &title]);
     check("a dialog opens", told("dialog open"), &reply);
     let (ok, reply) = dc(a, &["do", "show 'Person 40'", "-w", &title]);

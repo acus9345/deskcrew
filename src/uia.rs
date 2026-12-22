@@ -77,7 +77,16 @@ impl Node {
     /// Whether this control, with its box at `rect` now, cannot be pressed there: its row is out
     /// of its list's view, or so far cut off that its middle is.
     pub fn beyond(&self, rect: (i32, i32, i32, i32)) -> bool {
-        self.shows.is_some_and(|area| beyond(area, rect))
+        let placed = rect.2 > 0 && rect.3 > 0;
+        self.shows.is_some_and(|area| if placed { beyond(area, rect) } else { self.outside })
+    }
+
+    /// Where to press this control, with its box at `rect` now: all of it, or the part its list
+    /// shows when its middle is not in that, as with a row wider than its list.
+    pub fn pressed_at(&self, rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        let (x, y) = (rect.0 + rect.2 / 2, rect.1 + rect.3 / 2);
+        let middle_shows = self.shows.is_none_or(|area| (area.0..area.0 + area.2).contains(&x) && (area.1..area.1 + area.3).contains(&y));
+        if middle_shows { rect } else { self.part_in_view(rect).unwrap_or(rect) }
     }
 
     /// The part of this control, with its box at `rect` now, that its list shows. None when its
