@@ -1760,6 +1760,15 @@ impl Service {
         result
     }
 
+    /// The window that a click on this control is posted to: the dialog or popup it is in, or the
+    /// tracked window, also when only a point is known.
+    fn window_of(&self, tracked: &Tracked, node: Option<&Node>) -> Hwnd {
+        let home = node.map_or(tracked.hwnd, |node| node.element.window(&self.uia, tracked.hwnd));
+        // Popups of WinUI apps take no posted clicks, which their class does not tell: the app's
+        // own window does, and the reply then asks for --real.
+        if win::class(home).contains("PopupWindowSiteBridge") { tracked.hwnd } else { home }
+    }
+
     fn click(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, word: &str) -> Reply {
         let extra = flags.triple || flags.middle || flags.back || flags.forward;
         let plain = !flags.right && !flags.double && !extra && flags.with.is_none();
@@ -1824,7 +1833,8 @@ impl Service {
                 return Err("--hold is a long press of the left or right button: leave out the other click flags".into());
             }
             let hold = Duration::from_millis(ms.min(HOLD_MOST_MS));
-            let press = || act::post_long_press(tracked.hwnd, x, y, flags.right, hold);
+            let home = self.window_of(tracked, node.as_ref());
+            let press = || act::post_long_press(home, x, y, flags.right, hold);
             return if flags.real { self.with_front(tracked, view, &[(x, y)], press)? } else { press() };
         }
         if flags.mouse {
@@ -1851,15 +1861,16 @@ impl Service {
             let chord = real::chord(with)?;
             refuse_risky(&chord, with, flags)?;
             let times = if flags.triple { 3 } else if flags.double { 2 } else { 1 };
+            let home = self.window_of(tracked, node.as_ref());
             if !flags.real {
-                return act::post_press(tracked.hwnd, x, y, flags.button(), times, chord.mouse_keys(), &chord.modifiers());
+                return act::post_press(home, x, y, flags.button(), times, chord.mouse_keys(), &chord.modifiers());
             }
             return self.with_front(tracked, view, &[(x, y)], || {
                 refuse_risky(&chord, with, flags)?;
                 real::set_keys(&chord, true);
                 // Posted messages overtake real input, so the app has to see the modifier first.
                 thread::sleep(MODIFIER_SETTLE);
-                let result = act::post_press(tracked.hwnd, x, y, flags.button(), times, 0, &[]);
+                let result = act::post_press(home, x, y, flags.button(), times, 0, &[]);
                 thread::sleep(MODIFIER_SETTLE);
                 real::set_keys(&chord, false);
                 result
@@ -1867,11 +1878,13 @@ impl Service {
         }
         if extra {
             let times = if flags.triple { 3 } else if flags.double { 2 } else { 1 };
-            let post = || act::post_press(tracked.hwnd, x, y, flags.button(), times, 0, &[]);
+            let home = self.window_of(tracked, node.as_ref());
+            let post = || act::post_press(home, x, y, flags.button(), times, 0, &[]);
             return if flags.real { self.with_front(tracked, view, &[(x, y)], post)? } else { post() };
         }
         if flags.real {
-            return self.with_front(tracked, view, &[(x, y)], || press_at(tracked.hwnd, x, y, flags))?;
+            let home = self.window_of(tracked, node.as_ref());
+            return self.with_front(tracked, view, &[(x, y)], || press_at(home, x, y, flags))?;
         }
         if let Some(node) = &node {
             if plain && let Some(result) = act::post_button(node, tracked.hwnd) {
@@ -1912,13 +1925,14 @@ impl Service {
                 && node.as_ref().is_some_and(|node| node.parts.role != "menuitem"));
         // A row of a classic list in a dialog read with this window is clicked in that dialog.
         if let Some(row) = node.as_ref().filter(|node| node.shows.is_some()) {
-            let home = row.element.window(&self.uia, tracked.hwnd);
+            let home = self.window_of(tracked, Some(row));
             if home != tracked.hwnd && act::is_classic_row(row, home) {
                 return act::post_click(home, x, y, flags.right, flags.double);
             }
         }
-        let node = node.filter(|node| !act::is_classic_row(node, tracked.hwnd) && !by_message);
-        if let (Some(node), true) = (&node, plain) {
+        let control = node;
+        let node = control.as_ref().filter(|node| !act::is_classic_row(node, tracked.hwnd) && !by_message);
+        if let (Some(node), true) = (node, plain) {
             let classic = !act::needs_pen_at(tracked.hwnd, x, y) && !store_control;
             let (pressed, tried_mouse) = if classic {
                 self.overlay.shielded(|| act::press_behind(node, tracked.hwnd))
@@ -1935,7 +1949,7 @@ impl Service {
             }
         }
         // A click on a WPF text box puts the caret there, for the keys that follow.
-        if let (Some(node), true) = (&node, plain)
+        if let (Some(node), true) = (node, plain)
             && win::is_wpf(tracked.hwnd)
             && matches!(node.parts.role.as_str(), "edit" | "document" | "combobox")
         {
@@ -2007,7 +2021,13 @@ impl Service {
                 PenRoute::PaintPaste | PenRoute::NeedsReal => Err(act::NEEDS_REAL.into()),
             };
         }
-        act::post_click(qt.unwrap_or(tracked.hwnd), x, y, flags.right, flags.double)
+        // A browser's plain clicks go to its own window, popups of its pages included.
+        let target = match qt {
+            Some(window) => window,
+            None if plain && win::is_chromium_at(tracked.hwnd, x, y) => tracked.hwnd,
+            None => self.window_of(tracked, control.as_ref()),
+        };
+        act::post_click(target, x, y, flags.right, flags.double)
     }
 
     /// Check, uncheck, expand or collapse, leaving a control that is already that way alone.

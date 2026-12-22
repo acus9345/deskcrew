@@ -6,6 +6,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Fixed (Windows):** `click` with `--hold`, `--with`, `--triple`, `--middle`, `--back`, `--forward`, `--right` or `--double` on a control in a dialog read with its window went to the window behind the dialog. It now reaches the dialog.
+
 ## [0.1.44] - 2026-12-22
 
 - **Fixed:** when an action changed no control, the reply `the picture changed at x,y wxh` gave window pixels, which differ from the pixels of a shot on a scaled display (1.5 times as large at 150%) and on macOS. It now gives the place as `click x,y` reads it: in the agent's last shot of the window, or in a plain shot when there is none yet or the place is outside the last one.

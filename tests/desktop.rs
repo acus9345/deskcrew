@@ -826,6 +826,23 @@ fn long_lists(r: &mut Report, work: &WorkDir, host: &str, dotnet: &str) {
     check("show scrolls the dialog's list back up", ok && item(&found, "Person 2"), &format!("{reply} | {found}"));
     let (ok, reply) = dc(a, &["do", "show Accept; click Accept", "-w", &title]);
     check("show takes a control in view in a dialog", ok && told("accepted"), &reply);
+    // Clicks that go as window messages: each has to reach the dialog, not the window it is read with.
+    for (flags, wanted) in [
+        (&["--hold", "700"][..], "long Left"),
+        (&["--hold", "700", "--right"], "long Right"),
+        (&["--with", "ctrl"], "press Left keys=Control"),
+        (&["--with", "shift", "--right"], "press Right keys=Shift"),
+        (&["--middle"], "press Middle keys=None"),
+        (&["--back"], "press XButton1 keys=None"),
+        (&["--right"], "press Right keys=None"),
+    ] {
+        let mut args = vec!["click", "Accept", "-w", title.as_str()];
+        args.extend(flags);
+        let (ok, reply) = dc(a, &args);
+        check(&format!("click {} reaches a control in a dialog", flags.join(" ")), ok && told(wanted), &reply);
+    }
+    let (ok, reply) = dc(a, &["do", "show 'Person 1'; click 'Person 3' --with ctrl", "-w", &title]);
+    check("and a row of a list in it", ok && told("name Person 3"), &reply);
     check("nothing was pressed beside the lists", !form.text().contains("missed"), &form.text());
     if dotnet == "modern .NET" {
         // Rows this list view calls on screen, though they are not, can still be named.
