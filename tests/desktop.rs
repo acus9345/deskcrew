@@ -67,9 +67,15 @@ impl Form {
     }
 
     fn open_script_as(work: &Path, name: &str, title: &str, x: i32, y: i32, quiet: bool) -> ThrowawayWindow {
+        Form::open_script_on("powershell.exe", Duration::from_secs(10), work, name, title, x, y, quiet)
+    }
+
+    /// Run by `host`, Windows PowerShell or PowerShell 7, given `patience` to show its window.
+    #[allow(clippy::too_many_arguments)]
+    fn open_script_on(host: &str, patience: Duration, work: &Path, name: &str, title: &str, x: i32, y: i32, quiet: bool) -> ThrowawayWindow {
         let log = work.join(format!("{title}.log"));
         let script = test_script(name);
-        let mut cmd = Command::new("powershell.exe");
+        let mut cmd = Command::new(host);
         cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File"])
             .arg(&script)
             .args(["-Title", title])
@@ -83,7 +89,7 @@ impl Form {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        ThrowawayWindow::spawn(cmd, log, "ready", Duration::from_secs(10))
+        ThrowawayWindow::spawn(cmd, log, "ready", patience)
     }
 }
 
@@ -761,11 +767,7 @@ fn lists_on_a_real_desktop() {
 fn long_lists(r: &mut Report, work: &WorkDir, host: &str, dotnet: &str) {
     let a = "lists";
     let title = format!("deskcrew-lists-{}-{}", host.trim_end_matches(".exe"), work.stamp());
-    let log = work.join(format!("{title}.log"));
-    let mut cmd = Command::new(host);
-    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File"]).arg(test_script("lists.ps1")).args(["-Title", &title, "-Log"]).arg(&log);
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let form = ThrowawayWindow::spawn(cmd, log, "ready", Duration::from_secs(40));
+    let form = Form::open_script_on(host, Duration::from_secs(40), work.path(), "lists.ps1", &title, 200, 120, false);
     let mut check = |name: &str, ok: bool, detail: &str| r.check(&format!("{dotnet}: {name}"), ok, detail);
     let item = |list: &str, name: &str| list.lines().any(|l| l.contains(&format!("item \"{name}\"")));
 

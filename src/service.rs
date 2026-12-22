@@ -175,7 +175,7 @@ fn control_at(view: &View, x: i32, y: i32) -> Option<&Node> {
     let inside = |&(left, top, width, height): &Bounds| width > 0 && height > 0 && x >= left && x < left + width && y >= top && y < top + height;
     view.nodes
         .values()
-        .filter(|node| inside(&node.rect) && (node.can.invoke || node.can.toggle || node.can.select || node.can.expand))
+        .filter(|node| !node.outside && inside(&node.rect) && (node.can.invoke || node.can.toggle || node.can.select || node.can.expand))
         .filter(|node| !node.parts.states.contains(&"disabled"))
         .min_by_key(|node| node.rect.2 as i64 * node.rect.3 as i64)
 }
@@ -761,13 +761,12 @@ fn rows_not_shown<'a>(rows: &'a [Vec<String>], row_lines: &HashSet<&Vec<String>>
 /// before as a whole, so its controls without an id (rows of a classic WinForms list) are repeats too.
 /// True if it was.
 fn drop_repeats<T>(nodes: &mut Vec<T>, from: usize, met: &mut HashSet<Vec<i32>>, runtime: impl Fn(&T) -> &Vec<i32>) -> bool {
-    let repeated = nodes[from..].iter().any(|node| met.contains(runtime(node)));
-    let mut at = 0;
-    nodes.retain(|node| {
-        at += 1;
+    let read = nodes.split_off(from);
+    let repeated = read.iter().any(|node| met.contains(runtime(node)));
+    nodes.extend(read.into_iter().filter(|node| {
         let id = runtime(node);
-        at <= from || if id.is_empty() { !repeated } else { met.insert(id.clone()) }
-    });
+        if id.is_empty() { !repeated } else { met.insert(id.clone()) }
+    }));
     repeated
 }
 
@@ -1075,8 +1074,7 @@ impl Service {
         }
         view.quiet = quiet;
         view.nodes = view.refs.assign(nodes);
-        let listed = |node: &Node| all || !node.outside;
-        view.lines = view.nodes.iter().filter(|(_, node)| listed(node)).map(|(id, node)| (*id, lines::line(&node.parts))).collect();
+        view.lines = view.nodes.iter().filter(|(_, node)| all || !node.outside).map(|(id, node)| (*id, lines::line(&node.parts))).collect();
         view.hidden = hidden + view.nodes.len() - view.lines.len();
         Ok(notes)
     }
@@ -1436,7 +1434,7 @@ impl Service {
             self.bring_into_view(tracked, view, id)?;
         }
         if let Ok(rect) = node.element.rect() {
-            return Ok((node, rect));
+            return Ok((Node { rect, ..node }, rect));
         }
         self.read(tracked, view, false)?;
         let node = view.nodes.get(&id).cloned().ok_or(format!("e{id} is gone: see"))?;
@@ -3627,6 +3625,9 @@ impl Service {
     fn rows_off_screen(&self, view: &View) -> Vec<String> {
         let mut out = Vec::new();
         for (id, node) in view.nodes.iter().filter(|(_, n)| n.parts.role == "table") {
+            if node.element.row_count().is_some_and(|rows| rows > MAX_TABLE_ROWS) {
+                continue;
+            }
             let Ok(table) = node.element.grid(0, MAX_TABLE_ROWS, MAX_TABLE_COLUMNS, &self.uia) else { continue };
             let listed: HashSet<&Vec<String>> = view.nodes.values().filter(|n| n.parts.role == "row" && !n.parts.cells.is_empty()).map(|n| &n.parts.cells).collect();
             // Lines inside the table, by the top of their row: a grid whose cells are lines of their

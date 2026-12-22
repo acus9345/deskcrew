@@ -387,6 +387,14 @@ fn drop_labels(nodes: &mut Vec<Node>, quiet: &mut Vec<(i32, i32, i32, i32)>) {
     }
 }
 
+/// What a cell says: its value, or its name when it has none.
+unsafe fn cell_text(cell: &IUIAutomationElement) -> String {
+    unsafe {
+        let value = cached_text(cell, UIA_ValueValuePropertyId);
+        if value.is_empty() { text(cell.CachedName()) } else { value }
+    }
+}
+
 /// The texts of an element that holds only data cells, as a grid's row does when it has no row
 /// type of its own (WinForms grids), with its first cell. None for anything else.
 unsafe fn cells_of(el: &IUIAutomationElement) -> Option<(Vec<String>, IUIAutomationElement)> {
@@ -403,8 +411,7 @@ unsafe fn cells_of(el: &IUIAutomationElement) -> Option<(Vec<String>, IUIAutomat
             if cell.CachedControlType().map(|k| k.0).unwrap_or(0) != 50029 {
                 return None;
             }
-            let value = cached_text(&cell, UIA_ValueValuePropertyId);
-            cells.push(if value.is_empty() { text(cell.CachedName()) } else { value });
+            cells.push(cell_text(&cell));
         }
         Some((cells, first))
     }
@@ -485,8 +492,9 @@ unsafe fn walk(
         if lines::skipped(kind) {
             return;
         }
-        let native = el.CachedNativeWindowHandle().is_ok_and(|h| !h.is_invalid());
-        let clip = clip.enter(kind, native, el.CachedBoundingRectangle().map(rect_of).unwrap_or_default(), || {
+        let native = el.CachedNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0);
+        let rect = el.CachedBoundingRectangle().map(rect_of).unwrap_or_default();
+        let clip = clip.enter(kind, native != 0, rect, || {
             let first = el.GetCachedChildren().and_then(|all| all.GetElement(0)).ok()?;
             (first.CachedControlType().ok()?.0 == HEADER).then(|| first.CachedBoundingRectangle().map(rect_of).ok())?
         });
@@ -557,7 +565,7 @@ unsafe fn walk(
                     identity: format!("{kind}|row|{name}"),
                     control_id: text(el.CachedAutomationId()),
                     parts: Parts { role: "row".into(), name: name.clone(), value: None, states: Vec::new(), cells },
-                    rect: el.CachedBoundingRectangle().map(rect_of).unwrap_or_default(),
+                    rect,
                     native: first.CachedNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0),
                     can: Can {
                         invoke: cached_bool(&first, UIA_IsInvokePatternAvailablePropertyId),
@@ -616,7 +624,6 @@ unsafe fn walk(
                 if password {
                     states.push("password");
                 }
-                let native = el.CachedNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0);
                 if read_only_box(role, flag(el.CachedIsEnabled()), can.value && cached_bool(el, UIA_ValueIsReadOnlyPropertyId), native) {
                     states.push("read-only");
                 }
@@ -652,7 +659,7 @@ unsafe fn walk(
                     identity: format!("{kind}|{automation_id}|{name}"),
                     control_id,
                     parts,
-                    rect: el.CachedBoundingRectangle().map(rect_of).unwrap_or_default(),
+                    rect,
                     native,
                     can,
                     element: Element(el.clone()),
@@ -722,8 +729,9 @@ unsafe fn walk_live(
         if lines::skipped(kind) {
             return;
         }
-        let native = el.CurrentNativeWindowHandle().is_ok_and(|h| !h.is_invalid());
-        let clip = clip.enter(kind, native, el.CurrentBoundingRectangle().map(rect_of).unwrap_or_default(), || {
+        let native = el.CurrentNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0);
+        let rect = el.CurrentBoundingRectangle().map(rect_of).unwrap_or_default();
+        let clip = clip.enter(kind, native != 0, rect, || {
             let first = walker.GetFirstChildElement(el).ok()?;
             (first.CurrentControlType().ok()?.0 == HEADER).then(|| first.CurrentBoundingRectangle().map(rect_of).ok())?
         });
@@ -816,7 +824,6 @@ unsafe fn walk_live(
                 if password {
                     states.push("password");
                 }
-                let native = el.CurrentNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0);
                 if read_only_box(role, enabled, can.value && live_bool(el, UIA_ValueIsReadOnlyPropertyId), native) {
                     states.push("read-only");
                 }
@@ -852,7 +859,7 @@ unsafe fn walk_live(
                     identity: format!("{kind}|{automation_id}|{name}"),
                     control_id,
                     parts,
-                    rect: el.CurrentBoundingRectangle().map(rect_of).unwrap_or_default(),
+                    rect,
                     native,
                     can,
                     element: Element(el.clone()),
@@ -1010,17 +1017,16 @@ fn cells_of_items(list: &IUIAutomationElement, wanted: std::ops::Range<usize>, c
         let is_item = auto.auto.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ListItemControlTypeId.0)).ok()?;
         // Below the list, not only in it: its items may sit in groups.
         let items = list.FindAllBuildCache(TreeScope_Descendants, &is_item, &cache).ok()?;
-        let all = 0..items.Length().unwrap_or(0) as usize;
+        let end = wanted.end.min(items.Length().unwrap_or(0) as usize);
         let mut out = Vec::new();
-        for at in wanted.start..wanted.end.min(all.end) {
+        for at in wanted.start..end {
             let item = items.GetElement(at as i32).ok()?;
             let mut parts = Vec::new();
             if let Ok(children) = item.GetCachedChildren() {
                 for at in 0..children.Length().unwrap_or(0) {
                     let part = children.GetElement(at).ok()?;
                     let column = cached_i32(&part, UIA_GridItemColumnPropertyId).filter(|_| cached_bool(&part, UIA_IsGridItemPatternAvailablePropertyId));
-                    let value = cached_text(&part, UIA_ValueValuePropertyId);
-                    parts.push((column, if value.is_empty() { text(part.CachedName()) } else { value }));
+                    parts.push((column, cell_text(&part)));
                 }
             }
             out.push(item_row(&text(item.CachedName()), parts, columns));
@@ -1372,6 +1378,11 @@ impl Element {
         }
     }
 
+    /// How many rows this grid says it has; None when it does not say.
+    pub fn row_count(&self) -> Option<usize> {
+        unsafe { self.0.GetCurrentPatternAs::<IUIAutomationGridPattern>(UIA_GridPatternId).and_then(|grid| grid.CurrentRowCount()) }.ok().and_then(|rows| usize::try_from(rows).ok())
+    }
+
     /// A grid's cells as rows of text, with its column headers, and how many rows and columns it
     /// has in all. Only the first `rows` by `columns` cells are read.
     /// Rows of the table this control is or sits in, after the first `skip`.
@@ -1404,11 +1415,11 @@ impl Element {
                 }
             }
             let wanted = grid_row_range(skip, rows, total_rows);
+            let width = total_columns.min(columns);
             // Some lists count their rows and columns but hand out none of the cells.
-            let hands_out = |row: usize| (0..total_columns.min(columns)).any(|column| grid.GetItem(row as i32, column as i32).is_ok());
             if !wanted.is_empty()
-                && !hands_out(wanted.start)
-                && let Some(cells) = cells_of_items(&owner, wanted.clone(), total_columns.min(columns), auto)
+                && (0..width).all(|column| grid.GetItem(wanted.start as i32, column as i32).is_err())
+                && let Some(cells) = cells_of_items(&owner, wanted.clone(), width, auto)
             {
                 return Ok(Table { headers, rows: cells, total_rows, total_columns });
             }
@@ -1416,7 +1427,7 @@ impl Element {
             for row in wanted {
                 let Ok(r) = i32::try_from(row) else { break };
                 let mut line = Vec::new();
-                for column in 0..total_columns.min(columns) {
+                for column in 0..width {
                     let Ok(c) = i32::try_from(column) else { break };
                     line.push(grid.GetItem(r, c).map(|item| cell(&item)).unwrap_or_default());
                 }
