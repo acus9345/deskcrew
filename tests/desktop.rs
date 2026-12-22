@@ -802,6 +802,13 @@ fn long_lists(r: &mut Report, work: &WorkDir, host: &str, dotnet: &str) {
         // Rows this list view calls on screen, though they are not, can still be named.
         let (ok, reply) = dc(a, &["do", "click 'Berry 5'", "-w", &title]);
         check("a click on a row out of view scrolls it into view first", ok && form.wait_for("berry Berry 5") && item(&reply, "Berry 5"), &reply);
+        let (_, seen) = dc(a, &["see", &title, "-f"]);
+        let five = ref_of(&seen, "\"Berry 5\"");
+        let (ok, reply) = dc(a, &["do", &format!("click 'Berry 55' --right; click {five} --right"), "-w", &title]);
+        check("a ref that an earlier step scrolled away is scrolled back", ok && form.text().matches("berry Berry 5\n").count() >= 2, &reply);
+        let (ok, reply) = dc(a, &["do", "drag 'Berry 5' 'Berry 55'", "-w", &title]);
+        check("a drag whose ends cannot both show is refused", !ok && reply.contains("both must show at once"), &reply);
+        check("and none of these pressed beside the list", !form.text().contains("missed"), &form.text());
     }
     form.close();
 }

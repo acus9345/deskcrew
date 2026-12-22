@@ -1428,11 +1428,13 @@ impl Service {
 
     /// A control's place on screen now, reading again if it was rebuilt since the last read.
     fn locate(&self, id: u32, tracked: &Tracked, view: &mut View) -> Result<(Node, Bounds), String> {
-        let node = view.nodes[&id].clone();
-        // Out of its list's view, its place on screen belongs to something else.
-        if node.outside {
+        // Out of its list's view, its place on screen belongs to something else. The rows that
+        // scrolling takes out of view are known by reading again.
+        if view.nodes[&id].outside {
             self.bring_into_view(tracked, view, id)?;
+            self.read(tracked, view, false)?;
         }
+        let node = view.nodes.get(&id).cloned().ok_or(format!("e{id} is gone: see"))?;
         if let Ok(rect) = node.element.rect() {
             return Ok((Node { rect, ..node }, rect));
         }
@@ -2987,11 +2989,27 @@ impl Service {
     }
 
     fn point_of(&self, word: &str, who: &str, tracked: &Tracked, view: &mut View) -> Result<(i32, i32), String> {
+        Ok(self.place_of(word, who, tracked, view)?.0)
+    }
+
+    /// A point, and the control it is the middle of, if any.
+    fn place_of(&self, word: &str, who: &str, tracked: &Tracked, view: &mut View) -> Result<((i32, i32), Option<Node>), String> {
         match self.resolve(word, who, tracked, view)? {
-            Target::Point(x, y) => Ok((x, y)),
-            Target::Control(id) => Ok(act::centre(self.locate(id, tracked, view)?.1)),
+            Target::Point(x, y) => Ok(((x, y), None)),
+            Target::Control(id) => self.locate(id, tracked, view).map(|(node, rect)| (act::centre(rect), Some(node))),
             Target::Menu(_) => Err("that is a menu entry, not a place".into()),
         }
+    }
+
+    /// Both ends of a drag. Scrolling the second into view may take the first away, and the press
+    /// would then pick up whatever took its place.
+    fn drag_ends(&self, who: &str, tracked: &Tracked, view: &mut View, from: &str, to: &str) -> Result<[(i32, i32); 2], String> {
+        let (start, held) = self.place_of(from, who, tracked, view)?;
+        let end = self.point_of(to, who, tracked, view)?;
+        if held.is_some_and(|node| node.element.rect().is_ok_and(|rect| act::centre(rect) != start)) {
+            return Err(format!("refused: '{from}' moved when '{to}' was brought into view: both must show at once"));
+        }
+        Ok([start, end])
     }
 
     /// Strokes by the quietest way the app accepts: messages to a classic window, the pen for one
@@ -3134,19 +3152,17 @@ impl Service {
                 return Err(PEN_LIMITS.into());
             }
             let finished = self.ghost_pen(tracked, |ghost| {
-                let start = self.point_of(from, who, tracked, view)?;
-                let end = self.point_of(to, who, tracked, view)?;
+                let ends = self.drag_ends(who, tracked, view, from, to)?;
                 let mut family = view.surfaces.clone();
                 family.push(tracked.hwnd);
-                let strokes = vec![real::trace(&[start, end], false)];
+                let strokes = vec![real::trace(&ends, false)];
                 self.run_ghost_strokes(ghost, &family, &strokes, button)
             })?;
             return if finished { Ok("ghost-pen".into()) } else { Err(STOPPED.into()) };
         }
-        let start = self.point_of(from, who, tracked, view)?;
-        let end = self.point_of(to, who, tracked, view)?;
-        self.overlay.move_to(who, start.0, start.1);
-        self.walk(who, flags, tracked, view, vec![real::trace(&[start, end], false)], false)
+        let ends = self.drag_ends(who, tracked, view, from, to)?;
+        self.overlay.move_to(who, ends[0].0, ends[0].1);
+        self.walk(who, flags, tracked, view, vec![real::trace(&ends, false)], false)
     }
 
     fn draw(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, words: &[String]) -> Reply {
