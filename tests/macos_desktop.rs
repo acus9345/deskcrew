@@ -805,6 +805,26 @@ fn macos_desktop_suite() {
         format!("after={front_after_key:?} | {reply}"),
     );
 
+    // Person minimizes their window while the agent works: it stays in the Dock.
+    let minimize = "a window minimized while an agent works stays minimized";
+    let _ = ax_minimized(cover_pid, Some(true));
+    let started = Instant::now();
+    while ax_minimized(cover_pid, None) != Some(true) && started.elapsed() < Duration::from_secs(3) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    if ax_minimized(cover_pid, None) != Some(true) {
+        r.skip(minimize, "the cover did not minimize");
+    } else {
+        let (ok, reply) = dc(a, &["do", "click Alpha; type Field ' dock'; click Alpha"]);
+        thread::sleep(Duration::from_millis(400));
+        let after = ax_minimized(cover_pid, None);
+        r.check(minimize, ok && after == Some(true), format!("minimized={after:?} front={:?} | {reply}", frontmost_pid()));
+    }
+    let _ = ax_minimized(cover_pid, Some(false));
+    thread::sleep(Duration::from_millis(600));
+    let _ = activate_pid(cover_pid);
+    thread::sleep(Duration::from_millis(120));
+
     // Person switches focus to a new foreground window themselves: subsequent background commands
     // on `form` must NOT yank focus back to `cover` or `form`.
     let switched_title = format!("deskcrew-switch-{stamp}");

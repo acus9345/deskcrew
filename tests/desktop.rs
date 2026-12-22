@@ -649,12 +649,18 @@ struct OwnWindow {
 
 impl OwnWindow {
     fn open(title: &str) -> Option<OwnWindow> {
+        OwnWindow::open_as(title, "STATIC")
+    }
+
+    /// A window of the system class `kind`. Those of "#32770", a dialog's, answer real clicks on
+    /// their title bar buttons, which "STATIC" ones let through.
+    fn open_as(title: &str, kind: &'static str) -> Option<OwnWindow> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, DispatchMessageW, PM_REMOVE, PeekMessageW, TranslateMessage, WS_OVERLAPPEDWINDOW, WS_VISIBLE};
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (sender, receiver) = std::sync::mpsc::channel();
         let (flag, name) = (stop.clone(), title.encode_utf16().chain([0]).collect::<Vec<u16>>());
         let thread = thread::spawn(move || unsafe {
-            let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+            let class: Vec<u16> = kind.encode_utf16().chain([0]).collect();
             let hwnd = CreateWindowExW(0, class.as_ptr(), name.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 360, 240, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
             let _ = sender.send(hwnd as usize);
             let mut message: MSG = std::mem::zeroed();
@@ -703,6 +709,114 @@ fn person_window(stamp: &str) -> Result<Person, String> {
     } else {
         Err(format!("no ordinary window is in front to stand in for yours (front is '{}' {}); set DESKCREW_TEST_FOREGROUND=1 on a machine nobody is using", title_of(hwnd), class_of(hwnd)))
     }
+}
+
+/// A real click on the window's minimize button, as the person's own.
+fn click_minimize_button(hwnd: usize) {
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::{MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, mouse_event},
+        WindowsAndMessaging::{SendMessageW, SetCursorPos, TITLEBARINFOEX, WM_GETTITLEBARINFOEX},
+    };
+    const MINIMIZE: usize = 2;
+    unsafe {
+        let mut bar: TITLEBARINFOEX = std::mem::zeroed();
+        bar.cbSize = std::mem::size_of::<TITLEBARINFOEX>() as u32;
+        SendMessageW(hwnd as HWND, WM_GETTITLEBARINFOEX, 0, &mut bar as *mut _ as LPARAM);
+        let button = bar.rgrect[MINIMIZE];
+        SetCursorPos((button.left + button.right) / 2, (button.top + button.bottom) / 2);
+        thread::sleep(Duration::from_millis(120));
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+        thread::sleep(Duration::from_millis(40));
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    }
+}
+
+/// The person puts their window away while an agent works in the next one. Windows then brings
+/// that one forward, which must not be taken for the agent's app stealing the front: the person's
+/// window would come back each time they minimize it.
+fn a_window_put_away_stays_away(r: &mut Report, work: &WorkDir, a: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_RESTORE, ShowWindowAsync};
+    let names = ["a window minimized while an agent works stays minimized", "a window hidden while an agent works stays hidden", "a window minimized during a launch stays minimized"];
+    if std::env::var_os("DESKCREW_TEST_FOREGROUND").is_none() {
+        for name in names {
+            r.skip(name, "it needs the front: run with DESKCREW_TEST_FOREGROUND=1 on a spare machine");
+        }
+        return;
+    }
+    let stamp = work.stamp();
+    let title = format!("deskcrew-next-{stamp}");
+    let form = Form::open_quiet(work.path(), "form.ps1", &title, 460, 330);
+    let person = OwnWindow::open_as(&format!("deskcrew-mine-{stamp}"), "#32770").expect("the stand-in window appears");
+    let agent = find_window(&title).expect("the form appears");
+    let away = || !visible(person.hwnd) || minimized(person.hwnd);
+    let bring_back = || {
+        unsafe { ShowWindowAsync(person.hwnd as HWND, SW_RESTORE) };
+        let front = make_foreground(person.hwnd);
+        put_below(agent, Some(person.hwnd));
+        // Past the time in which the tap on Alt still counts as the person switching windows.
+        thread::sleep(Duration::from_millis(1700));
+        front
+    };
+    // Whether the window goes away and is not seen again for a while.
+    let stays_away = |for_ms: u64| {
+        let started = Instant::now();
+        while !away() && started.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let gone = away();
+        let since = Instant::now();
+        let mut seen_again = 0;
+        while since.elapsed() < Duration::from_millis(for_ms) {
+            seen_again += usize::from(!away());
+            thread::sleep(Duration::from_millis(5));
+        }
+        (gone && seen_again == 0, format!("went away: {gone}, seen again {seen_again} times, front is now '{}'", title_of(foreground())))
+    };
+    for (name, minimize) in [(names[0], true), (names[1], false)] {
+        let front = bring_back();
+        let (ok, reply) = dc(a, &["click", "Alpha", "-w", &title]);
+        if !front || !ok || foreground() != person.hwnd {
+            r.check(name, false, format!("not set up: front {front}, '{}' is in front: {reply}", title_of(foreground())));
+            continue;
+        }
+        if minimize {
+            click_minimize_button(person.hwnd);
+        } else {
+            unsafe { ShowWindowAsync(person.hwnd as HWND, SW_HIDE) };
+        }
+        let (stayed, seen) = stays_away(900);
+        r.check(name, stayed, &seen);
+        r.check("and the next window, the agent's, has the front", foreground() == agent, &seen);
+        let (ok, reply) = dc(a, &["click", "Beta", "-w", &title]);
+        let (stayed, seen) = stays_away(900);
+        r.check("also when the agent works on", ok && stayed, format!("{seen}: {reply}"));
+    }
+
+    let charmap = r"C:\Windows\System32\charmap.exe";
+    if !Path::new(charmap).is_file() {
+        r.skip(names[2], "no charmap.exe on this machine");
+    } else {
+        let front = bring_back();
+        let before = z_order();
+        let agent_name = a.to_string();
+        let launch = thread::spawn(move || dc(&agent_name, &["launch", charmap]));
+        let started = Instant::now();
+        let opened = || fresh_windows(&before).into_iter().any(|h| visible(h) && !title_of(h).is_empty() && class_of(h) != "deskcrew");
+        while !opened() && started.elapsed() < Duration::from_secs(8) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        // The launch goes on watching for the new window reaching for the front.
+        thread::sleep(Duration::from_millis(300));
+        let (watching, was_front) = (!launch.is_finished(), foreground() == person.hwnd);
+        click_minimize_button(person.hwnd);
+        let (stayed, seen) = stays_away(1200);
+        let (ok, reply) = launch.join().unwrap_or_default();
+        r.check(names[2], front && ok && watching && was_front && stayed, format!("still launching {watching}, was in front {was_front}, {seen}: {reply}"));
+        if let Some(id) = reply.split_whitespace().nth(1).filter(|w| w.starts_with('w')) {
+            let _ = dc(a, &["close", "-w", id]);
+        }
+    }
+    form.close();
 }
 
 /// A Python that has Qt, looked for without starting the Microsoft Store's python.exe stub.
@@ -1059,6 +1173,8 @@ fn new_behaviours_on_a_real_desktop() {
         }
     }
 
+
+    a_window_put_away_stays_away(&mut r, &work, a);
 
     // The pen in a Store frame app (Calculator), covered and minimized.
     store_frame_pen(&mut r, work.path(), &stamp, a);

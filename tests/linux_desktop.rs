@@ -153,6 +153,14 @@ impl X11Probe {
         thread::sleep(Duration::from_millis(120));
     }
 
+    /// Minimize `win` the way its own title bar button does.
+    fn minimize_as_person(&self, win: u32) {
+        const ICONIC: u32 = 3;
+        let ev = ClientMessageEvent::new(32, win, self.atom("WM_CHANGE_STATE"), [ICONIC, 0, 0, 0, 0]);
+        let _ = self.conn.send_event(false, self.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, ev);
+        let _ = self.conn.flush();
+    }
+
     /// The window manager's frame of `win` (the child of the root it sits in).
     fn frame_of(&self, win: u32) -> u32 {
         let mut at = win;
@@ -959,6 +967,53 @@ fn linux_x11_desktop() {
         );
     } else {
         r.skip("person's focus switch preservation", "could not resolve XIDs for form/cover");
+    }
+
+    // Person minimizes their window while an agent works in the next one: it must stay minimized,
+    // though the window manager then hands the agent's window the focus.
+    if let (Some(fxid), Some(cxid)) = (form_xid, cover_xid) {
+        let mut came_back = Vec::new();
+        let (mut rounds, mut agent_got_focus) = (0, 0);
+        for delay in [0u64, 30, 60, 100, 160, 240, 350, 500] {
+            x11.switch_focus_as_person(fxid);
+            x11.switch_focus_as_person(cxid);
+            if !wait_until(Duration::from_secs(2), || !x11.is_iconic(cxid) && x11.active_window().is_some_and(|w| x11.same_client(w, cxid))) {
+                continue;
+            }
+            let (work_title, work_runner, work_click) = (title.clone(), runner.clone(), click_coord.clone());
+            let agent = thread::spawn(move || {
+                for step in [vec!["click", "Alpha"], vec!["click", &work_click], vec!["type", "Field", "m"]] {
+                    let _ = work_runner.run("Claude Code", &[step, vec!["-w", &work_title]].concat());
+                }
+            });
+            thread::sleep(Duration::from_millis(delay));
+            x11.minimize_as_person(cxid);
+            if !wait_until(Duration::from_secs(1), || x11.is_iconic(cxid)) {
+                let _ = agent.join();
+                continue;
+            }
+            rounds += 1;
+            let mut back = false;
+            while !agent.is_finished() {
+                back |= !x11.is_iconic(cxid);
+                agent_got_focus += usize::from(x11.active_window().is_some_and(|w| x11.same_client(w, fxid)));
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = agent.join();
+            thread::sleep(Duration::from_millis(200));
+            if back || !x11.is_iconic(cxid) {
+                came_back.push(delay);
+            }
+        }
+        let seen = format!("{rounds} rounds, came back when minimized after {came_back:?} ms, the agent's window had the focus {agent_got_focus} times");
+        if rounds == 0 {
+            r.skip("a window minimized while an agent works stays minimized", "the window manager did not minimize the cover");
+        } else {
+            r.check("a window minimized while an agent works stays minimized", came_back.is_empty(), &seen);
+        }
+        x11.switch_focus_as_person(cxid);
+    } else {
+        r.skip("a window minimized while an agent works stays minimized", "could not resolve XIDs for form/cover");
     }
 
     // Person switches to a third window C mid-stroke during --real draw: focus must NOT be yanked back to A.
