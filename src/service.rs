@@ -1438,23 +1438,30 @@ impl Service {
             Ok((Node { rect, ..node }, rect))
         };
         // Out of its list's view, its place on screen belongs to something else. An earlier step
-        // may have scrolled it away since the last read, or the window moved.
-        let known = view.nodes[&id].outside;
+        // may have scrolled it since the last read, or the window moved.
         let mut found = place(view);
-        if found.is_err() || !known && found.as_ref().is_ok_and(|(node, rect)| node.beyond(*rect)) {
+        if found.as_ref().map_or(true, |(node, rect)| node.beyond(*rect) != node.outside) {
             self.read(tracked, view, false)?;
             found = place(view);
         }
-        if found.as_ref().is_ok_and(|(node, rect)| node.beyond(*rect)) {
-            self.bring_into_view(tracked, view, id)?;
-            view.scrolls += 1;
-            self.read(tracked, view, false)?;
-            found = place(view);
-            if found.as_ref().is_ok_and(|(node, rect)| node.beyond(*rect)) {
-                return Err(CANNOT_SHOW.into());
-            }
+        let (node, rect) = found?;
+        if !node.beyond(rect) {
+            return Ok((node, rect));
         }
-        found
+        if node_disabled(&node) {
+            return Err("that control is disabled".into());
+        }
+        // Judged by where it is after, whatever the app says of the scrolling.
+        let _ = self.bring_into_view(tracked, view, id);
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(STOPPED.into());
+        }
+        view.scrolls += 1;
+        self.read(tracked, view, false)?;
+        let (node, rect) = place(view)?;
+        // A row that stays cut off by its list's edge is pressed on the part that shows.
+        let rect = if node.beyond(rect) { node.part_in_view(rect).ok_or(CANNOT_SHOW)? } else { rect };
+        Ok((Node { rect, ..node }, rect))
     }
 
     /// Bring the window forward for work that needs it, and give focus back after. Every point has

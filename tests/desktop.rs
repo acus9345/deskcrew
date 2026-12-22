@@ -799,6 +799,13 @@ fn long_lists(r: &mut Report, work: &WorkDir, host: &str, dotnet: &str) {
     let first = seen.lines().find(|l| l.contains("item \"Berry")).unwrap_or("").to_string();
     check("nor is the row under the headers", !top.is_empty() && first.contains(&format!("\"{top}\"")), &format!("top {top}, first {first}"));
 
+    let (_, seen) = dc(a, &["see", &title, "-f"]);
+    check("a last row with a third showing is listed", item(&seen, "Cherry 4") && !item(&seen, "Cherry 5"), &seen);
+    let (ok, reply) = dc(a, &["do", "click 'Cherry 4'", "-w", &title]);
+    check("and a click selects it", ok && told("cherry Cherry 4"), &reply);
+    let (ok, reply) = dc(a, &["do", "show 'Cherry 20'; show 'Cherry 1'; click 'Cherry 4' --right; click 'Cherry 2'; click 'Cherry 4' --right", "-w", &title]);
+    check("as does a right-click", ok && form.wait_for_count("cherry Cherry 4\n", 2, Duration::from_secs(3)), &reply);
+
     let (_, reply) = dc(a, &["click", "Pick", "-w", &title]);
     check("a dialog opens", told("dialog open"), &reply);
     let (ok, reply) = dc(a, &["do", "show 'Person 40'", "-w", &title]);

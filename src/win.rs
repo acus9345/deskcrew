@@ -244,6 +244,15 @@ fn own_windows(root: Hwnd) -> impl Iterator<Item = Hwnd> {
         .filter(move |&hwnd| hwnd == root || blocked || belongs(hwnd, &[root]))
 }
 
+/// Where a window draws, on screen: its box without its borders and scroll bars.
+pub fn client_on_screen(hwnd: Hwnd) -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::{Graphics::Gdi::ClientToScreen, UI::WindowsAndMessaging::GetClientRect};
+    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut at = POINT { x: 0, y: 0 };
+    let known = unsafe { GetClientRect(raw(hwnd), &mut rect) != 0 && ClientToScreen(raw(hwnd), &mut at) != 0 };
+    (known && rect.right > 0 && rect.bottom > 0).then_some((at.x, at.y, rect.right, rect.bottom))
+}
+
 /// The app's own window at this point: a dialog or menu `root` opened over itself is where a real
 /// click there would land.
 pub fn own_window_at(root: Hwnd, x: i32, y: i32) -> Hwnd {

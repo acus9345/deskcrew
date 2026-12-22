@@ -29,6 +29,18 @@ $berries.Location = New-Object System.Drawing.Point(10, 45); $berries.Size = New
 foreach ($i in 1..60) { [void]$berries.Items.Add("Berry $i").SubItems.Add("$($i + 100)") }
 $berries.Add_SelectedIndexChanged({ foreach ($item in $berries.SelectedItems) { Note "berry $($item.Text)"; Note "top $($berries.TopItem.Text)" } })
 $form.Controls.Add($berries)
+# A second list whose last row shows only its top third.
+$short = New-Object System.Windows.Forms.ListView
+$short.Name = 'Cherries'; $short.AccessibleName = 'Cherries'; $short.View = 'Details'; $short.FullRowSelect = $true
+$short.Location = New-Object System.Drawing.Point(215, 45); $short.Size = New-Object System.Drawing.Size(80, 120)
+[void]$short.Columns.Add('Cherry', 55)
+foreach ($i in 1..30) { [void]$short.Items.Add("Cherry $i") }
+$short.Add_SelectedIndexChanged({ foreach ($item in $short.SelectedItems) { Note "cherry $($item.Text)" } })
+$form.Controls.Add($short)
+$form.Add_Load({
+    $row = $short.GetItemRect(3)
+    $short.Height += $row.Top + [int]($row.Height / 3) - $short.ClientSize.Height
+})
 
 # Where rows below the list's box would lie: a press aimed there by mistake lands on it.
 $under = New-Object System.Windows.Forms.Panel

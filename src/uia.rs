@@ -79,6 +79,12 @@ impl Node {
     pub fn beyond(&self, rect: (i32, i32, i32, i32)) -> bool {
         self.shows.is_some_and(|area| beyond(area, rect))
     }
+
+    /// The part of this control, with its box at `rect` now, that its list shows. None when its
+    /// row is out of view.
+    pub fn part_in_view(&self, rect: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+        self.shows.filter(|area| !out_of(*area, rect)).and_then(|area| cut(area, rect))
+    }
 }
 
 pub struct Uia {
@@ -457,6 +463,11 @@ struct Clip {
     out: bool,
 }
 
+/// Where a control draws, when it is a window of its own. Only a list's rows are held to it.
+fn draws_in(native: Hwnd, kind: i32, rect: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    (native != 0).then(|| if lines::is_list(kind) { crate::win::client_on_screen(native).unwrap_or(rect) } else { rect })
+}
+
 /// Whether a row with this box is out of view in a list showing its rows in `area`. The edge of a
 /// row, left showing between the headers and the first row, is not a row in view.
 fn out_of(area: (i32, i32, i32, i32), rect: (i32, i32, i32, i32)) -> bool {
@@ -471,18 +482,19 @@ fn beyond(area: (i32, i32, i32, i32), rect: (i32, i32, i32, i32)) -> bool {
 }
 
 impl Clip {
-    /// The clip for a control of this kind and box, and for what is inside it. `header` gives the
-    /// box of the column headers at a list's top, which cover the rows scrolled under them.
-    fn enter(self, kind: i32, native: bool, rect: (i32, i32, i32, i32), header: impl FnOnce() -> Option<(i32, i32, i32, i32)>) -> Clip {
+    /// The clip for a control of this kind and box, and for what is inside it. `window` is where it
+    /// draws when it is a window of its own. `header` gives the box of the column headers at a
+    /// list's top, which cover the rows scrolled under them.
+    fn enter(self, kind: i32, window: Option<(i32, i32, i32, i32)>, rect: (i32, i32, i32, i32), header: impl FnOnce() -> Option<(i32, i32, i32, i32)>) -> Clip {
         let placed = rect.2 > 0 && rect.3 > 0;
-        if native {
+        if let Some(draws) = window {
             // Any window of its own may show elsewhere, as a dropdown's list does.
-            let area = (lines::is_list(kind) && placed).then(|| match header().and_then(|header| cut(rect, header)) {
+            let area = (lines::is_list(kind) && placed).then(|| match header().and_then(|header| cut(draws, header)) {
                 Some(header) => {
                     let top = header.1 + header.3;
-                    (rect.0, top, rect.2, rect.1 + rect.3 - top)
+                    (draws.0, top, draws.2, draws.1 + draws.3 - top)
                 }
-                None => rect,
+                None => draws,
             });
             return Clip { area, row: false, out: false };
         }
@@ -522,7 +534,7 @@ unsafe fn walk(
         }
         let native = el.CachedNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0);
         let rect = el.CachedBoundingRectangle().map(rect_of).unwrap_or_default();
-        let clip = clip.enter(kind, native != 0, rect, || {
+        let clip = clip.enter(kind, draws_in(native, kind, rect), rect, || {
             let first = el.GetCachedChildren().and_then(|all| all.GetElement(0)).ok()?;
             (first.CachedControlType().ok()?.0 == HEADER).then(|| first.CachedBoundingRectangle().map(rect_of).ok())?
         });
@@ -761,7 +773,7 @@ unsafe fn walk_live(
         }
         let native = el.CurrentNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0);
         let rect = el.CurrentBoundingRectangle().map(rect_of).unwrap_or_default();
-        let clip = clip.enter(kind, native != 0, rect, || {
+        let clip = clip.enter(kind, draws_in(native, kind, rect), rect, || {
             let first = walker.GetFirstChildElement(el).ok()?;
             (first.CurrentControlType().ok()?.0 == HEADER).then(|| first.CurrentBoundingRectangle().map(rect_of).ok())?
         });
@@ -1610,27 +1622,31 @@ mod tests {
         const TEXT: i32 = 50020;
         const GRID: i32 = 50036;
         let none = || None;
-        let list = Clip::default().enter(LIST, true, (100, 100, 200, 180), none);
+        let list = Clip::default().enter(LIST, Some((100, 100, 200, 180)), (100, 100, 200, 180), none);
         let row = |top: i32| (102, top, 160, 26);
         assert!(!list.out);
-        assert!(!list.enter(ITEM, false, row(100), none).out);
-        assert!(!list.enter(ITEM, false, row(270), none).out, "cut off by the edge, with a third showing");
-        assert!(list.enter(ITEM, false, row(277), none).out, "a sliver is not a row in view");
-        assert!(list.enter(ITEM, false, row(280), none).out);
-        assert!(list.enter(ITEM, false, row(1192), none).out);
-        assert!(list.enter(ITEM, false, row(-500), none).out);
-        assert!(list.enter(ITEM, false, (400, 120, 160, 26), none).out, "beside the box");
-        assert!(!list.enter(ITEM, false, (102, -400, 160, 2000), none).out, "taller than the list");
-        assert!(!list.enter(ITEM, false, (0, 0, 0, 0), none).out, "a row with no place says nothing");
+        assert!(!list.enter(ITEM, None, row(100), none).out);
+        assert!(!list.enter(ITEM, None, row(270), none).out, "cut off by the edge, with a third showing");
+        assert!(list.enter(ITEM, None, row(277), none).out, "a sliver is not a row in view");
+        assert!(list.enter(ITEM, None, row(280), none).out);
+        assert!(list.enter(ITEM, None, row(1192), none).out);
+        assert!(list.enter(ITEM, None, row(-500), none).out);
+        assert!(list.enter(ITEM, None, (400, 120, 160, 26), none).out, "beside the box");
+        assert!(!list.enter(ITEM, None, (102, -400, 160, 2000), none).out, "taller than the list");
+        assert!(!list.enter(ITEM, None, (0, 0, 0, 0), none).out, "a row with no place says nothing");
         // What is in a row goes with it.
-        assert!(list.enter(ITEM, false, row(1192), none).enter(TEXT, false, (200, 1192, 60, 26), none).out);
-        assert!(!list.enter(ITEM, false, row(120), none).enter(TEXT, false, (200, 120, 60, 26), none).out);
+        assert!(list.enter(ITEM, None, row(1192), none).enter(TEXT, None, (200, 1192, 60, 26), none).out);
+        assert!(!list.enter(ITEM, None, row(120), none).enter(TEXT, None, (200, 120, 60, 26), none).out);
         // A row inside another (a tree's) is judged by its own place.
-        assert!(!list.enter(ITEM, false, row(-500), none).enter(ITEM, false, row(120), none).out);
+        assert!(!list.enter(ITEM, None, row(-500), none).enter(ITEM, None, row(120), none).out);
+        // Its scroll bar, at the bottom of its box, shows no rows.
+        let barred = Clip::default().enter(LIST, Some((100, 100, 200, 160)), (100, 100, 200, 180), none);
+        assert!(barred.enter(ITEM, None, row(258), none).out);
+        assert!(!barred.enter(ITEM, None, row(250), none).out);
         // Column headers cover the rows scrolled under them.
-        let headed = Clip::default().enter(GRID, true, (100, 100, 200, 180), || Some((102, 102, 196, 30)));
-        assert!(headed.enter(ITEM, false, row(106), none).out);
-        assert!(!headed.enter(ITEM, false, row(134), none).out);
+        let headed = Clip::default().enter(GRID, Some((100, 100, 200, 180)), (100, 100, 200, 180), || Some((102, 102, 196, 30)));
+        assert!(headed.enter(ITEM, None, row(106), none).out);
+        assert!(!headed.enter(ITEM, None, row(134), none).out);
     }
 
     #[test]
@@ -1647,13 +1663,13 @@ mod tests {
         assert!(!beyond(area, (0, 0, 0, 0)), "no place");
         // Only rows, and what is in them, are held to the list's box.
         let none = || None;
-        let list = Clip::default().enter(50008, true, area, none);
+        let list = Clip::default().enter(50008, Some(area), area, none);
         assert_eq!(list.shows(), None);
-        assert_eq!(list.enter(50034, false, (100, 80, 200, 20), none).shows(), None);
-        let item = list.enter(50007, false, row(120), none);
+        assert_eq!(list.enter(50034, None, (100, 80, 200, 20), none).shows(), None);
+        let item = list.enter(50007, None, row(120), none);
         assert_eq!(item.shows(), Some(area));
-        assert_eq!(item.enter(50020, false, row(120), none).shows(), Some(area));
-        assert_eq!(item.enter(50004, true, row(120), none).shows(), None, "a box to edit it in is a window of its own");
+        assert_eq!(item.enter(50020, None, row(120), none).shows(), Some(area));
+        assert_eq!(item.enter(50004, Some(row(120)), row(120), none).shows(), None, "a box to edit it in is a window of its own");
     }
 
     #[test]
@@ -1664,13 +1680,13 @@ mod tests {
         let none = || None;
         let far = (100, 1000, 160, 26);
         // A list drawn by its app (WPF, a web page) may show rows in a popup, and says what is on screen itself.
-        assert!(!Clip::default().enter(LIST, false, (100, 100, 200, 180), none).enter(ITEM, false, far, none).out);
+        assert!(!Clip::default().enter(LIST, None, (100, 100, 200, 180), none).enter(ITEM, None, far, none).out);
         // A dropdown with a window of its own inside a list's row opens beyond the list.
-        let row = Clip::default().enter(LIST, true, (100, 100, 200, 180), none).enter(ITEM, false, (100, 120, 160, 26), none);
-        assert!(!row.enter(COMBO, true, (100, 120, 80, 26), none).enter(ITEM, false, far, none).out);
-        assert!(!row.enter(LIST, true, (100, 990, 160, 200), none).enter(ITEM, false, far, none).out);
+        let row = Clip::default().enter(LIST, Some((100, 100, 200, 180)), (100, 100, 200, 180), none).enter(ITEM, None, (100, 120, 160, 26), none);
+        assert!(!row.enter(COMBO, Some((100, 120, 80, 26)), (100, 120, 80, 26), none).enter(ITEM, None, far, none).out);
+        assert!(!row.enter(LIST, Some((100, 990, 160, 200)), (100, 990, 160, 200), none).enter(ITEM, None, far, none).out);
         // A list with no box says nothing about its rows.
-        assert!(!Clip::default().enter(LIST, true, (0, 0, 0, 0), none).enter(ITEM, false, far, none).out);
+        assert!(!Clip::default().enter(LIST, Some((0, 0, 0, 0)), (0, 0, 0, 0), none).enter(ITEM, None, far, none).out);
     }
 
     #[test]
