@@ -69,6 +69,16 @@ pub struct Node {
     // Scrolled out of its list's box, though the app does not say so: kept to be found by name,
     // but not listed.
     pub outside: bool,
+    // For a row of a list with a window of its own, and what is in it: where that list shows its rows.
+    pub shows: Option<(i32, i32, i32, i32)>,
+}
+
+impl Node {
+    /// Whether this control, with its box at `rect` now, cannot be pressed there: its row is out
+    /// of its list's view, or so far cut off that its middle is.
+    pub fn beyond(&self, rect: (i32, i32, i32, i32)) -> bool {
+        self.shows.is_some_and(|area| beyond(area, rect))
+    }
 }
 
 pub struct Uia {
@@ -443,7 +453,21 @@ const HEADER: i32 = 50034;
 #[derive(Clone, Copy, Default)]
 struct Clip {
     area: Option<(i32, i32, i32, i32)>,
+    row: bool,
     out: bool,
+}
+
+/// Whether a row with this box is out of view in a list showing its rows in `area`. The edge of a
+/// row, left showing between the headers and the first row, is not a row in view.
+fn out_of(area: (i32, i32, i32, i32), rect: (i32, i32, i32, i32)) -> bool {
+    rect.2 > 0 && rect.3 > 0 && cut(area, rect).is_none_or(|part| part.3 < rect.3.min(area.3) / 4)
+}
+
+/// Whether the middle of this box is no place to press in a list showing its rows in `area`. A
+/// row taller than the list has its middle out of view however it is scrolled.
+fn beyond(area: (i32, i32, i32, i32), rect: (i32, i32, i32, i32)) -> bool {
+    let middle = rect.1 + rect.3 / 2;
+    out_of(area, rect) || rect.3 > 0 && rect.3 <= area.3 && !(area.1..area.1 + area.3).contains(&middle)
 }
 
 impl Clip {
@@ -460,13 +484,17 @@ impl Clip {
                 }
                 None => rect,
             });
-            return Clip { area, out: false };
+            return Clip { area, row: false, out: false };
         }
         match self.area {
-            // The edge of a row, left showing between the headers and the first row, is not a row in view.
-            Some(area) if lines::is_row(kind) && placed => Clip { out: cut(area, rect).is_none_or(|part| part.3 < rect.3.min(area.3) / 4), ..self },
+            Some(area) if lines::is_row(kind) && placed => Clip { row: true, out: out_of(area, rect), ..self },
             _ => self,
         }
+    }
+
+    /// Where a row being read, or what is in it, can show.
+    fn shows(self) -> Option<(i32, i32, i32, i32)> {
+        self.area.filter(|_| self.row)
     }
 }
 
@@ -582,6 +610,7 @@ unsafe fn walk(
                     },
                     element: Element(first.clone()),
                     outside: clip.out,
+                    shows: clip.shows(),
                 });
             }
             return;
@@ -664,6 +693,7 @@ unsafe fn walk(
                     can,
                     element: Element(el.clone()),
                     outside: clip.out,
+                    shows: clip.shows(),
                 });
                 if lines::is_row(kind) {
                     own = Some(nodes.len() - 1);
@@ -864,6 +894,7 @@ unsafe fn walk_live(
                     can,
                     element: Element(el.clone()),
                     outside: clip.out,
+                    shows: clip.shows(),
                 });
                 if lines::is_row(kind) {
                     own = Some(nodes.len() - 1);
@@ -1006,8 +1037,8 @@ fn rows_of(element: &IUIAutomationElement, skip: usize, rows: usize, columns: us
 }
 
 /// The cells of a list read from its items, by the column each part of an item says it is in. None
-/// when it has no items at `wanted`.
-fn cells_of_items(list: &IUIAutomationElement, wanted: std::ops::Range<usize>, columns: usize, auto: &Uia) -> Option<Vec<Vec<String>>> {
+/// when it does not hold an item for each of its `total` rows: which row an item is would be a guess.
+fn cells_of_items(list: &IUIAutomationElement, wanted: std::ops::Range<usize>, total: usize, columns: usize, auto: &Uia) -> Option<Vec<Vec<String>>> {
     unsafe {
         let cache = auto.auto.CreateCacheRequest().ok()?;
         for id in [UIA_NamePropertyId, UIA_ValueValuePropertyId, UIA_GridItemColumnPropertyId, UIA_IsGridItemPatternAvailablePropertyId] {
@@ -1017,9 +1048,11 @@ fn cells_of_items(list: &IUIAutomationElement, wanted: std::ops::Range<usize>, c
         let is_item = auto.auto.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ListItemControlTypeId.0)).ok()?;
         // Below the list, not only in it: its items may sit in groups.
         let items = list.FindAllBuildCache(TreeScope_Descendants, &is_item, &cache).ok()?;
-        let end = wanted.end.min(items.Length().unwrap_or(0) as usize);
+        if items.Length().unwrap_or(0) as usize != total {
+            return None;
+        }
         let mut out = Vec::new();
-        for at in wanted.start..end {
+        for at in wanted {
             let item = items.GetElement(at as i32).ok()?;
             let mut parts = Vec::new();
             if let Ok(children) = item.GetCachedChildren() {
@@ -1031,7 +1064,7 @@ fn cells_of_items(list: &IUIAutomationElement, wanted: std::ops::Range<usize>, c
             }
             out.push(item_row(&text(item.CachedName()), parts, columns));
         }
-        (!out.is_empty()).then_some(out)
+        Some(out)
     }
 }
 
@@ -1245,9 +1278,10 @@ impl Element {
         unsafe { live_bool(&self.0, UIA_IsScrollPatternAvailablePropertyId) && live_bool(&self.0, UIA_ScrollVerticallyScrollablePropertyId) }
     }
 
-    /// The controls above this one, nearest first, up to the first of `windows` met (left out),
-    /// and that window. None when no such window is above it.
-    fn above(&self, auto: &Uia, windows: &[Hwnd]) -> Option<(Vec<IUIAutomationElement>, Hwnd)> {
+    /// The controls above this one, nearest first, up to the window it is in (left out), and that
+    /// window: `top`, or a dialog or popup of it, which Windows lists under it. None when neither
+    /// is above it.
+    fn above(&self, auto: &Uia, top: Hwnd) -> Option<(Vec<IUIAutomationElement>, Hwnd)> {
         const MOST_LEVELS: usize = 32;
         let mut out = Vec::new();
         unsafe {
@@ -1256,7 +1290,7 @@ impl Element {
             while out.len() < MOST_LEVELS {
                 let parent = walker.GetParentElement(&at).ok()?;
                 let window = parent.CurrentNativeWindowHandle().map(|h| h.0 as Hwnd).unwrap_or(0);
-                if windows.contains(&window) {
+                if window == top || window != 0 && crate::win::root_of(window) == window {
                     return Some((out, window));
                 }
                 out.push(parent.clone());
@@ -1266,16 +1300,22 @@ impl Element {
         None
     }
 
+    /// The window this control is in: `top`, or a dialog or popup of it.
+    pub fn window(&self, auto: &Uia, top: Hwnd) -> Hwnd {
+        self.above(auto, top).map_or(top, |(_, window)| window)
+    }
+
     /// What scrolls this control into view: the nearest control above it that scrolls up and
     /// down through accessibility. None when the window comes first.
-    pub fn scroller(&self, auto: &Uia, windows: &[Hwnd]) -> Option<Element> {
-        self.above(auto, windows)?.0.into_iter().map(Element).find(Element::scrolls_vertically)
+    pub fn scroller(&self, auto: &Uia, top: Hwnd) -> Option<Element> {
+        self.above(auto, top)?.0.into_iter().map(Element).find(Element::scrolls_vertically)
     }
 
     /// The part of the screen where this control can show: the boxes of the controls above it
-    /// and of the one of `windows` it is in, cut to one another. None when they share no part.
-    pub fn shown_within(&self, auto: &Uia, windows: &[Hwnd]) -> Option<(i32, i32, i32, i32)> {
-        let (above, window) = self.above(auto, windows).unwrap_or_else(|| (Vec::new(), windows.first().copied().unwrap_or(0)));
+    /// and of the window it is in (`top`, or a dialog of it), cut to one another. None when they
+    /// share no part.
+    pub fn shown_within(&self, auto: &Uia, top: Hwnd) -> Option<(i32, i32, i32, i32)> {
+        let (above, window) = self.above(auto, top).unwrap_or((Vec::new(), top));
         let mut area = crate::win::rect(window);
         for parent in above {
             let rect = unsafe { parent.CurrentBoundingRectangle() }.map(rect_of).ok()?;
@@ -1419,7 +1459,7 @@ impl Element {
             // Some lists count their rows and columns but hand out none of the cells.
             if !wanted.is_empty()
                 && (0..width).all(|column| grid.GetItem(wanted.start as i32, column as i32).is_err())
-                && let Some(cells) = cells_of_items(&owner, wanted.clone(), width, auto)
+                && let Some(cells) = cells_of_items(&owner, wanted.clone(), total_rows, width, auto)
             {
                 return Ok(Table { headers, rows: cells, total_rows, total_columns });
             }
@@ -1591,6 +1631,29 @@ mod tests {
         let headed = Clip::default().enter(GRID, true, (100, 100, 200, 180), || Some((102, 102, 196, 30)));
         assert!(headed.enter(ITEM, false, row(106), none).out);
         assert!(!headed.enter(ITEM, false, row(134), none).out);
+    }
+
+    #[test]
+    fn a_row_is_pressed_only_where_its_middle_shows() {
+        let area = (100, 100, 200, 180);
+        let row = |top: i32| (102, top, 160, 26);
+        assert!(!beyond(area, row(100)));
+        assert!(!beyond(area, row(266)), "its middle is on the last line that shows");
+        assert!(beyond(area, row(270)), "listed, but its middle is below the box");
+        assert!(beyond(area, row(86)), "and above it");
+        assert!(beyond(area, row(1192)) && beyond(area, row(-500)));
+        assert!(!beyond(area, (102, 120, 900, 26)), "wider than the list: scrolling up or down changes nothing");
+        assert!(!beyond(area, (102, -400, 160, 700)), "taller than the list");
+        assert!(!beyond(area, (0, 0, 0, 0)), "no place");
+        // Only rows, and what is in them, are held to the list's box.
+        let none = || None;
+        let list = Clip::default().enter(50008, true, area, none);
+        assert_eq!(list.shows(), None);
+        assert_eq!(list.enter(50034, false, (100, 80, 200, 20), none).shows(), None);
+        let item = list.enter(50007, false, row(120), none);
+        assert_eq!(item.shows(), Some(area));
+        assert_eq!(item.enter(50020, false, row(120), none).shows(), Some(area));
+        assert_eq!(item.enter(50004, true, row(120), none).shows(), None, "a box to edit it in is a window of its own");
     }
 
     #[test]

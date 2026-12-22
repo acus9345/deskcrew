@@ -27,7 +27,7 @@ $berries.Name = 'Berries'; $berries.AccessibleName = 'Berries'; $berries.View = 
 $berries.Location = New-Object System.Drawing.Point(10, 45); $berries.Size = New-Object System.Drawing.Size(200, 120)
 [void]$berries.Columns.Add('Berry', 100); [void]$berries.Columns.Add('Count', 60)
 foreach ($i in 1..60) { [void]$berries.Items.Add("Berry $i").SubItems.Add("$($i + 100)") }
-$berries.Add_SelectedIndexChanged({ foreach ($item in $berries.SelectedItems) { Note "berry $($item.Text)" } })
+$berries.Add_SelectedIndexChanged({ foreach ($item in $berries.SelectedItems) { Note "berry $($item.Text)"; Note "top $($berries.TopItem.Text)" } })
 $form.Controls.Add($berries)
 
 # Where rows below the list's box would lie: a press aimed there by mistake lands on it.

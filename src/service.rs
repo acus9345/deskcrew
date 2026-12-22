@@ -286,6 +286,8 @@ struct View {
     read_once: bool,
     // The last look at the part with no controls: its picture's fingerprint and what it said.
     blind: Option<(u64, Vec<String>)>,
+    // How many times a row was scrolled into view for an action: points taken before are off.
+    scrolls: usize,
     // Where the captions left out of the list sit: they are not a part with no controls.
     quiet: Vec<Bounds>,
 }
@@ -769,6 +771,8 @@ fn drop_repeats<T>(nodes: &mut Vec<T>, from: usize, met: &mut HashSet<Vec<i32>>,
     }));
     repeated
 }
+
+const CANNOT_SHOW: &str = "that control cannot scroll into view: scroll the list it is in";
 
 /// Where a control lies against the part of the window that shows it: above it (Less), in view
 /// (Equal) or below it (Greater), by its middle. None when it has no place on screen.
@@ -1428,20 +1432,29 @@ impl Service {
 
     /// A control's place on screen now, reading again if it was rebuilt since the last read.
     fn locate(&self, id: u32, tracked: &Tracked, view: &mut View) -> Result<(Node, Bounds), String> {
-        // Out of its list's view, its place on screen belongs to something else. The rows that
-        // scrolling takes out of view are known by reading again.
-        if view.nodes[&id].outside {
-            self.bring_into_view(tracked, view, id)?;
+        let place = |view: &View| -> Result<(Node, Bounds), String> {
+            let node = view.nodes.get(&id).cloned().ok_or(format!("e{id} is gone: see"))?;
+            let rect = node.element.rect()?;
+            Ok((Node { rect, ..node }, rect))
+        };
+        // Out of its list's view, its place on screen belongs to something else. An earlier step
+        // may have scrolled it away since the last read, or the window moved.
+        let known = view.nodes[&id].outside;
+        let mut found = place(view);
+        if found.is_err() || !known && found.as_ref().is_ok_and(|(node, rect)| node.beyond(*rect)) {
             self.read(tracked, view, false)?;
+            found = place(view);
         }
-        let node = view.nodes.get(&id).cloned().ok_or(format!("e{id} is gone: see"))?;
-        if let Ok(rect) = node.element.rect() {
-            return Ok((Node { rect, ..node }, rect));
+        if found.as_ref().is_ok_and(|(node, rect)| node.beyond(*rect)) {
+            self.bring_into_view(tracked, view, id)?;
+            view.scrolls += 1;
+            self.read(tracked, view, false)?;
+            found = place(view);
+            if found.as_ref().is_ok_and(|(node, rect)| node.beyond(*rect)) {
+                return Err(CANNOT_SHOW.into());
+            }
         }
-        self.read(tracked, view, false)?;
-        let node = view.nodes.get(&id).cloned().ok_or(format!("e{id} is gone: see"))?;
-        let rect = node.element.rect()?;
-        Ok((node, rect))
+        found
     }
 
     /// Bring the window forward for work that needs it, and give focus back after. Every point has
@@ -1890,9 +1903,9 @@ impl Service {
                 && view.surfaces.is_empty()
                 && node.as_ref().is_some_and(|node| node.parts.role != "menuitem"));
         // A row of a classic list in a dialog read with this window is clicked in that dialog.
-        if !by_message && !view.surfaces.is_empty() {
-            let home = win::own_window_at(tracked.hwnd, x, y);
-            if view.surfaces.contains(&home) && node.as_ref().is_some_and(|node| act::is_classic_row(node, home)) {
+        if let Some(row) = node.as_ref().filter(|node| node.shows.is_some()) {
+            let home = row.element.window(&self.uia, tracked.hwnd);
+            if home != tracked.hwnd && act::is_classic_row(row, home) {
                 return act::post_click(home, x, y, flags.right, flags.double);
             }
         }
@@ -2927,16 +2940,13 @@ impl Service {
     fn scroll_into_view(&self, tracked: &Tracked, view: &View, id: u32) -> Reply {
         use std::cmp::Ordering::{Equal, Greater, Less};
         const MOST_STEPS: usize = 200;
-        const CANNOT: &str = "that control cannot scroll into view: scroll the list it is in";
         let node = &view.nodes[&id];
-        // It may be in a dialog or popup read with the window, which is a window of its own.
-        let windows: Vec<Hwnd> = std::iter::once(tracked.hwnd).chain(view.surfaces.iter().copied()).collect();
-        let list = node.element.scroller(&self.uia, &windows);
+        let list = node.element.scroller(&self.uia, tracked.hwnd);
         // Where it can show: the part of the list on screen, which stays put as the list scrolls
         // the controls inside it; with no list, the part every control above it leaves.
         let area = match &list {
-            Some(list) => list.rect().ok().zip(list.shown_within(&self.uia, &windows)).and_then(|(own, above)| uia::cut(own, above)),
-            None => node.element.shown_within(&self.uia, &windows),
+            Some(list) => list.rect().ok().zip(list.shown_within(&self.uia, tracked.hwnd)).and_then(|(own, above)| uia::cut(own, above)),
+            None => node.element.shown_within(&self.uia, tracked.hwnd),
         };
         // Up or down of the part on screen by its middle; in view only when sideways too, and
         // out of it only sideways says nothing of up or down.
@@ -2948,7 +2958,7 @@ impl Service {
         let shown = || at() == Some(Equal) && !node.element.offscreen();
         let Some(list) = list else {
             // Nothing scrolls it: in view already, or out of reach.
-            return if shown() { Ok("show".into()) } else { Err(CANNOT.into()) };
+            return if shown() { Ok("show".into()) } else { Err(CANNOT_SHOW.into()) };
         };
         // Down, up, or both in turn when it has no place on screen to tell by.
         let ways: &[bool] = match at() {
@@ -2985,7 +2995,7 @@ impl Service {
                 let _ = list.set_vertical_percent(percent);
             }
         }
-        Err(CANNOT.into())
+        Err(CANNOT_SHOW.into())
     }
 
     fn point_of(&self, word: &str, who: &str, tracked: &Tracked, view: &mut View) -> Result<(i32, i32), String> {
@@ -3004,10 +3014,15 @@ impl Service {
     /// Both ends of a drag. Scrolling the second into view may take the first away, and the press
     /// would then pick up whatever took its place.
     fn drag_ends(&self, who: &str, tracked: &Tracked, view: &mut View, from: &str, to: &str) -> Result<[(i32, i32); 2], String> {
+        let before = view.scrolls;
         let (start, held) = self.place_of(from, who, tracked, view)?;
-        let end = self.point_of(to, who, tracked, view)?;
-        if held.is_some_and(|node| node.element.rect().is_ok_and(|rect| act::centre(rect) != start)) {
-            return Err(format!("refused: '{from}' moved when '{to}' was brought into view: both must show at once"));
+        let between = view.scrolls;
+        let (end, _) = self.place_of(to, who, tracked, view)?;
+        // A point is a place in a picture taken before anything scrolled.
+        let still = |node: Node| node.element.rect().is_ok_and(|rect| act::centre(rect) == start);
+        let lost = view.scrolls != between && !held.is_some_and(still) || between != before && is_point(to).is_some();
+        if lost {
+            return Err(format!("refused: bringing one end into view moved the list under the other: '{from}' and '{to}' must both show at once"));
         }
         Ok([start, end])
     }
@@ -3701,7 +3716,7 @@ impl Service {
         let holder = view
             .nodes
             .iter()
-            .filter(|(_, n)| n.rect.0 <= x + w / 8 && n.rect.1 <= y + h / 8 && n.rect.0 + n.rect.2 >= x + w * 7 / 8 && n.rect.1 + n.rect.3 >= y + h * 7 / 8)
+            .filter(|(_, n)| !n.outside && n.rect.0 <= x + w / 8 && n.rect.1 <= y + h / 8 && n.rect.0 + n.rect.2 >= x + w * 7 / 8 && n.rect.1 + n.rect.3 >= y + h * 7 / 8)
             .min_by_key(|(_, n)| n.rect.2 as i64 * n.rect.3 as i64)
             .map(|(id, _)| *id);
         let picture = holder.map_or_else(|| format!("shot --region {x},{y},{w},{h}"), |id| format!("shot e{id}"));

@@ -768,12 +768,22 @@ fn long_lists(r: &mut Report, work: &WorkDir, host: &str, dotnet: &str) {
     let a = "lists";
     let title = format!("deskcrew-lists-{}-{}", host.trim_end_matches(".exe"), work.stamp());
     let form = Form::open_script_on(host, Duration::from_secs(40), work.path(), "lists.ps1", &title, 200, 120, false);
+    // A whole line, so that "Berry 50" is not taken for "Berry 5".
+    let told = |line: &str| form.wait_for_count(&format!("{line}\n"), 1, Duration::from_secs(3));
     let mut check = |name: &str, ok: bool, detail: &str| r.check(&format!("{dotnet}: {name}"), ok, detail);
     let item = |list: &str, name: &str| list.lines().any(|l| l.contains(&format!("item \"{name}\"")));
 
     let (_, seen) = dc(a, &["see", &title, "-f"]);
     check("a list view's rows in view are listed", item(&seen, "Berry 1") && item(&seen, "Berry 2"), &seen);
     check("and its rows below the box are not", !item(&seen, "Berry 30") && !item(&seen, "Berry 60"), seen.lines().next().unwrap_or(""));
+    // The first line of a read: how many controls are listed, and how many are off screen.
+    let counts = |seen: &str| {
+        let numbers: Vec<usize> = seen.lines().next().unwrap_or("").rsplit('"').next().unwrap_or("").split_whitespace().filter_map(|word| word.parse().ok()).collect();
+        (numbers.first().copied().unwrap_or(0), numbers.get(1).copied().unwrap_or(0))
+    };
+    let (_, every) = dc(a, &["see", &title, "-a"]);
+    let ((listed, off), (all, none)) = (counts(&seen), counts(&every));
+    check("they are counted as off screen, and see -a lists them", off >= 50 && listed + off == all && none == 0 && item(&dc(a, &["see", &title, "-a", "--find", "Berry 60"]).1, "Berry 60"), &format!("{listed} listed, {off} off, {all} in all"));
     let (ok, table) = dc(a, &["table", "Berries", "-w", &title]);
     let rows: Vec<&str> = table.lines().collect();
     check("table reads the cells of a list view", ok && rows.contains(&"Berry\tCount") && rows.contains(&"Berry 1\t101") && rows.contains(&"Berry 60\t160"), &table);
@@ -781,35 +791,60 @@ fn long_lists(r: &mut Report, work: &WorkDir, host: &str, dotnet: &str) {
     check("and from a later row on", ok && !rest.contains("Berry 58") && rest.contains("Berry 59\t159"), &rest);
 
     let (ok, reply) = dc(a, &["do", "show 'Berry 50'; click 'Berry 50'", "-w", &title]);
-    check("a list view's row out of view is shown and clicked", ok && form.wait_for("berry Berry 50") && item(&reply, "Berry 50"), &reply);
+    check("a list view's row out of view is shown and clicked", ok && told("berry Berry 50") && item(&reply, "Berry 50"), &reply);
     let (_, seen) = dc(a, &["see", &title, "-f"]);
-    check("rows scrolled above the box, under the headers, are not listed", !item(&seen, "Berry 1") && !item(&seen, "Berry 40") && item(&seen, "Berry 50"), &seen);
+    check("rows scrolled above the box are not listed", !item(&seen, "Berry 1") && !item(&seen, "Berry 40") && item(&seen, "Berry 50"), &seen);
+    // The row the list itself calls its first: the one before it lies under the column headers.
+    let top = form.text().lines().rev().find_map(|l| l.strip_prefix("top ").map(str::to_string)).unwrap_or_default();
+    let first = seen.lines().find(|l| l.contains("item \"Berry")).unwrap_or("").to_string();
+    check("nor is the row under the headers", !top.is_empty() && first.contains(&format!("\"{top}\"")), &format!("top {top}, first {first}"));
 
     let (_, reply) = dc(a, &["click", "Pick", "-w", &title]);
-    check("a dialog opens", form.wait_for("dialog open"), &reply);
+    check("a dialog opens", told("dialog open"), &reply);
     let (ok, reply) = dc(a, &["do", "show 'Person 40'", "-w", &title]);
     let (_, found) = dc(a, &["see", &title, "--find", "Person 40"]);
     check("show finds a row of a list in a dialog, once", ok && found.lines().filter(|l| l.contains("item \"Person 40\"")).count() == 1, &format!("{reply} | {found}"));
+    let (_, seen) = dc(a, &["see", &title, "-f"]);
+    let (_, every) = dc(a, &["see", &title, "-a"]);
+    let ((listed, off), (all, _)) = (counts(&seen), counts(&every));
+    check("the dialog's rows are counted once", off >= 100 && listed + off == all, &format!("{listed} listed, {off} off, {all} in all"));
     let (ok, reply) = dc(a, &["do", "click 'Person 40'", "-w", &title]);
-    check("and a click selects it", ok && form.wait_for("name Person 40"), &reply);
+    check("and a click selects it", ok && told("name Person 40"), &reply);
     let (ok, reply) = dc(a, &["do", "show 'Person 2'", "-w", &title]);
     let (_, found) = dc(a, &["see", &title, "--find", "Person 2"]);
     check("show scrolls the dialog's list back up", ok && item(&found, "Person 2"), &format!("{reply} | {found}"));
     let (ok, reply) = dc(a, &["do", "show Accept; click Accept", "-w", &title]);
-    check("show takes a control in view in a dialog", ok && form.wait_for("accepted"), &reply);
+    check("show takes a control in view in a dialog", ok && told("accepted"), &reply);
     check("nothing was pressed beside the lists", !form.text().contains("missed"), &form.text());
     if dotnet == "modern .NET" {
         // Rows this list view calls on screen, though they are not, can still be named.
         let (ok, reply) = dc(a, &["do", "click 'Berry 5'", "-w", &title]);
-        check("a click on a row out of view scrolls it into view first", ok && form.wait_for("berry Berry 5") && item(&reply, "Berry 5"), &reply);
+        check("a click on a row out of view scrolls it into view first", ok && told("berry Berry 5") && item(&reply, "Berry 5"), &reply);
         let (_, seen) = dc(a, &["see", &title, "-f"]);
-        let five = ref_of(&seen, "\"Berry 5\"");
+        let (five, six) = (ref_of(&seen, "\"Berry 5\""), ref_of(&seen, "\"Berry 6\""));
         let (ok, reply) = dc(a, &["do", &format!("click 'Berry 55' --right; click {five} --right"), "-w", &title]);
         check("a ref that an earlier step scrolled away is scrolled back", ok && form.text().matches("berry Berry 5\n").count() >= 2, &reply);
         let (ok, reply) = dc(a, &["do", "drag 'Berry 5' 'Berry 55'", "-w", &title]);
-        check("a drag whose ends cannot both show is refused", !ok && reply.contains("both must show at once"), &reply);
+        check("a drag whose ends cannot both show is refused", !ok && reply.contains("must both show at once"), &reply);
+        let _ = dc(a, &["do", "show 'Berry 5'", "-w", &title]);
+        let _ = dc(a, &["shot", "-f", "-w", &title]);
+        let (ok, reply) = dc(a, &["do", "drag 100,130 'Berry 55'", "-w", &title]);
+        check("so is one from a point that scrolling moved the list under", !ok && reply.contains("must both show at once"), &reply);
+        let (ok, reply) = dc(a, &["do", &format!("show 'Berry 5'; scroll Berries down 20; click {six} --right"), "-w", &title]);
+        check("a ref scrolled away by a scroll step is scrolled back", ok && told("berry Berry 6"), &reply);
+        let (ok, reply) = dc(a, &["do", "click 130 --right", "-w", &title]);
+        check("a cell's text in a row out of view brings its row into view", ok && told("berry Berry 30"), &reply);
         check("and none of these pressed beside the list", !form.text().contains("missed"), &form.text());
     }
+    // A service that first meets the window with its dialog already open.
+    let _ = dc(a, &["quit"]);
+    let (_, seen) = dc(a, &["see", &title, "-f"]);
+    check("a dialog already open is read with its window", item(&seen, "Person 2") && seen.contains("Accept"), &seen);
+    let (ok, reply) = dc(a, &["do", "show 'Person 45'; click 'Person 45'", "-w", &title]);
+    check("show and click work in it", ok && told("name Person 45"), &reply);
+    let (ok, reply) = dc(a, &["do", "show Accept", "-w", &title]);
+    check("and show takes a control in view there", ok, &reply);
+    check("nothing was pressed beside the lists in the end", !form.text().contains("missed"), &form.text());
     form.close();
 }
 
