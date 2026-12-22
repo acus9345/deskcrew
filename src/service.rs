@@ -1760,8 +1760,8 @@ impl Service {
         result
     }
 
-    /// The window that a click on this control is posted to: the dialog or popup it is in, or the
-    /// tracked window, also when only a point is known.
+    /// The window that a click, a turn of the wheel or a hover on this control is posted to: the
+    /// dialog or popup it is in, or the tracked window, also when only a point is known.
     fn window_of(&self, tracked: &Tracked, node: Option<&Node>) -> Hwnd {
         let home = node.map_or(tracked.hwnd, |node| node.element.window(&self.uia, tracked.hwnd));
         // Popups of WinUI apps take no posted clicks, which their class does not tell: the app's
@@ -2180,8 +2180,8 @@ impl Service {
                 let points: Vec<(i32, i32)> = target_node.as_ref().map(|(_, p)| *p).into_iter().collect();
                 let chord = real::chord("ctrl+v")?;
                 return self.front_if_already(tracked, view, &points, Loan::Keys, || {
-                    if let Some((_, (cx, cy))) = target_node {
-                        press_at(tracked.hwnd, cx, cy, flags)?;
+                    if let Some((node, (cx, cy))) = &target_node {
+                        press_at(self.window_of(tracked, Some(node)), *cx, *cy, flags)?;
                     }
                     real::check_front(tracked.hwnd, &view.surfaces)?;
                     real::press_chord(&chord);
@@ -2439,17 +2439,17 @@ impl Service {
 
     fn hover(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, word: &str) -> Reply {
         // A name that fits several things means the menu entry with a submenu, when one is open.
-        let (x, y) = match self.resolve_for(word, who, tracked, view, |n| n.parts.role == "menuitem" && n.parts.states.contains(&"closed"))? {
-            Target::Point(x, y) => (x, y),
+        let (node, (x, y)) = match self.resolve_for(word, who, tracked, view, |n| n.parts.role == "menuitem" && n.parts.states.contains(&"closed"))? {
+            Target::Point(x, y) => (None, (x, y)),
             Target::Control(id) => {
-                let rect = self.locate(id, tracked, view)?.1;
+                let (node, rect) = self.locate(id, tracked, view)?;
                 if !flags.mouse
                     && let Some(opened) = self.open_submenu(tracked, view, id)
                 {
                     self.cursor_on(who, flags, rect);
                     return opened;
                 }
-                act::centre(rect)
+                (Some(node), act::centre(rect))
             }
             Target::Menu(_) => return Err("hover needs a control or x,y".into()),
         };
@@ -2458,7 +2458,7 @@ impl Service {
             self.front(tracked, view, &[(x, y)], Loan::Mouse, || real::move_to(x, y))?;
             return Ok("mouse".into());
         }
-        act::post_hover(tracked.hwnd, x, y)
+        act::post_hover(self.window_of(tracked, node.as_ref()), x, y)
     }
 
     fn set(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, word: &str, value: &str) -> Reply {
@@ -2474,7 +2474,7 @@ impl Service {
             let all = real::chord("ctrl+a")?;
             let loan = if flags.mouse { Loan::Mouse } else { Loan::Keys };
             return self.front(tracked, view, &[(x, y)], loan, || {
-                press_at(tracked.hwnd, x, y, flags)?;
+                press_at(self.window_of(tracked, Some(&node)), x, y, flags)?;
                 real::check_front(tracked.hwnd, &view.surfaces)?;
                 real::press_chord(&all);
                 if !real::type_text(value, tracked.hwnd, &view.surfaces, &self.stop)? {
@@ -2574,7 +2574,7 @@ impl Service {
                 let loan = if flags.mouse && place.is_some() { Loan::Mouse } else { Loan::Keys };
                 let send = || {
                     if let Some((x, y)) = place {
-                        press_at(tracked.hwnd, x, y, flags)?;
+                        press_at(self.window_of(tracked, field.as_ref()), x, y, flags)?;
                         // A click lands mid-text; typing adds to the end, as it does without --real.
                         real::press_chord(&to_end);
                     }
@@ -2938,7 +2938,7 @@ impl Service {
             }
             return Ok("scroll".into());
         }
-        act::post_wheel(tracked.hwnd, x, y, notches, sideways)
+        act::post_wheel(self.window_of(tracked, Some(&node)), x, y, notches, sideways)
     }
 
     /// Scroll a control into view. By name it may be one of the controls scrolled out of view,

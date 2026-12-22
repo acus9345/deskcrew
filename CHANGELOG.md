@@ -6,7 +6,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- **Fixed (Windows):** `click` with `--hold`, `--with`, `--triple`, `--middle`, `--back`, `--forward`, `--right` or `--double` on a control in a dialog read with its window went to the window behind the dialog. It now reaches the dialog.
+- **Fixed (Windows):** `click` with `--hold`, `--with`, `--triple`, `--middle`, `--back`, `--forward`, `--right` or `--double` on a control in a dialog read with its window went to the window behind the dialog. It now reaches the dialog, as do `hover` and `scroll`.
+- **Fixed (Windows):** a window you minimized or closed to the tray while an agent worked came back at once, each time, when the next window was the agent's. deskcrew took that window coming forward for stolen focus.
 
 ## [0.1.44] - 2026-12-22
 

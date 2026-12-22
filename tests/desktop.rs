@@ -940,6 +940,10 @@ fn long_lists(r: &mut Report, work: &WorkDir, host: &str, dotnet: &str) {
     check("show scrolls the dialog's list back up", ok && item(&found, "Person 2"), &format!("{reply} | {found}"));
     let (ok, reply) = dc(a, &["do", "show Accept; click Accept", "-w", &title]);
     check("show takes a control in view in a dialog", ok && told("accepted"), &reply);
+    let (ok, reply) = dc(a, &["hover", "Accept", "-w", &title]);
+    check("hover reaches a control in a dialog", ok && told("over"), &reply);
+    let (ok, reply) = dc(a, &["scroll", "Accept", "down", "1", "-w", &title]);
+    check("and so does the wheel", ok && told("wheel -120"), &reply);
     // Clicks that go as window messages: each has to reach the dialog, not the window it is read with.
     for (flags, wanted) in [
         (&["--hold", "700"][..], "long Left"),

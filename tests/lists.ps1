@@ -72,6 +72,8 @@ $accept.Text = 'Accept'; $accept.Location = New-Object System.Drawing.Point(10, 
 $accept.Add_Click({ Note 'accepted' })
 $held = New-Object System.Diagnostics.Stopwatch
 $accept.Add_MouseDown({ $held.Restart(); Note "press $($_.Button) keys=$([System.Windows.Forms.Control]::ModifierKeys)" })
+$accept.Add_MouseMove({ Note 'over' })
+$accept.Add_MouseWheel({ Note "wheel $($_.Delta)" })
 $accept.Add_MouseUp({ if ($held.ElapsedMilliseconds -ge 500) { Note "long $($_.Button)" } })
 $dialog.Controls.Add($accept)
 # A press meant for the dialog that went to the window under it by mistake.
