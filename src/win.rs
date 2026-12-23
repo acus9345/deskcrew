@@ -2508,6 +2508,11 @@ pub fn drain_mouse_button_edges() {
     let _ = poll_mouse_buttons_all();
 }
 
+/// Forget presses of Alt and the Windows key that an agent made itself.
+pub fn drain_switch_key_edges() {
+    let _ = poll_switch_key_bits_only();
+}
+
 fn has_custom_window_region(hwnd: Hwnd) -> bool {
     unsafe {
         let probe = CreateRectRgn(0, 0, 1, 1);

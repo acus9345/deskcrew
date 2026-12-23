@@ -17,9 +17,9 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-            KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, LASTINPUTINFO, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+            KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, LASTINPUTINFO, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
             MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-            MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+            MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
             VK_F1, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_COMMA,
             VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT,
             VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VkKeyScanW,
@@ -73,11 +73,21 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> INPUT {
     }
 }
 
-fn key(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+fn keyboard(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
     }
+}
+
+/// A key as a keyboard sends it, with its scan code, which is all that many games read.
+fn key(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    keyboard(vk, unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16, flags)
+}
+
+/// A character, whatever key types it.
+fn unicode(unit: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    keyboard(0, unit, KEYEVENTF_UNICODE | flags)
 }
 
 /// A real pointer move, which XAML and raw-input apps see and SetCursorPos does not reach.
@@ -221,8 +231,9 @@ enum Held {
 static HELD: Mutex<Vec<(String, Held)>> = Mutex::new(Vec::new());
 static HOLDS: AtomicU64 = AtomicU64::new(0);
 
-/// The real keyboard and mouse are shared, so only one agent holds anything at a time.
-fn may_hold(who: &str) -> Result<(), String> {
+/// The real keyboard and mouse are shared, so only one agent holds anything at a time: ask this
+/// before `hold_keys` and `hold_button`.
+pub fn may_hold(who: &str) -> Result<(), String> {
     match HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(holder, _)| holder != who) {
         Some((holder, _)) => Err(format!("{holder} is holding a key or button: wait for it to let go")),
         None => Ok(()),
@@ -241,25 +252,29 @@ fn hold(who: &str, held: Held) {
     });
 }
 
-/// Keys stay down across commands, so they let go by themselves if the agent forgets.
-pub fn hold_keys(who: &str, chord: &Chord) -> Result<(), String> {
-    may_hold(who)?;
+/// Keys stay down across commands, so they let go by themselves if the agent forgets. The window
+/// comes to the front for them, and stays there: that is for the caller to undo.
+pub fn hold_keys(who: &str, chord: &Chord, root: Hwnd, surfaces: &[Hwnd]) -> Result<(), String> {
+    come_forward(win::key_window(root), FOCUS_SETTLE)?;
+    check_front(root, surfaces)?;
     set_keys(chord, true);
     hold(who, Held::Keys(chord.keys.clone()));
     Ok(())
 }
 
-pub fn hold_button(who: &str, x: i32, y: i32, button: Button) -> Result<(), String> {
-    may_hold(who)?;
+pub fn hold_button(who: &str, x: i32, y: i32, button: Button) {
     move_to(x, y);
     thread::sleep(ARRIVE);
     press_button(button, true);
     hold(who, Held::Mouse(button));
-    Ok(())
 }
 
-pub fn holding_button() -> bool {
-    HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, held)| matches!(held, Held::Mouse(_)))
+pub fn holding() -> bool {
+    !HELD.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+pub fn holding_keys() -> bool {
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, held)| matches!(held, Held::Keys(_)))
 }
 
 /// Let go of what one agent holds.
@@ -305,7 +320,7 @@ pub fn stroke(path: &[(f32, f32)], button: Button, modifiers: Modifiers, stop: &
     move_to(first.0 as i32, first.1 as i32);
     thread::sleep(ARRIVE);
     for vk in &keys {
-        send(&[key(*vk, 0, 0)]);
+        send(&[key(*vk, 0)]);
     }
     press_button(button, true);
     thread::sleep(PRESS);
@@ -318,7 +333,7 @@ pub fn stroke(path: &[(f32, f32)], button: Button, modifiers: Modifiers, stop: &
     thread::sleep(PRESS);
     press_button(button, false);
     for vk in keys.iter().rev() {
-        send(&[key(*vk, 0, KEYEVENTF_KEYUP)]);
+        send(&[key(*vk, KEYEVENTF_KEYUP)]);
     }
     finished
 }
@@ -482,11 +497,11 @@ pub fn set_keys(chord: &Chord, down: bool) {
     let extended = |e: bool| if e { KEYEVENTF_EXTENDEDKEY } else { 0 };
     if down {
         for (vk, e) in &chord.keys {
-            send(&[key(*vk, 0, extended(*e))]);
+            send(&[key(*vk, extended(*e))]);
         }
     } else {
         for (vk, e) in chord.keys.iter().rev() {
-            send(&[key(*vk, 0, extended(*e) | KEYEVENTF_KEYUP)]);
+            send(&[key(*vk, extended(*e) | KEYEVENTF_KEYUP)]);
         }
     }
 }
@@ -509,18 +524,18 @@ pub fn type_text(text: &str, root: Hwnd, surfaces: &[Hwnd], stop: &AtomicBool) -
         }
         match step {
             crate::motion::TypingStep::Enter => {
-                send(&[key(VK_RETURN, 0, 0), key(VK_RETURN, 0, KEYEVENTF_KEYUP)]);
+                send(&[key(VK_RETURN, 0), key(VK_RETURN, KEYEVENTF_KEYUP)]);
             }
             crate::motion::TypingStep::Units(units, len) => {
                 if len == 2 {
                     send(&[
-                        key(0, units[0], KEYEVENTF_UNICODE),
-                        key(0, units[1], KEYEVENTF_UNICODE),
-                        key(0, units[0], KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
-                        key(0, units[1], KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+                        unicode(units[0], 0),
+                        unicode(units[1], 0),
+                        unicode(units[0], KEYEVENTF_KEYUP),
+                        unicode(units[1], KEYEVENTF_KEYUP),
                     ]);
                 } else {
-                    send(&[key(0, units[0], KEYEVENTF_UNICODE), key(0, units[0], KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)]);
+                    send(&[unicode(units[0], 0), unicode(units[0], KEYEVENTF_KEYUP)]);
                 }
             }
         }
@@ -578,6 +593,17 @@ pub fn borrow_if_front(root: Hwnd, surfaces: &[Hwnd], pids: &[u32], loan: Loan) 
     borrow_inner(root, surfaces, pids, loan, false)
 }
 
+/// Bring a window to the front, unless it is there, and give it time to take input.
+fn come_forward(front: Hwnd, settle: Duration) -> Result<(), String> {
+    if win::foreground() != front {
+        if !win::bring_forward(front) {
+            return Err("Windows would not bring that window forward".into());
+        }
+        thread::sleep(settle);
+    }
+    Ok(())
+}
+
 fn borrow_inner(root: Hwnd, surfaces: &[Hwnd], pids: &[u32], loan: Loan, allow_bring_forward: bool) -> Result<Borrowed, String> {
     let mouse = loan == Loan::Mouse;
     wait_for_quiet();
@@ -593,10 +619,7 @@ fn borrow_inner(root: Hwnd, surfaces: &[Hwnd], pids: &[u32], loan: Loan, allow_b
         if !allow_bring_forward {
             return Err(crate::act::NEEDS_REAL.into());
         }
-        if !win::bring_forward(front) {
-            return Err("Windows would not bring that window forward".into());
-        }
-        thread::sleep(if loan == Loan::Pen { PEN_SETTLE } else { FOCUS_SETTLE });
+        come_forward(front, if loan == Loan::Pen { PEN_SETTLE } else { FOCUS_SETTLE })?;
     }
     let drain = if loan == Loan::Pen { PEN_DRAIN } else { DRAIN };
     Ok(Borrowed { pointer, drain, guard, root_pids: pids.to_vec() })
@@ -622,6 +645,23 @@ mod tests {
         assert!(chord("ctrl+shift+s").unwrap().modified);
         assert_eq!(chord("f5").unwrap().keys[0].0, VK_F1 + 4);
         assert!(chord("nonsense").unwrap_err().contains("nonsense"));
+    }
+
+    /// Games read the scan code, and take a key without one for no key at all.
+    #[test]
+    fn real_keys_carry_their_scan_codes() {
+        let sent = |spec: &str| {
+            let chord = chord(spec).unwrap();
+            let (vk, far) = chord.keys[0];
+            unsafe { key(vk, if far { KEYEVENTF_EXTENDEDKEY } else { 0 }).Anonymous.ki }
+        };
+        for spec in ["w", "a", "1", "space", "enter", "esc", "shift", "ctrl", "alt", "tab", "up", "left", "f5", "delete", "win"] {
+            assert_ne!(sent(spec).wScan, 0, "{spec}");
+        }
+        assert_eq!((sent("space").wScan, sent("esc").wScan, sent("up").wScan), (0x39, 0x01, 0x48));
+        assert_eq!((sent("space").wVk, sent("up").dwFlags), (VK_SPACE, KEYEVENTF_EXTENDEDKEY));
+        let letter = unsafe { unicode('é' as u16, 0).Anonymous.ki };
+        assert_eq!((letter.wVk, letter.wScan, letter.dwFlags), (0, 'é' as u16, KEYEVENTF_UNICODE));
     }
 
     #[test]

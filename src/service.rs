@@ -817,7 +817,7 @@ pub struct Service {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum MouseHold {
+enum Hold {
     #[default]
     Off,
     Starting,
@@ -865,14 +865,32 @@ struct Home {
     /// `keep_focus` for Alt/Win keys, shell switchers, or foreground switches while synthetic
     /// pointer events run.
     pen_loan: Option<PenLoan>,
-    /// State while a mouse button is being held down via `down left x,y --mouse`.
-    holding_mouse: MouseHold,
+    /// State while a key or a mouse button is held down with `down`. Focus stays with the window
+    /// it is held in until `up`.
+    holding: Hold,
+    /// That window, with the popups it had.
+    held_in: (Hwnd, Vec<Hwnd>),
     /// The notification panel focus is lent to: the loan ends when it closes, however it closes.
     panel: Option<Hwnd>,
     /// The person's window from the last time agents worked, kept after the keeper goes idle.
     person: Option<Hwnd>,
     /// `real::last_input_tick()` captured when the focus keeper went idle after `FOCUS_LINGER`.
     idle_input_tick: Option<u32>,
+}
+
+impl Home {
+    /// Whether another window came to the front of the one something is held in.
+    fn hold_left(&self) -> bool {
+        win::foreground() != 0 && !win::front_is(self.held_in.0, &self.held_in.1)
+    }
+
+    /// Nothing is held any more. The keeper has its usual time again to hand focus back.
+    fn let_go(&mut self) {
+        self.holding = Hold::Off;
+        if self.agents == 0 {
+            self.leaving = Some(Instant::now());
+        }
+    }
 }
 
 fn click_flags(flags: &Flags) -> bool {
@@ -1228,11 +1246,22 @@ impl Service {
                     home.on_loan = false;
                     home.panel = None;
                 }
-                if home.holding_mouse == MouseHold::Held && !real::holding_button() {
-                    home.holding_mouse = MouseHold::Off;
+                if home.holding == Hold::Held {
+                    let left = home.hold_left();
+                    // A key still down would type in the window the person went to.
+                    if left && !home.on_loan && real::holding_keys() {
+                        real::release_all();
+                    }
+                    if !real::holding() {
+                        // What the agent pressed is no sign of the person switching windows.
+                        if !left {
+                            win::finish_synthetic_loan(win::foreground(), false);
+                        }
+                        home.let_go();
+                    }
                 }
-                let paused = home.on_loan || home.holding_mouse != MouseHold::Off;
-                let expire = home.agents == 0 && home.leaving.is_some_and(|at| at.elapsed() > FOCUS_LINGER);
+                let paused = home.on_loan || home.holding != Hold::Off;
+                let expire = home.agents == 0 && home.holding == Hold::Off && home.leaving.is_some_and(|at| at.elapsed() > FOCUS_LINGER);
                 let held = home.guard.clone().filter(|_| !paused).map(|guard| (guard, home.pids.clone()));
                 let pen_loan = home.pen_loan.as_ref().filter(|l| !l.saw_switch).cloned();
                 (held, pen_loan, expire)
@@ -1300,7 +1329,7 @@ impl Service {
                 }
                 let wait = {
                     let home = self.home.lock().unwrap();
-                    home.on_loan || home.holding_mouse != MouseHold::Off
+                    home.on_loan || home.holding != Hold::Off
                 };
                 if wait {
                     thread::sleep(FOCUS_WATCH);
@@ -2242,6 +2271,34 @@ impl Service {
         Some(route)
     }
 
+    /// Press something and keep it down until `up`. Handing focus back would end the press, so the
+    /// window keeps it until then.
+    fn keep_down(&self, who: &str, tracked: &Tracked, view: &View, press: impl FnOnce() -> Result<(), String>) -> Reply {
+        // The real mouse and keyboard are shared: agents take turns with them.
+        let _turn = self.real_input.lock().unwrap();
+        real::may_hold(who)?;
+        real::wait_for_quiet();
+        self.home.lock().unwrap().holding = Hold::Starting;
+        let result = press();
+        // A held Alt or Windows key is the agent's, not the person switching windows.
+        win::drain_switch_key_edges();
+        let holding = {
+            let mut home = self.home.lock().unwrap();
+            if result.is_ok() {
+                home.held_in = (tracked.hwnd, view.surfaces.clone());
+            }
+            if real::holding() { home.holding = Hold::Held } else { home.let_go() }
+            home.holding
+        };
+        if holding == Hold::Off {
+            let now_root = win::root_of(win::foreground());
+            if win::finish_synthetic_loan(now_root, true) {
+                self.adopt_front(now_root);
+            }
+        }
+        result.map(|()| "held, and the window keeps focus: run up within 30 s".into())
+    }
+
     fn press_down(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, words: &[String]) -> Reply {
         let what = words.first().ok_or("down shift --real, or down left x,y --mouse")?;
         if let Some(button) = Button::named(what) {
@@ -2250,7 +2307,6 @@ impl Service {
             }
             let word = words.get(1).ok_or("down left x,y --mouse")?;
             let (x, y) = self.point_of(word, who, tracked, view)?;
-            // Handing focus back would end the press, so the window keeps it until up.
             if !win::inside(tracked.hwnd, x, y) {
                 return Err("refused: that point is not on the window".into());
             }
@@ -2258,46 +2314,29 @@ impl Service {
                 return Err("refused: that point is off screen".into());
             }
             self.cursor_on(who, flags, (x, y, 0, 0));
-            // The real mouse is shared: agents take turns with it, and it presses only where this
-            // window really is in front.
-            let _turn = self.real_input.lock().unwrap();
-            real::wait_for_quiet();
-            self.home.lock().unwrap().holding_mouse = MouseHold::Starting;
-            let result = (|| {
+            return self.keep_down(who, tracked, view, || {
                 if !win::bring_forward(tracked.hwnd) {
                     return Err("Windows would not bring that window forward".into());
                 }
+                // It presses only where this window really is in front.
                 let mut family = view.surfaces.clone();
                 family.push(tracked.hwnd);
                 if !win::owns_point(&family, x, y) {
                     return Err(format!("refused: {x},{y} on screen is not on this window, so a real press there would hit something else"));
                 }
-                real::hold_button(who, x, y, button)?;
-                Ok("held: run up within 30 s".into())
-            })();
-            let holding = {
-                let mut home = self.home.lock().unwrap();
-                home.holding_mouse = if result.is_ok() || real::holding_button() { MouseHold::Held } else { MouseHold::Off };
-                home.holding_mouse
-            };
-            if holding == MouseHold::Off {
-                let now_root = win::root_of(win::foreground());
-                if win::finish_synthetic_loan(now_root, true) {
-                    self.adopt_front(now_root);
-                }
-            }
-            return result;
+                real::hold_button(who, x, y, button);
+                Ok(())
+            });
         }
         if !flags.real {
             return Err("holding a key needs --real (which brings the window forward and takes the person's focus, so ask the person first)".into());
         }
         let chord = real::chord(what)?;
         refuse_risky(&chord, what, flags)?;
-        self.with_front(tracked, view, &[], || {
+        self.keep_down(who, tracked, view, || {
             refuse_risky(&chord, what, flags)?;
-            real::hold_keys(who, &chord)
-        })??;
-        Ok("held, and it reaches whatever has focus: run up within 30 s".into())
+            real::hold_keys(who, &chord, tracked.hwnd, &view.surfaces)
+        })
     }
 
     /// What a do script would touch, without touching it.
@@ -4279,21 +4318,18 @@ impl Service {
                 _ => Err("quiet [on|off|status]".into()),
             },
             "up" => {
+                // The keeper waits for this lock, so it looks at the front only once this is settled.
+                let mut home = self.home.lock().unwrap();
                 let count = real::release_of(who);
-                let cleared = {
-                    let mut home = self.home.lock().unwrap();
-                    if home.holding_mouse == MouseHold::Held && !real::holding_button() {
-                        home.holding_mouse = MouseHold::Off;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if cleared || count > 0 {
-                    let now_root = win::root_of(win::foreground());
-                    if win::finish_synthetic_loan(now_root, true) {
-                        self.adopt_front(now_root);
-                    }
+                let over = home.holding == Hold::Held && !real::holding();
+                if over {
+                    home.let_go();
+                }
+                let now_root = win::root_of(win::foreground());
+                let theirs = (over || count > 0) && win::finish_synthetic_loan(now_root, true);
+                drop(home);
+                if theirs {
+                    self.adopt_front(now_root);
                 }
                 Ok(format!("let go of {count}"))
             }
