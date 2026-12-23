@@ -822,6 +822,8 @@ enum Hold {
     Off,
     Starting,
     Held,
+    /// Let go of at this moment, which the window still has to hear before focus leaves it.
+    Ending(Instant),
 }
 
 #[derive(Clone)]
@@ -1246,19 +1248,24 @@ impl Service {
                     home.on_loan = false;
                     home.panel = None;
                 }
-                if home.holding == Hold::Held {
-                    let left = home.hold_left();
-                    // A key still down would type in the window the person went to.
-                    if left && !home.on_loan && real::holding_keys() {
-                        real::release_all();
+                match home.holding {
+                    Hold::Held => {
+                        // A key still down would type in the window the person went to.
+                        if !home.on_loan && real::holding_keys() && home.hold_left() {
+                            real::release_all();
+                        }
+                        if !real::holding() {
+                            home.holding = Hold::Ending(Instant::now());
+                        }
                     }
-                    if !real::holding() {
+                    Hold::Ending(since) if since.elapsed() >= real::DRAIN => {
                         // What the agent pressed is no sign of the person switching windows.
-                        if !left {
+                        if !home.hold_left() {
                             win::finish_synthetic_loan(win::foreground(), false);
                         }
                         home.let_go();
                     }
+                    _ => {}
                 }
                 let paused = home.on_loan || home.holding != Hold::Off;
                 let expire = home.agents == 0 && home.holding == Hold::Off && home.leaving.is_some_and(|at| at.elapsed() > FOCUS_LINGER);
@@ -2272,7 +2279,7 @@ impl Service {
     }
 
     /// Press something and keep it down until `up`. Handing focus back would end the press, so the
-    /// window keeps it until then.
+    /// window keeps it until then, and the focus keeper hands it back.
     fn keep_down(&self, who: &str, tracked: &Tracked, view: &View, press: impl FnOnce() -> Result<(), String>) -> Reply {
         // The real mouse and keyboard are shared: agents take turns with them.
         let _turn = self.real_input.lock().unwrap();
@@ -2282,20 +2289,12 @@ impl Service {
         let result = press();
         // A held Alt or Windows key is the agent's, not the person switching windows.
         win::drain_switch_key_edges();
-        let holding = {
-            let mut home = self.home.lock().unwrap();
-            if result.is_ok() {
-                home.held_in = (tracked.hwnd, view.surfaces.clone());
-            }
-            if real::holding() { home.holding = Hold::Held } else { home.let_go() }
-            home.holding
-        };
-        if holding == Hold::Off {
-            let now_root = win::root_of(win::foreground());
-            if win::finish_synthetic_loan(now_root, true) {
-                self.adopt_front(now_root);
-            }
+        let mut home = self.home.lock().unwrap();
+        // A press that failed leaves alone what the agent already held in another window.
+        if result.is_ok() || !real::holding() {
+            home.held_in = (tracked.hwnd, view.surfaces.clone());
         }
+        home.holding = Hold::Held;
         result.map(|()| "held, and the window keeps focus: run up within 30 s".into())
     }
 
@@ -4318,20 +4317,8 @@ impl Service {
                 _ => Err("quiet [on|off|status]".into()),
             },
             "up" => {
-                // The keeper waits for this lock, so it looks at the front only once this is settled.
-                let mut home = self.home.lock().unwrap();
-                let count = real::release_of(who);
-                let over = home.holding == Hold::Held && !real::holding();
-                if over {
-                    home.let_go();
-                }
-                let now_root = win::root_of(win::foreground());
-                let theirs = (over || count > 0) && win::finish_synthetic_loan(now_root, true);
-                drop(home);
-                if theirs {
-                    self.adopt_front(now_root);
-                }
-                Ok(format!("let go of {count}"))
+                // The focus keeper sees that nothing is held any more, and hands focus back.
+                Ok(format!("let go of {}", real::release_of(who)))
             }
             "notifications" => self.notifications(who, args),
             "apps" => {

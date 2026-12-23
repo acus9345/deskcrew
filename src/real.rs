@@ -39,7 +39,7 @@ const FOCUS_SETTLE: Duration = Duration::from_millis(350);
 const PEN_SETTLE: Duration = Duration::from_millis(50);
 const PEN_DRAIN: Duration = Duration::from_millis(30);
 /// Input already sent still has to reach the app before focus can move away from it.
-const DRAIN: Duration = Duration::from_millis(120);
+pub const DRAIN: Duration = Duration::from_millis(120);
 const FOCUS_MOVED: &str = "stopped: focus moved away from that window, so nothing more was typed";
 const QUIET_FOR: Duration = Duration::from_millis(350);
 const QUIET_TIMEOUT: Duration = Duration::from_secs(3);
