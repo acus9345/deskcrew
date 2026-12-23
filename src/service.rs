@@ -806,6 +806,8 @@ pub struct Service {
     agents: Mutex<HashMap<String, AgentState>>,
     real_input: Mutex<()>,
     focus_init: Mutex<()>,
+    /// Held by the focus keeper from its look at the front until it has acted on it.
+    keeping: Mutex<()>,
     borrow: Permission,
     home: Mutex<Home>,
     keeper: OnceLock<thread::Thread>,
@@ -1238,10 +1240,18 @@ impl Service {
         }
     }
 
+    /// Have the focus keeper stand aside. It can be in the middle of a look at the front, and would
+    /// take the window that comes forward next for one that stole focus: that look is waited out.
+    fn stand_aside(&self, lend: impl FnOnce(&mut Home)) {
+        lend(&mut self.home.lock().unwrap());
+        drop(self.keeping.lock().unwrap());
+    }
+
     /// Watch for apps taking focus while agents work, and hand it straight back. It sleeps
     /// through idle time and is woken when an agent starts.
     fn keep_focus(&self) {
         loop {
+            let looking = self.keeping.lock().unwrap();
             let (held, pen_loan, expire) = {
                 let mut home = self.home.lock().unwrap();
                 if home.on_loan && home.panel.is_some_and(|panel| win::foreground() != panel) {
@@ -1299,6 +1309,7 @@ impl Service {
                         home.idle_input_tick = Some(real::last_input_tick());
                     }
                 }
+                drop(looking);
                 thread::sleep(FOCUS_WATCH);
             } else {
                 if let Some(loan) = pen_loan {
@@ -1338,6 +1349,7 @@ impl Service {
                     let home = self.home.lock().unwrap();
                     home.on_loan || home.holding != Hold::Off
                 };
+                drop(looking);
                 if wait {
                     thread::sleep(FOCUS_WATCH);
                 } else {
@@ -1560,8 +1572,7 @@ impl Service {
         shell_fg_seq: u64,
         initial_switch: bool,
     ) -> PenLoanGuard<'_> {
-        {
-            let mut home = self.home.lock().unwrap();
+        self.stand_aside(|home| {
             home.on_loan = true;
             home.panel = None;
             home.pen_loan = Some(PenLoan {
@@ -1571,7 +1582,7 @@ impl Service {
                 shell_fg_seq,
                 saw_switch: initial_switch,
             });
-        }
+        });
         if let Some(keeper) = self.keeper.get() {
             keeper.unpark();
         }
@@ -1772,11 +1783,10 @@ impl Service {
         }
         let _turn = self.real_input.lock().unwrap();
         // The focus keeper stands aside while focus is on loan, or it would take it straight back.
-        {
-            let mut home = self.home.lock().unwrap();
+        self.stand_aside(|home| {
             home.on_loan = true;
             home.panel = None;
-        }
+        });
         let result = (|| {
             let _borrowed = if allow_bring_forward {
                 real::borrow(tracked.hwnd, &view.pids, loan)?
@@ -2285,7 +2295,7 @@ impl Service {
         let _turn = self.real_input.lock().unwrap();
         real::may_hold(who)?;
         real::wait_for_quiet();
-        self.home.lock().unwrap().holding = Hold::Starting;
+        self.stand_aside(|home| home.holding = Hold::Starting);
         let result = press();
         // A held Alt or Windows key is the agent's, not the person switching windows.
         win::drain_switch_key_edges();
@@ -2379,11 +2389,10 @@ impl Service {
         // The panel closes the moment it loses focus, so the focus keeper stands aside until close.
         let front = {
             let _turn = self.real_input.lock().unwrap();
-            {
-                let mut home = self.home.lock().unwrap();
+            self.stand_aside(|home| {
                 home.on_loan = true;
                 home.panel = None;
-            }
+            });
             let before = win::foreground();
             real::press_chord(&chord);
             let until = Instant::now() + NOTIFICATIONS_OPEN;
@@ -2795,8 +2804,7 @@ impl Service {
             match hold {
                 Some(hold) => run(Box::new(|| {
                     refuse_risky(&chord, spec, flags)?;
-                    real::hold_chord(&chord, hold);
-                    Ok(())
+                    real::check_front(tracked.hwnd, &view.surfaces).map(|_| real::hold_chord(&chord, hold))
                 }))??,
                 None => run(Box::new(|| {
                     refuse_risky(&chord, spec, flags)?;
@@ -4604,6 +4612,7 @@ pub fn run() {
         agents: Mutex::new(HashMap::new()),
         real_input: Mutex::new(()),
         focus_init: Mutex::new(()),
+        keeping: Mutex::new(()),
         borrow: Permission::default(),
         home: Mutex::new(Home::default()),
         keeper: OnceLock::new(),

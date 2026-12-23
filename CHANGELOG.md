@@ -8,6 +8,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 - **Fixed (Windows):** real key presses (`key`, `down` and `type` with `--real`) carry their scan codes. Many games read only those, and took the keys for nothing.
 - **Fixed (Windows):** `down` with a key gave focus back at once, so the window lost the key it was to hold. The window now keeps focus until `up`. The key is let go if you go to another window, and focus also comes back when the 30 s limit ends the hold.
+- **Fixed (Windows):** the first real key, click or pen stroke after a pause could miss its window. deskcrew took its own window coming forward for stolen focus and put yours back. `key --hold --real` now also checks that the window is still in front before it presses.
 
 ## [0.1.45] - 2026-12-22
 
