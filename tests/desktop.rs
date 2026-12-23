@@ -819,6 +819,83 @@ fn a_window_put_away_stays_away(r: &mut Report, work: &WorkDir, a: &str) {
     form.close();
 }
 
+/// Real keys as games need them: with their scan codes, and held in the window until `up`.
+#[test]
+#[ignore = "drives real windows"]
+fn real_keys_on_a_real_desktop() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let work = WorkDir::new("deskcrew-e2e-keys");
+    let mut r = Report::new();
+    let _ = dc("t", &["quit"]);
+    thread::sleep(Duration::from_millis(300));
+    keys_for_games(&mut r, &work, "keys");
+    let _ = dc("keys", &["quit"]);
+    r.finish();
+}
+
+fn keys_for_games(r: &mut Report, work: &WorkDir, a: &str) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    if std::env::var_os("DESKCREW_TEST_FOREGROUND").is_none() {
+        r.skip("real keys carry scan codes, and a held one stays in its window", "it needs the front: run with DESKCREW_TEST_FOREGROUND=1 on a spare machine");
+        return;
+    }
+    let stamp = work.stamp();
+    let title = format!("deskcrew-keys-{stamp}");
+    let game = Form::open_script_on("pwsh.exe", Duration::from_secs(40), work.path(), "keys.ps1", &title, 460, 330, false);
+    let person = OwnWindow::open_as(&format!("deskcrew-mine-{stamp}"), "#32770").expect("the stand-in window appears");
+    let window = find_window(&title).expect("the key window appears");
+    let within = |ms: u64, done: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !done() && started.elapsed() < Duration::from_millis(ms) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        done()
+    };
+    let bring_back = || {
+        let front = make_foreground(person.hwnd);
+        // Past the time in which the tap on Alt still counts as the person switching windows.
+        thread::sleep(Duration::from_millis(1700));
+        front
+    };
+    let w_is_down = || unsafe { GetAsyncKeyState(i32::from(b'W')) } < 0;
+
+    let front = bring_back();
+    let (ok, reply) = dc(a, &["key", "w", "--hold", "150", "--real", "-w", &title]);
+    r.check("a real key carries its scan code", front && ok && game.wait_for("down 57 scan 11"), format!("{reply} / {}", game.text()));
+    let (ok, reply) = dc(a, &["key", "up", "--real", "-w", &title]);
+    r.check("so does an arrow key", ok && game.wait_for("down 26 scan 48 extended"), format!("{reply} / {}", game.text()));
+    r.check("and the front is the person's again", within(1000, &|| foreground() == person.hwnd), title_of(foreground()));
+
+    let ups = game.line_count("up 57");
+    let (ok, reply) = dc(a, &["down", "w", "--real", "-w", &title]);
+    // Longer than focus is watched after an agent's last command.
+    let left = within(3600, &|| foreground() != window);
+    r.check("a held key keeps its window in front", ok && !left && w_is_down() && game.line_count("up 57") == ups, format!("{reply} / '{}' is in front", title_of(foreground())));
+    let (ok, reply) = dc(a, &["key", "space", "--real", "-w", &title]);
+    r.check("another key can be pressed meanwhile", ok && game.wait_for("down 20 scan 39") && w_is_down() && foreground() == window, &reply);
+    let (ok, reply) = dc("other", &["down", "x", "--real", "-w", &format!("deskcrew-mine-{stamp}")]);
+    thread::sleep(Duration::from_millis(100));
+    r.check("another agent cannot hold a key meanwhile, and does not end this hold", !ok && reply.contains("is holding a key") && w_is_down() && foreground() == window, &reply);
+    let (ok, reply) = dc(a, &["up"]);
+    r.check("up lets go of it in that window", ok && reply.contains("let go of 1") && game.wait_for_line_count("up 57", ups + 1, Duration::from_secs(1)) && !w_is_down(), format!("{reply} / {}", game.text()));
+    r.check("and gives the front back", within(1000, &|| foreground() == person.hwnd), title_of(foreground()));
+
+    let (ok, reply) = dc(a, &["down", "alt", "--real", "-w", &title]);
+    let held = foreground() == window;
+    let _ = dc(a, &["up"]);
+    r.check("also after a held Alt, which is not the person switching windows", ok && held && within(1000, &|| foreground() == person.hwnd), format!("{reply} / was in front {held}, now '{}'", title_of(foreground())));
+
+    let (ok, reply) = dc(a, &["down", "w", "--real", "-w", &title]);
+    let held = w_is_down() && foreground() == window;
+    let front = make_foreground(person.hwnd);
+    let freed = within(500, &|| !w_is_down());
+    r.check("a held key is let go when the person goes to another window", ok && held && front && freed, format!("{reply} / held {held}, person in front {front}, let go {freed}"));
+    let (ok, reply) = dc(a, &["up"]);
+    thread::sleep(Duration::from_millis(300));
+    r.check("which keeps the front", ok && reply.contains("let go of 0") && foreground() == person.hwnd, format!("{reply} / '{}' is in front", title_of(foreground())));
+    game.close();
+}
+
 /// A Python that has Qt, looked for without starting the Microsoft Store's python.exe stub.
 fn python_with_qt() -> Option<std::path::PathBuf> {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
