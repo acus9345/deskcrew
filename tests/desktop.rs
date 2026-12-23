@@ -834,7 +834,7 @@ fn real_keys_on_a_real_desktop() {
 }
 
 fn keys_for_games(r: &mut Report, work: &WorkDir, a: &str) {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::{SendMessageW, WM_CANCELMODE}};
     if std::env::var_os("DESKCREW_TEST_FOREGROUND").is_none() {
         r.skip("real keys carry scan codes, and a held one stays in its window", "it needs the front: run with DESKCREW_TEST_FOREGROUND=1 on a spare machine");
         return;
@@ -852,8 +852,11 @@ fn keys_for_games(r: &mut Report, work: &WorkDir, a: &str) {
         done()
     };
     let bring_back = || {
-        let front = make_foreground(person.hwnd);
-        // Past the time in which the tap on Alt still counts as the person switching windows.
+        let front = foreground() == person.hwnd || make_foreground(person.hwnd);
+        // A tap on Alt opens the menu of a window in front, and Windows lets no other window come
+        // forward while a menu is open.
+        unsafe { SendMessageW(person.hwnd as HWND, WM_CANCELMODE, 0, 0) };
+        // Past the time in which the tap still counts as the person switching windows.
         thread::sleep(Duration::from_millis(1700));
         front
     };
