@@ -2508,9 +2508,10 @@ pub fn drain_mouse_button_edges() {
     let _ = poll_mouse_buttons_all();
 }
 
-/// Forget presses of Alt and the Windows key that an agent made itself.
-pub fn drain_switch_key_edges() {
-    let _ = poll_switch_key_bits_only();
+/// Forget presses of Alt and the Windows key that are no sign of a switch: an agent's own, or those
+/// of the stop keys. True while one is still down.
+pub fn drain_switch_key_edges() -> bool {
+    poll_switch_key_bits_only().0
 }
 
 fn has_custom_window_region(hwnd: Hwnd) -> bool {

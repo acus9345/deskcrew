@@ -254,9 +254,12 @@ fn hold(who: &str, held: Held) {
 
 /// Keys stay down across commands, so they let go by themselves if the agent forgets. The window
 /// comes to the front for them, and stays there: that is for the caller to undo.
-pub fn hold_keys(who: &str, chord: &Chord, root: Hwnd, surfaces: &[Hwnd]) -> Result<(), String> {
+pub fn hold_keys(who: &str, chord: &Chord, root: Hwnd, surfaces: &[Hwnd], stop: &AtomicBool) -> Result<(), String> {
     come_forward(win::key_window(root), FOCUS_SETTLE)?;
     check_front(root, surfaces)?;
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     set_keys(chord, true);
     hold(who, Held::Keys(chord.keys.clone()));
     Ok(())

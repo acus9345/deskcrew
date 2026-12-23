@@ -1269,11 +1269,17 @@ impl Service {
                         }
                     }
                     Hold::Ending(since) if since.elapsed() >= real::DRAIN => {
-                        // What the agent pressed is no sign of the person switching windows.
-                        if !home.hold_left() {
-                            win::finish_synthetic_loan(win::foreground(), false);
+                        let left = home.hold_left();
+                        // The stop keys have Alt in them, which is no sign of a switch either: wait
+                        // for it to come up.
+                        let stopping = !left && self.stop.load(Ordering::Relaxed) && win::drain_switch_key_edges();
+                        if !stopping {
+                            // What the agent pressed is no sign of the person switching windows.
+                            if !left {
+                                win::finish_synthetic_loan(win::foreground(), false);
+                            }
+                            home.let_go();
                         }
-                        home.let_go();
                     }
                     _ => {}
                 }
@@ -2295,8 +2301,16 @@ impl Service {
         let _turn = self.real_input.lock().unwrap();
         real::may_hold(who)?;
         real::wait_for_quiet();
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(STOPPED.into());
+        }
         self.stand_aside(|home| home.holding = Hold::Starting);
-        let result = press();
+        let mut result = press();
+        // The stop keys let go of what is held at that moment, which this may not have been yet.
+        if self.stop.load(Ordering::Relaxed) {
+            real::release_of(who);
+            result = Err(STOPPED.into());
+        }
         // A held Alt or Windows key is the agent's, not the person switching windows.
         win::drain_switch_key_edges();
         let mut home = self.home.lock().unwrap();
@@ -2306,6 +2320,22 @@ impl Service {
         }
         home.holding = Hold::Held;
         result.map(|()| "held, and the window keeps focus: run up within 30 s".into())
+    }
+
+    /// Let go of everything before the service ends, and hand focus back, which the focus keeper no
+    /// longer can.
+    fn end_holds(&self) {
+        if real::release_all() == 0 {
+            return;
+        }
+        thread::sleep(real::DRAIN);
+        let (guard, pids) = {
+            let home = self.home.lock().unwrap();
+            (home.guard.clone(), home.pids.clone())
+        };
+        if let Some(guard) = guard {
+            guard.restore(&pids);
+        }
     }
 
     fn press_down(&self, who: &str, flags: &Flags, tracked: &Tracked, view: &mut View, words: &[String]) -> Reply {
@@ -2344,7 +2374,7 @@ impl Service {
         refuse_risky(&chord, what, flags)?;
         self.keep_down(who, tracked, view, || {
             refuse_risky(&chord, what, flags)?;
-            real::hold_keys(who, &chord, tracked.hwnd, &view.surfaces)
+            real::hold_keys(who, &chord, tracked.hwnd, &view.surfaces, &self.stop)
         })
     }
 
@@ -4537,7 +4567,7 @@ impl Service {
             pipe.finish();
             drop(active);
             if quitting {
-                real::release_all();
+                self.end_holds();
                 std::process::exit(0);
             }
         }

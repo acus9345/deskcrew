@@ -896,6 +896,30 @@ fn keys_for_games(r: &mut Report, work: &WorkDir, a: &str) {
     let (ok, reply) = dc(a, &["up"]);
     thread::sleep(Duration::from_millis(300));
     r.check("which keeps the front", ok && reply.contains("let go of 0") && foreground() == person.hwnd, format!("{reply} / '{}' is in front", title_of(foreground())));
+
+    // The person's own Ctrl+Alt+Esc, with Alt down for longer than a release takes to arrive.
+    let _ = bring_back();
+    let (ok, reply) = dc(a, &["down", "w", "--real", "-w", &title]);
+    let held = w_is_down() && foreground() == window;
+    let tap = |vk: u16, flags: u32| unsafe { keybd_event(vk as u8, 0, flags, 0) };
+    for vk in [VK_CONTROL, VK_MENU, VK_ESCAPE] {
+        tap(vk, 0);
+    }
+    thread::sleep(Duration::from_millis(400));
+    let freed = !w_is_down();
+    for vk in [VK_ESCAPE, VK_MENU, VK_CONTROL] {
+        tap(vk, KEYEVENTF_KEYUP);
+    }
+    let back = within(1500, &|| foreground() == person.hwnd);
+    r.check("the stop keys end a hold and give the front back", ok && held && freed && back, format!("{reply} / held {held}, let go {freed}, '{}' is in front", title_of(foreground())));
+    let _ = dc(a, &["resume"]);
+
+    let _ = bring_back();
+    let (ok, reply) = dc(a, &["down", "w", "--real", "-w", &title]);
+    let held = w_is_down() && foreground() == window;
+    let _ = dc(a, &["quit"]);
+    let back = within(1500, &|| foreground() == person.hwnd);
+    r.check("so does quit", ok && held && !w_is_down() && back, format!("{reply} / held {held}, '{}' is in front", title_of(foreground())));
     game.close();
 }
 
