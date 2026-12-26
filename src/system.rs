@@ -549,6 +549,9 @@ fn file(words: &[String], force: bool, from: usize) -> Result<String, String> {
             }
             let failed = |e: std::io::Error| format!("could not {verb} {} to {}: {e}", from_path.display(), to.display());
             if verb == "copy" {
+                if same_file(&from_path, &to) {
+                    return Err(format!("{} and {} are the same file", from_path.display(), to.display()));
+                }
                 fs::copy(&from_path, &to).map_err(failed)?;
             } else {
                 move_entry(&from_path, &to).map_err(failed)?;
@@ -637,13 +640,23 @@ fn move_across_devices(from: &Path, to: &Path) -> std::io::Result<()> {
             return Err(err);
         }
     }
-    if let Err(err) = remove_entry(from) {
-        if !existed {
-            let _ = remove_entry(to);
-        }
-        return Err(err);
+    // The original may be half deleted by now, so the copy has to stay.
+    remove_entry(from).map_err(|err| {
+        std::io::Error::new(err.kind(), format!("everything was copied, but not all of the original could be deleted ({err}). Check {} and delete what is left", from.display()))
+    })
+}
+
+/// Whether both paths lead to one file. Copying it onto itself would empty it on Linux and macOS.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((fs::metadata(a), fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+    }
 }
 
 /// Rename `from` to `to`, falling back to copy + remove when they live on different filesystems.
@@ -1310,6 +1323,45 @@ mod tests {
         assert!(!dir.join("tree").exists());
         assert_eq!(fs::read_to_string(dir_to.join("sub/leaf.txt")).unwrap(), "leaf");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_move_that_cannot_delete_the_original_keeps_the_copy() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("deskcrew-xdev-busy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        fs::create_dir_all(&from).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            fs::write(from.join(name), name).unwrap();
+        }
+        // Another program has one file open: it can be read (share 1) but not deleted.
+        let busy = fs::OpenOptions::new().read(true).share_mode(1).open(from.join("c.txt")).unwrap();
+        let error = move_across_devices(&from, &to).unwrap_err().to_string();
+        drop(busy);
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            assert_eq!(fs::read_to_string(to.join(name)).unwrap(), name, "{name} is in the copy");
+        }
+        assert!(error.contains("everything was copied"), "{error}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copying_a_file_onto_itself_is_refused() {
+        let dir = std::env::temp_dir().join(format!("deskcrew-self-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        fs::write(&file, "alpha").unwrap();
+        for to in [file.clone(), dir.join(".").join("a.txt"), dir.clone()] {
+            let words = ["copy".to_string(), file.display().to_string(), to.display().to_string()];
+            let error = super::file(&words, true, 0).unwrap_err();
+            assert!(error.contains("same file"), "{error}");
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "alpha");
         let _ = fs::remove_dir_all(&dir);
     }
 }

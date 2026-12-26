@@ -6,6 +6,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Fixed:** `file move` of a folder to another drive could lose files. When one of them was in use, the original was deleted only in part and then the finished copy was deleted too. The copy now stays, and the message says what is left to delete.
+- **Fixed:** `file copy --force` of a file onto itself is refused. On Linux and macOS it could empty the file.
+
 ## [0.1.46] - 2026-12-23
 
 - **Fixed (Windows):** real key presses (`key`, `down` and `type` with `--real`) carry their scan codes. Many games read only those, and took the keys for nothing.
