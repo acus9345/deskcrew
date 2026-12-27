@@ -4,7 +4,7 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.47] - 2026-12-27
 
 - **Fixed:** `file move` of a folder to another drive could lose files. When one of them was in use, the original was deleted only in part and then the finished copy was deleted too. The copy now stays, and the message says what is left to delete.
 - **Fixed:** `file copy --force` of a file onto itself is refused. On Linux and macOS it could empty the file.
