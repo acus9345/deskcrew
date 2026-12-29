@@ -1,6 +1,6 @@
 # deskcrew
 
-**Windows, with early macOS and Linux versions (X11 and Xvfb in full; Wayland through accessibility and the desktop portal).** Every coding agent gets its own cursor on your desktop, works in the background, and costs very few tokens.
+**Windows, with early macOS and Linux versions (X11 and Xvfb in full; Wayland through accessibility and the desktop portal)** Every coding agent gets its own cursor on your desktop, works in the background, and costs very few tokens.
 ![Three agents draw a house, fill in an order form and type a note at the same time, each with its own cursor](https://raw.githubusercontent.com/acus9345/deskcrew/main/demo/deskcrew-demo.gif)
 
 Agents act through Windows accessibility and window messages, so your cursor stays yours. A few kinds of app take neither, and get a synthetic pen that brings their window forward for the stroke and puts your pointer back afterwards. Each agent appears as a drawn cursor in its own brand's colours with its name beside it: Claude in orange, Codex in ChatGPT green, Antigravity in dark navy, and so on. The cursor glides to a control along a curve, leaning into the move, and the control lights up with an outline in that colour when it is pressed. While an agent types, its cursor becomes a caret that follows the text. Agents work side by side while you keep working, even while you use another app full screen.
